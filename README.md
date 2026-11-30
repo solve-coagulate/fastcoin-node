@@ -1,32 +1,35 @@
-# Fastcoin Node v1.0
+# Fastcoin Node
 
-Fastcoin is an independent peer-to-peer currency using Nano-style account chains and representative voting. FAST issuance is tied to irreversible Bitcoin burns: one BTC makes one FAST eligible for issuance. Fastcoin has its own network identities and profiles and does not connect to Nano's networks.
+Fastcoin is a peer-to-peer currency built on account chains and representative voting. A Bitcoin burn makes a corresponding amount of FAST eligible for issuance. The [whitepaper](WHITEPAPER.md) describes issuance, finality, and bootstrap.
 
-## How it works
+**Under development.** Public bootstrap peers are still needed, and live public claim settlement remains unvalidated. Start with Bitcoin Testnet4. Bitcoin burns are irreversible.
 
-A Fastcoin account can derive a Bitcoin funding address from its public key. A user sends BTC to that address and signs a claim on the Fastcoin ledger. A separate local Electrum SPV verifier checks Bitcoin headers, transaction inclusion, and matching outputs. The node checks the claim against its own account-chain, identity, amount, and outpoint rules. A claim cannot first cement until its deposit satisfies the configured Bitcoin maturity threshold and the claim receives representative quorum.
+## Build and run a Testnet4 node
 
-The node does not run a Bitcoin full node or provide a Bitcoin wallet. The Bitcoin burn is irreversible; there is no redemption path.
+Clone with submodules. With CMake and a C++20 toolchain installed, run from the checkout:
 
-Read the [Fastcoin Whitepaper](WHITEPAPER.md) for the system design and its finality, bootstrap, and market limits.
+```sh
+git clone --recurse-submodules https://github.com/solve-coagulate/fastcoin-node.git
+cd fastcoin-node
+cmake -S . -B build/node -DNANO_GUI=OFF
+cmake --build build/node --target nano_node --parallel
+```
 
-## v1.0 source release status
+Install Python 3.10 or newer and follow the [verifier setup](docs/verifier.md). Then run both processes in the foreground:
 
-This repository contains the Fastcoin node source and mainnet profile. It is not a hosted deposit service or a ready-to-join public network:
+```sh
+python3 tools/run_fastcoin_testnet.py build/node/nano_node
+```
 
-- The mainnet profile uses Bitcoin mainnet, 1,008 confirmations, and ports 18075–18078.
-- The Testnet4 profile uses six confirmations and ports 28075–28078.
-- The node requires a separately run local Electrum SPV verifier. That verifier is not packaged in this repository.
-- Public Fastcoin bootstrap peers are not configured here. Operators must configure compatible peers for nodes to discover one another.
-- Public-network startup and live claim settlement have not been validated end to end.
+The launcher selects `--network fastcoin-test`, stores node and verifier data separately under `build/fastcoin-test/`, and stops both processes when either exits or you press Ctrl+C. Electrum may take time to sync, and claims remain pending while the verifier cannot confirm their Bitcoin state.
 
-Do not treat a configured mainnet profile as evidence that a live network or deposit service is available. Bitcoin sent to a Fastcoin funding address cannot be recovered through this software.
+| Node profile | Bitcoin chain | Confirmations | Default P2P / RPC / IPC / WebSocket ports |
+| --- | --- | ---: | --- |
+| `fastcoin-test` | Testnet4 | 6 | 28075 / 28076 / 28077 / 28078 |
+| `fastcoin` | Mainnet | 1,008 | 18075 / 18076 / 18077 / 18078 |
 
-## Related repositories
-
-- [Fastcoin Wallet](https://github.com/solve-coagulate/fastcoin-wallet) — browser wallet source.
-- [Issues](https://github.com/solve-coagulate/fastcoin-node/issues) — report node-specific problems.
+Set `preconfigured_peers` in the node configuration when joining other Fastcoin nodes. The node binary also has inherited Nano profiles, so select the Fastcoin profile explicitly when starting it directly.
 
 ## Source and license
 
-Fastcoin Node is derived from [Nano Node](https://github.com/nanocurrency/nano-node). The inherited source license and copyright notices are preserved in [LICENSE](LICENSE). This repository describes Fastcoin; upstream Nano badges, support links, and documentation do not describe the Fastcoin network.
+The [Fastcoin Wallet](https://github.com/solve-coagulate/fastcoin-wallet) lives in its own repository. The node is derived from [Nano Node](https://github.com/nanocurrency/nano-node). See [LICENSE](LICENSE) for the inherited license and copyright notice.
