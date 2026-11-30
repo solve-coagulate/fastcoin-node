@@ -24,6 +24,9 @@ public:
 	// Automatically calculated. The entry threshold is the minimum of all thresholds and defines the required work to enter the node, but does not guarantee a block is processed
 	uint64_t entry;
 
+	// Fastcoin production applies modern subtype thresholds from epoch 0.
+	bool subtype_thresholds;
+
 public:
 	static work_thresholds const publish_full;
 	static work_thresholds const publish_beta;
@@ -31,10 +34,11 @@ public:
 	static work_thresholds const publish_test;
 
 public:
-	constexpr work_thresholds (uint64_t epoch_1_a, uint64_t epoch_2_a, uint64_t epoch_2_receive_a) :
+	constexpr work_thresholds (uint64_t epoch_1_a, uint64_t epoch_2_a, uint64_t epoch_2_receive_a, bool subtype_thresholds_a = false) :
 		epoch_1 (epoch_1_a), epoch_2 (epoch_2_a), epoch_2_receive (epoch_2_receive_a),
 		base (std::max ({ epoch_1, epoch_2, epoch_2_receive })),
-		entry (std::min ({ epoch_1, epoch_2, epoch_2_receive }))
+		entry (std::min ({ epoch_1, epoch_2, epoch_2_receive })),
+		subtype_thresholds (subtype_thresholds_a)
 	{
 	}
 	work_thresholds () = delete;
@@ -114,6 +118,21 @@ public:
 			reachout_preconfigured_period = std::chrono::seconds (1);
 			reachout_preconfigured_warmup_period = std::chrono::seconds (1);
 		}
+		if (current_network == nano::network_type::fastcoin_main_network || current_network == nano::network_type::fastcoin_test_network)
+		{
+			auto const port = current_network == nano::network_type::fastcoin_main_network ? 18075 : 28075;
+			default_node_port = port;
+			default_rpc_port = port + 1;
+			default_ipc_port = port + 2;
+			default_websocket_port = port + 3;
+		}
+		if (current_network == nano::network_type::fastcoin_dev_network)
+		{
+			default_node_port = 44100;
+			default_rpc_port = 45100;
+			default_ipc_port = 46100;
+			default_websocket_port = 47100;
+		}
 	}
 
 	/** The network this param object represents. This may differ from the global active network; this is needed for certain --debug... commands */
@@ -187,12 +206,22 @@ public:
 				return "dev";
 			case nano::network_type::nano_test_network:
 				return "test";
+			case nano::network_type::fastcoin_dev_network:
+				return "fastcoin-dev";
+			case nano::network_type::fastcoin_main_network:
+				return "fastcoin";
+			case nano::network_type::fastcoin_test_network:
+				return "fastcoin-test";
 			case network_type::invalid:
 				break;
 		}
 		release_assert (false, "invalid network");
 	}
 
+	bool is_fastcoin_network () const
+	{
+		return nano::is_fastcoin_network (current_network);
+	}
 	bool is_live_network () const
 	{
 		return current_network == nano::network_type::nano_live_network;
@@ -203,7 +232,7 @@ public:
 	}
 	bool is_dev_network () const
 	{
-		return current_network == nano::network_type::nano_dev_network;
+		return current_network == nano::network_type::nano_dev_network || current_network == nano::network_type::fastcoin_dev_network;
 	}
 	bool is_test_network () const
 	{

@@ -45,7 +45,9 @@ nano::store::column_schema const ledger_store::schema_current{
 	{ nano::store::table::account_block_by_height, "account_block_by_height", nano::store::table_kind::optional },
 	{ nano::store::table::account_delegator_by_weight, "account_delegator_by_weight", nano::store::table_kind::optional },
 	{ nano::store::table::account_receivable_by_amount, "account_receivable_by_amount", nano::store::table_kind::optional },
-	{ nano::store::table::receive_block_by_send_block, "receive_block_by_send_block", nano::store::table_kind::optional }
+	{ nano::store::table::receive_block_by_send_block, "receive_block_by_send_block", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_outpoints, "fastcoin_outpoints" },
+	{ nano::store::table::fastcoin_claim_index, "fastcoin_claim_index" }
 };
 }
 
@@ -64,6 +66,7 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	pruned_impl{ std::make_unique<nano::store::ledger::pruned_view> (*backend_impl) },
 	peer_impl{ std::make_unique<nano::store::ledger::peer_view> (*backend_impl) },
 	confirmation_height_impl{ std::make_unique<nano::store::ledger::confirmation_height_view> (*backend_impl) },
+	fastcoin_outpoint_impl{ std::make_unique<nano::store::ledger::fastcoin_outpoint_view> (*backend_impl) },
 	final_vote_impl{ std::make_unique<nano::store::ledger::final_vote_view> (*backend_impl) },
 	topology_impl{ std::make_unique<nano::store::ledger::topology_view> (*backend_impl) },
 	meta_impl{ std::make_unique<nano::store::ledger::meta_view> (*backend_impl) },
@@ -81,6 +84,7 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	pruned{ *pruned_impl },
 	peer{ *peer_impl },
 	confirmation_height{ *confirmation_height_impl },
+	fastcoin_outpoint{ *fastcoin_outpoint_impl },
 	final_vote{ *final_vote_impl },
 	topology{ *topology_impl },
 	meta{ *meta_impl },
@@ -225,8 +229,6 @@ void ledger_store::perform_upgrades (nano::store::backend_meta db_meta)
 			[[fallthrough]];
 		case 26:
 			upgrade_v26_to_v27 ();
-			[[fallthrough]];
-		case 27:
 			break;
 		default:
 			release_assert (false, "invalid ledger database version for upgrade", std::to_string (db_meta.version));

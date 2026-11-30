@@ -11,6 +11,14 @@ add_executable(
   backend.cpp
   backlog.cpp
   block.cpp
+  fastcoin_claim_ledger.cpp
+  fastcoin_node_lifecycle.cpp
+  fastcoin_performance.cpp
+	fastcoin_network.cpp
+  fastcoin_profiles.cpp
+	fastcoin_verifier_timeout.cpp
+  fastcoin_amount.cpp
+  fastcoin_outpoint_store.cpp
   block_store.cpp
   block_processor.cpp
   block_rebroadcaster.cpp
@@ -47,7 +55,7 @@ add_executable(
   ledger_cement.cpp
   ledger_extended_index.cpp
   ledger_priority.cpp
-  ledger_upgrades.cpp
+  $<$<NOT:$<OR:$<STREQUAL:${ACTIVE_NETWORK},fastcoin_dev_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_main_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_test_network>>>:ledger_upgrades.cpp>
   locks.cpp
   logging.cpp
   message.cpp

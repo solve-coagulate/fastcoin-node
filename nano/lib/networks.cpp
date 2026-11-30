@@ -37,6 +37,12 @@ std::string_view to_string (nano::network_type network)
 			return "live";
 		case nano::network_type::nano_test_network:
 			return "test";
+		case nano::network_type::fastcoin_dev_network:
+			return "fastcoin-dev";
+		case nano::network_type::fastcoin_main_network:
+			return "fastcoin";
+		case nano::network_type::fastcoin_test_network:
+			return "fastcoin-test";
 		case nano::network_type::invalid:
 			return "invalid";
 	}
@@ -62,6 +68,18 @@ std::optional<nano::network_type> parse_network (std::string network_name)
 	if (network_name == "test")
 	{
 		return nano::network_type::nano_test_network;
+	}
+	if (network_name == "fastcoin-dev")
+	{
+		return nano::network_type::fastcoin_dev_network;
+	}
+	if (network_name == "fastcoin")
+	{
+		return nano::network_type::fastcoin_main_network;
+	}
+	if (network_name == "fastcoin-test")
+	{
+		return nano::network_type::fastcoin_test_network;
 	}
 	return std::nullopt;
 }

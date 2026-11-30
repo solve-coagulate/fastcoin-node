@@ -74,6 +74,19 @@ bool nano::cementing_set::add (nano::block_hash const & hash, std::shared_ptr<na
 	return added;
 }
 
+void nano::cementing_set::retry_deferred ()
+{
+	{
+		std::lock_guard lock{ mutex };
+		for (auto const & entry : deferred)
+		{
+			if (set.push_back (entry).second) stats.inc (nano::stat::type::cementing_set, nano::stat::detail::requeued);
+		}
+		deferred.clear ();
+	}
+	condition.notify_all ();
+}
+
 void nano::cementing_set::start ()
 {
 	debug_assert (!thread.joinable ());
@@ -272,6 +285,9 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 				}
 
 				success = ledger.cemented.block_exists (transaction, hash);
+				// Local Bitcoin maturity can prevent progress even when every block is present.
+				// Keep the target in the ordinary bounded deferred queue until the verifier updates.
+				if (!success && added.empty ()) break;
 			} while (!success);
 
 			if (success)

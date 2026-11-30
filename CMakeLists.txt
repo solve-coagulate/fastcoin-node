@@ -164,7 +164,9 @@ set(ACTIVE_NETWORK
     CACHE STRING "Selects which network parameters are used")
 set_property(
   CACHE ACTIVE_NETWORK PROPERTY STRINGS nano_dev_network nano_beta_network
-                                nano_live_network nano_test_network)
+                                nano_live_network nano_test_network
+                                fastcoin_dev_network fastcoin_main_network
+                                fastcoin_test_network)
 set(CPACK_PACKAGE_NAME
     "nano-node"
     CACHE STRING "" FORCE)

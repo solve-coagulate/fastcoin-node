@@ -29,6 +29,8 @@ enum class table
 	account_delegator_by_weight,
 	account_receivable_by_amount,
 	receive_block_by_send_block,
+	fastcoin_outpoints,
+	fastcoin_claim_index,
 };
 
 std::string_view to_string (table);

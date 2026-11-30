@@ -18,6 +18,11 @@
 
 namespace nano
 {
+namespace fastcoin
+{
+class bitcoin_service;
+}
+
 class node final : public std::enable_shared_from_this<node>
 {
 public:
@@ -125,6 +130,7 @@ public:
 	nano::stats & stats;
 	std::unique_ptr<nano::store::ledger_store> store_impl;
 	nano::store::ledger_store & store;
+	std::shared_ptr<nano::fastcoin::bitcoin_service> fastcoin_bitcoin_service_impl;
 	std::unique_ptr<nano::wallet::wallets_backend> wallets_backend_impl;
 	nano::wallet::wallets_backend & wallets_backend;
 	std::unique_ptr<nano::ledger> ledger_impl;

@@ -20,6 +20,7 @@
 #include <nano/node/bootstrap/bootstrap_service.hpp>
 #include <nano/node/cementing_set.hpp>
 #include <nano/node/election.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/ipc/ipc_config.hpp>
 #include <nano/node/ipc/ipc_server.hpp>
 #include <nano/node/json_handler.hpp>
@@ -41,6 +42,7 @@
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/network_params.hpp>
 #include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/confirmation_height.hpp>
@@ -155,6 +157,73 @@ TEST (rpc, account_block_count)
 	auto response (wait_response (system, rpc_ctx, request));
 	std::string block_count_text (response.get<std::string> ("block_count"));
 	ASSERT_EQ ("1", block_count_text);
+}
+
+TEST (rpc, fastcoin_claimed_outputs_works_without_verifier)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	nano::node_config config{ params };
+	auto node = add_ipc_enabled_node (system, config);
+	auto const rpc_ctx = add_rpc (system, node);
+	nano::block_hash const txid{ 123 };
+	nano::store::ledger::fastcoin_outpoint_key outpoint{ nano::fastcoin::bitcoin_genesis ("regtest"), {}, 7 };
+	std::reverse_copy (txid.bytes.begin (), txid.bytes.end (), outpoint.txid.begin ());
+	{
+		auto transaction = node->ledger.tx_begin_write ();
+		ASSERT_TRUE (node->store.fastcoin_outpoint.put (transaction, outpoint, { nano::block_hash{ 2 }, nano::account{ 3 }, nano::amount{ 4 } }));
+	}
+	boost::property_tree::ptree claimed;
+	claimed.put ("txid", txid.to_string ());
+	claimed.put ("vout", "7");
+	boost::property_tree::ptree request;
+	request.put ("action", "fastcoin_claimed_outputs");
+	request.add_child ("outputs", boost::property_tree::ptree{});
+	request.get_child ("outputs").push_back ({ "", claimed });
+	claimed.put ("vout", "8");
+	request.get_child ("outputs").push_back ({ "", claimed });
+
+	auto response = wait_response (system, rpc_ctx, request);
+	auto const & outputs = response.get_child ("claimed");
+	ASSERT_EQ (1, outputs.size ());
+	EXPECT_EQ (txid.to_string (), outputs.begin ()->second.get<std::string> ("txid"));
+	EXPECT_EQ (7, outputs.begin ()->second.get<int> ("vout"));
+}
+
+TEST (rpc, process_fastcoin_deferred_returns_queued_hash)
+{
+	class deferred_claim_verifier final : public nano::fastcoin::claim_verifier
+	{
+	public:
+		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override
+		{
+			nano::fastcoin::state_claim_verification_result result;
+			result.status = nano::fastcoin::claim_verification_status::not_yet_synced;
+			return result;
+		}
+	};
+
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	nano::node_config config{ params };
+	config.fastcoin_claim_verifier = std::make_shared<deferred_claim_verifier> ();
+	auto node = add_ipc_enabled_node (system, config);
+	auto const rpc_ctx = add_rpc (system, node);
+	nano::keypair owner;
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
+		nano::amount{ 1 }, nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
+	boost::property_tree::ptree request;
+	request.put ("action", "process");
+	request.put ("json_block", true);
+	request.put ("subtype", "open");
+	boost::property_tree::ptree block;
+	claim->serialize_json (block);
+	request.add_child ("block", block);
+
+	auto response = wait_response (system, rpc_ctx, request);
+	EXPECT_EQ (claim->hash ().to_string (), response.get<std::string> ("hash"));
+	EXPECT_EQ ("fastcoin_deferred", response.get<std::string> ("status"));
+	EXPECT_EQ (0, response.count ("error"));
 }
 
 TEST (rpc, account_create)
@@ -2531,6 +2600,55 @@ TEST (rpc, available_supply)
 	auto block2 (system.wallet (0)->send_action (nano::dev::genesis_key.pub, 0, 100)); // Sending to burning 0 account
 	auto response3 (wait_response (system, rpc_ctx, request1, 10s));
 	ASSERT_EQ ("1", response3.get<std::string> ("available"));
+}
+
+TEST (rpc, fastcoin_available_supply)
+{
+	class immature_claim_verifier final : public nano::fastcoin::claim_verifier
+	{
+	public:
+		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
+		{
+			nano::fastcoin::state_claim_verification_result result{ nano::fastcoin::claim_verification_status::valid_immature };
+			result.bitcoin_genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+			std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
+			result.outputs.push_back ({ 0, nano::amount{ nano::nano_ratio } });
+			return result;
+		}
+	};
+
+	static nano::network_params const params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	nano::node_config config{ params };
+	config.fastcoin_claim_verifier = std::make_shared<immature_claim_verifier> ();
+	auto node = add_ipc_enabled_node (system, config);
+	auto const rpc_ctx = add_rpc (system, node);
+	boost::property_tree::ptree request;
+	request.put ("action", "available_supply");
+	auto available = [&] { return wait_response (system, rpc_ctx, request).get<std::string> ("available"); };
+	EXPECT_EQ ("0", available ());
+
+	nano::keypair owner, recipient;
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, owner.pub, nano::amount{ nano::nano_ratio },
+		nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
+	ASSERT_EQ (nano::block_status::progress, node->process (claim));
+	EXPECT_EQ ("1000000000000000000000000000000", available ());
+
+	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub, nano::amount{ nano::nano_ratio - 7 },
+		recipient.pub, owner.prv, owner.pub, *node->work_generate_blocking (claim->hash ()));
+	ASSERT_EQ (nano::block_status::progress, node->process (send));
+	EXPECT_EQ ("1000000000000000000000000000000", available ());
+
+	auto burn = std::make_shared<nano::state_block> (owner.pub, send->hash (), owner.pub, nano::amount{ nano::nano_ratio - 18 },
+		nano::link{}, owner.prv, owner.pub, *node->work_generate_blocking (send->hash ()));
+	ASSERT_EQ (nano::block_status::progress, node->process (burn));
+	EXPECT_EQ ("999999999999999999999999999989", available ());
+
+	{
+		auto transaction = node->ledger.tx_begin_write ();
+		ASSERT_FALSE (node->ledger.rollback (transaction, claim->hash ()));
+	}
+	EXPECT_EQ ("0", available ());
 }
 
 TEST (rpc, nano_to_raw)

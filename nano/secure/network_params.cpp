@@ -89,6 +89,11 @@ nano::work_thresholds nano::work_thresholds_for_network (nano::network_type netw
 			return nano::work_thresholds::publish_dev;
 		case nano::network_type::nano_test_network:
 			return nano::work_thresholds::publish_test;
+		case nano::network_type::fastcoin_dev_network:
+		case nano::network_type::fastcoin_test_network:
+			return nano::work_thresholds::publish_dev;
+		case nano::network_type::fastcoin_main_network:
+			return nano::work_thresholds{ 0xfffffff800000000, 0xfffffff800000000, 0xfffffe0000000000, true };
 		default:
 			release_assert (false, "invalid network");
 	}
@@ -121,8 +126,9 @@ nano::ledger_constants::ledger_constants (nano::network_type network_type) :
 	nano_beta_genesis{ parse_block_from_genesis_data (beta_genesis_data) },
 	nano_live_genesis{ parse_block_from_genesis_data (live_genesis_data) },
 	nano_test_genesis{ parse_block_from_genesis_data (test_genesis_data) },
-	genesis_amount{ std::numeric_limits<nano::uint128_t>::max () },
-	burn_account{ nano::account{ 0 } }
+	genesis_amount{ nano::is_fastcoin_network (network_type) ? nano::uint128_t{ 0 } : std::numeric_limits<nano::uint128_t>::max () },
+	burn_account{ nano::account{ 0 } },
+	has_ledger_genesis{ !nano::is_fastcoin_network (network_type) }
 {
 	nano_beta_genesis->sideband_set (nano::block_sideband{
 	/* account */ nano_beta_genesis->account_field ().value (),
@@ -199,6 +205,15 @@ nano::ledger_constants::ledger_constants (nano::network_type network_type) :
 			epoch_v2_signer = nano_test_account;
 		}
 		break;
+		case nano::network_type::fastcoin_dev_network:
+		case nano::network_type::fastcoin_main_network:
+		case nano::network_type::fastcoin_test_network:
+		{
+			// Compatibility object only: never a ledger block or epoch authority.
+			genesis = std::make_shared<nano::open_block> (nano::block_hash{ 0 }, nano::account{}, nano::account{}, nullptr);
+			genesis->sideband_set (nano::block_sideband{});
+			return; // No Fastcoin epochs are registered until a future upgrade.
+		}
 		default:
 			release_assert (false, "invalid network");
 			break;
@@ -237,11 +252,12 @@ nano::hardened_constants::hardened_constants () :
 
 nano::node_constants::node_constants (nano::network_constants const & network_constants)
 {
+	const bool fastcoin = network_constants.is_fastcoin_network ();
 	backup_interval = std::chrono::minutes (5);
 	search_pending_interval = network_constants.is_dev_network () ? std::chrono::seconds (1) : std::chrono::seconds (5 * 60);
 	unchecked_cleaning_interval = std::chrono::minutes (30);
-	weight_interval = network_constants.is_dev_network () ? std::chrono::seconds (1) : std::chrono::minutes (5);
-	weight_cutoff = (network_constants.is_live_network () || network_constants.is_test_network ()) ? std::chrono::weeks (2) : std::chrono::days (1);
+	weight_interval = network_constants.is_dev_network () && !fastcoin ? std::chrono::seconds (1) : std::chrono::minutes (5);
+	weight_cutoff = (network_constants.is_live_network () || network_constants.is_test_network () || fastcoin) ? std::chrono::weeks (2) : std::chrono::days (1);
 }
 
 /*

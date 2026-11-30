@@ -5,6 +5,7 @@
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/voting_policy.hpp>
 #include <nano/store/ledger/final_vote.hpp>
 #include <nano/test_common/ledger_context.hpp>
@@ -12,6 +13,31 @@
 #include <nano/test_common/testutil.hpp>
 
 #include <gtest/gtest.h>
+
+#include <atomic>
+#include <memory>
+
+namespace
+{
+class switchable_claim_verifier final : public nano::fastcoin::claim_verifier
+{
+public:
+
+	nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
+	{
+		nano::fastcoin::state_claim_verification_result result;
+		result.status = valid.load () ? nano::fastcoin::claim_verification_status::valid : nano::fastcoin::claim_verification_status::invalid;
+		result.bitcoin_genesis[0] = 1;
+		std::copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
+		if (valid.load ())
+		{
+			result.outputs.push_back ({ 0, nano::amount{ 1 } });
+		}
+		return result;
+	}
+	std::atomic_bool valid{ true };
+};
+}
 
 /*
  * vote

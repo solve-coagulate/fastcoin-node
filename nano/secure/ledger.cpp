@@ -11,6 +11,7 @@
 #include <nano/lib/work.hpp>
 #include <nano/node/make_store.hpp>
 #include <nano/secure/common.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_processor.hpp>
 #include <nano/secure/ledger_rollback.hpp>
@@ -120,13 +121,31 @@ void nano::ledger::initialize ()
 		auto const transaction = store.tx_begin_read ();
 		is_initialized = (store.account.begin (transaction) != store.account.end (transaction));
 	}
-	if (!is_initialized && store.get_mode () != nano::store::open_mode::read_only)
+	if (!is_initialized && store.get_mode () != nano::store::open_mode::read_only && constants.has_ledger_genesis)
 	{
 		// Store was empty meaning we just created it, seed it with genesis state
 		logger.info (nano::log::type::ledger, "Initializing ledger with genesis: {}", constants.genesis->hash ());
 
 		auto transaction = store.tx_begin_write ();
 		seed_genesis (store, transaction, constants, options);
+	}
+	else if (!is_initialized && !constants.has_ledger_genesis)
+	{
+		logger.info (nano::log::type::ledger, "Initializing empty Fastcoin ledger; supply starts at zero");
+		if (store.get_mode () != nano::store::open_mode::read_only)
+		{
+			release_assert (!(options.enable_pruning && options.enable_topo_index), "pruning is incompatible with the topo index, initialize a pruned ledger with --disable_topo_index");
+			auto transaction = store.tx_begin_write ();
+			if (options.enable_pruning)
+			{
+				store.meta.put_flag (transaction, nano::store::meta_key::pruning_enabled, true);
+			}
+			if (options.enable_topo_index)
+			{
+				store.meta.put_flag (transaction, nano::store::meta_key::topo_index_enabled, true);
+			}
+			store.meta.put_version (transaction, nano::store::ledger_store::version_current);
+		}
 	}
 
 	// Load ledger flags
@@ -250,6 +269,9 @@ void nano::ledger::initialize ()
 
 	// Use larger precision types to detect potential overflow issues
 	nano::uint256_t active_balance, pending_balance, burned_balance;
+	auto outpoint_transaction = store.tx_begin_read ();
+	auto const issued = store.fastcoin_outpoint.total_issued (outpoint_transaction).number ();
+	auto const expected_supply = nano::uint256_t{ constants.genesis_amount } + nano::uint256_t{ issued };
 
 	if (generate_cache_flags.consistency_check)
 	{
@@ -309,7 +331,7 @@ void nano::ledger::initialize ()
 		release_assert (pending_balance <= std::numeric_limits<nano::uint128_t>::max ());
 		release_assert (burned_balance <= std::numeric_limits<nano::uint128_t>::max ());
 
-		release_assert (active_balance + pending_balance + burned_balance == constants.genesis_amount, "ledger corruption detected: account and pending balances do not match genesis amount", to_string (active_balance) + " + " + to_string (pending_balance) + " + " + to_string (burned_balance) + " != " + to_string (constants.genesis_amount));
+		release_assert (active_balance + pending_balance + burned_balance == expected_supply, "ledger corruption detected: account and pending balances do not match genesis plus backed issuance", to_string (active_balance) + " + " + to_string (pending_balance) + " + " + to_string (burned_balance) + " != " + to_string (expected_supply));
 		release_assert (active_balance == rep_weights.get_weight_committed (), "ledger corruption detected: active balance does not match committed representative weights", to_string (active_balance) + " != " + to_string (rep_weights.get_weight_committed ()));
 		release_assert (pending_balance + burned_balance == rep_weights.get_weight_unused (), "ledger corruption detected: pending balance does not match unused representative weights", to_string (pending_balance) + " != " + to_string (rep_weights.get_weight_unused ()));
 
@@ -324,7 +346,7 @@ void nano::ledger::initialize ()
 	{
 		logger.debug (nano::log::type::ledger, "Verifying total weights consistency...");
 
-		rep_weights.verify_consistency (static_cast<nano::uint128_t> (burned_balance));
+		rep_weights.verify_consistency (static_cast<nano::uint128_t> (burned_balance), static_cast<nano::uint128_t> (expected_supply));
 
 		logger.debug (nano::log::type::ledger, "Total weights consistency verified");
 	}
@@ -343,11 +365,24 @@ void nano::ledger::initialize ()
 	nano::log::as_nano (rep_weights.get_weight_unused ()));
 
 	initialize_extended_ledger_indices ();
+	if (!constants.has_ledger_genesis)
+	{
+		auto transaction = tx_begin_read ();
+		for (auto i = store.account.begin (transaction), end = store.account.end (transaction); i != end; ++i)
+		{
+			auto const confirmed = store.confirmation_height.get (transaction, i->first);
+			if (!confirmed || i->second.block_count > confirmed->height) unconfirmed_accounts.emplace (i->first, i->second);
+		}
+		refresh_voting_weights_impl (transaction);
+	}
 }
 
 void nano::ledger::verify_consistency (secure::transaction const & transaction) const
 {
-	rep_weights.verify_consistency (0); // It's impractical to recompute burned weight, so we skip it here
+	auto const issued = store.fastcoin_outpoint.total_issued (transaction).number ();
+	auto const expected_supply = nano::uint256_t{ constants.genesis_amount } + nano::uint256_t{ issued };
+	release_assert (expected_supply <= std::numeric_limits<nano::uint128_t>::max (), "configured supply exceeds balance capacity");
+	rep_weights.verify_consistency (0, static_cast<nano::uint128_t> (expected_supply)); // It's impractical to recompute burned weight, so we skip it here
 }
 
 bool nano::ledger::block_uncemented (secure::transaction const & transaction, nano::block_hash const & hash) const
@@ -400,7 +435,7 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 	};
 
 	auto get_dependencies = [&] (std::shared_ptr<nano::block> const & block) {
-		auto dep_hashes = block->dependencies ();
+		auto dep_hashes = dependencies (transaction, *block);
 		std::array<std::shared_ptr<nano::block>, dep_hashes.size ()> deps{};
 		for (size_t i = 0; i < dep_hashes.size (); ++i)
 		{
@@ -423,10 +458,25 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 		return deps;
 	};
 
+	bool maturity_blocked = false;
 	auto resolve = [&] (std::shared_ptr<nano::block> const & block) -> bool {
+		if (!claim_mature (transaction, *block))
+		{
+			maturity_blocked = true;
+			return false;
+		}
 		// We must only cement blocks that have their dependencies cemented
 		debug_assert (dependencies_cemented (transaction, *block));
+		auto const eligibility = voting_ancestry.find (block->hash ());
+		auto const eligibility_changed = eligibility != voting_ancestry.end () && !eligibility->second;
+		remove_voting_ancestry (transaction, *block);
 		cement_one (transaction, *block);
+		if (eligibility_changed)
+		{
+			// A fresh mature verdict can cement before the worker publishes its refreshed weights.
+			// Publish before any transaction refresh releases the writer guard.
+			refresh_voting_weights (transaction);
+		}
 
 		result.push_back (block);
 
@@ -447,11 +497,12 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 
 	// Walk the dependency tree depth-first, cementing blocks bottom-up, newly cemented blocks are collected in result
 	auto dfs_result = nano::bounded_dfs (start_block, max_blocks, is_resolved, get_dependencies, resolve);
+	// The DFS counts a stopped callback as resolved, even when maturity denied cementing.
+	if (maturity_blocked) --dfs_result.resolved;
 	debug_assert (dfs_result.resolved == result.size ());
 
 	stats.inc (nano::stat::type::ledger, dfs_result.overflow ? nano::stat::detail::cementing_overflow : nano::stat::detail::cementing);
 	stats.inc (nano::stat::type::ledger, nano::stat::detail::cemented, dfs_result.resolved);
-
 	return result;
 }
 
@@ -460,6 +511,11 @@ void nano::ledger::cement_one (secure::write_transaction & transaction, nano::bl
 	debug_assert ((!store.confirmation_height.get (transaction, block.account ()) && block.sideband ().height == 1) || store.confirmation_height.get (transaction, block.account ()).value ().height + 1 == block.sideband ().height);
 	confirmation_height_info info{ block.sideband ().height, block.hash () };
 	store.confirmation_height.put (transaction, block.account (), info);
+	if (!constants.has_ledger_genesis)
+	{
+		auto current = unconfirmed_accounts.find (block.account ());
+		if (current != unconfirmed_accounts.end () && current->second.block_count == info.height) unconfirmed_accounts.erase (current);
+	}
 	++cache.cemented_count;
 
 	stats.inc (nano::stat::type::confirmation_height, nano::stat::detail::blocks_cemented);
@@ -474,6 +530,7 @@ nano::block_status nano::ledger::process (secure::write_transaction const & tran
 	if (processor.result == nano::block_status::progress)
 	{
 		++cache.block_count;
+		publish_dirty_voting_weights (transaction);
 	}
 	return processor.result;
 }
@@ -583,6 +640,11 @@ bool nano::ledger::bootstrap_height_reached () const
 
 nano::rep_weight_map nano::ledger::rep_weights_snapshot () const
 {
+	if (!constants.has_ledger_genesis)
+	{
+		std::lock_guard guard{ voting_weights_mutex };
+		return voting_weights;
+	}
 	if (!bootstrap_height_reached ())
 	{
 		nano::rep_weight_map result;
@@ -598,6 +660,12 @@ nano::rep_weight_map nano::ledger::rep_weights_snapshot () const
 
 nano::uint128_t nano::ledger::weight (nano::account const & account) const
 {
+	if (!constants.has_ledger_genesis)
+	{
+		std::lock_guard guard{ voting_weights_mutex };
+		auto entry = voting_weights.find (account);
+		return entry != voting_weights.end () ? entry->second : 0;
+	}
 	if (!bootstrap_height_reached ())
 	{
 		auto weight = bootstrap_weights.representatives.find (account);
@@ -615,6 +683,17 @@ nano::uint128_t nano::ledger::weight (nano::account const & account) const
 
 nano::rep_weight_map nano::ledger::weights (std::span<nano::account const> reps) const
 {
+	if (!constants.has_ledger_genesis)
+	{
+		nano::rep_weight_map result;
+		std::lock_guard guard{ voting_weights_mutex };
+		for (auto const & rep : reps)
+		{
+			auto entry = voting_weights.find (rep);
+			result[rep] = entry != voting_weights.end () ? entry->second : 0;
+		}
+		return result;
+	}
 	if (!bootstrap_height_reached ())
 	{
 		nano::rep_weight_map result;
@@ -635,6 +714,16 @@ nano::rep_weight_map nano::ledger::weights (std::span<nano::account const> reps)
 void nano::ledger::weights (std::span<nano::account const> reps, std::span<nano::uint128_t> weights) const
 {
 	release_assert (reps.size () == weights.size ());
+	if (!constants.has_ledger_genesis)
+	{
+		std::lock_guard guard{ voting_weights_mutex };
+		for (size_t i = 0; i < reps.size (); ++i)
+		{
+			auto entry = voting_weights.find (reps[i]);
+			weights[i] = entry != voting_weights.end () ? entry->second : 0;
+		}
+		return;
+	}
 
 	if (!bootstrap_height_reached ())
 	{
@@ -653,6 +742,186 @@ void nano::ledger::weights (std::span<nano::account const> reps, std::span<nano:
 nano::uint128_t nano::ledger::weight_exact (secure::transaction const & txn_a, nano::account const & representative_a) const
 {
 	return store.rep_weight.get (txn_a, representative_a);
+}
+
+void nano::ledger::refresh_voting_weights (secure::write_transaction const & transaction)
+{
+	if (!constants.has_ledger_genesis) refresh_voting_weights_impl (transaction);
+}
+
+void nano::ledger::refresh_claim_voting_weights (secure::write_transaction const & transaction, std::span<nano::block_hash const> claims)
+{
+	if (constants.has_ledger_genesis) return;
+
+	std::vector<nano::block_hash> pending (claims.begin (), claims.end ());
+	while (!pending.empty ())
+	{
+		auto const hash = pending.back ();
+		pending.pop_back ();
+		auto const entry = voting_ancestry.find (hash);
+		if (entry == voting_ancestry.end ()) continue;
+
+		auto const was_eligible = entry->second;
+		voting_ancestry.erase (entry);
+		if (voting_ancestry_eligible (transaction, hash) == was_eligible) continue;
+
+		// Dependents only observe this vertex's eligibility. Stop at an unchanged
+		// result, such as an immature claim further along the same account chain.
+		if (auto const dependents = voting_dependents.find (hash); dependents != voting_dependents.end ())
+		{
+			pending.insert (pending.end (), dependents->second.begin (), dependents->second.end ());
+		}
+
+		if (auto const account = any.block_account (transaction, hash))
+		{
+			if (auto const current = unconfirmed_accounts.find (*account); current != unconfirmed_accounts.end () && current->second.head == hash)
+			{
+				dirty_voting_accounts.insert (*account);
+				dirty_voting_reps.insert (current->second.representative);
+			}
+		}
+	}
+	publish_dirty_voting_weights (transaction);
+}
+
+void nano::ledger::refresh_voting_weights_impl (secure::transaction const & transaction)
+{
+	voting_ancestry.clear ();
+	voting_dependents.clear ();
+	excluded_voting_accounts.clear ();
+	excluded_voting_weights.clear ();
+	for (auto const & entry : unconfirmed_accounts)
+	{
+		update_voting_exclusion (transaction, entry.first);
+	}
+
+	auto eligible = rep_weights.get_all ();
+	for (auto const & [rep, excluded] : excluded_voting_weights)
+	{
+		if (auto it = eligible.find (rep); it != eligible.end ())
+		{
+			it->second = eligible_voting_weight (rep, it->second);
+			if (it->second == 0) eligible.erase (it);
+		}
+	}
+	dirty_voting_accounts.clear ();
+	dirty_voting_reps.clear ();
+	std::lock_guard guard{ voting_weights_mutex };
+	voting_weights.swap (eligible);
+}
+
+bool nano::ledger::voting_ancestry_eligible (secure::transaction const & transaction, nano::block_hash const & head)
+{
+	std::unordered_set<nano::block_hash> settled;
+	std::vector<std::pair<nano::block_hash, bool>> pending{ { head, false } };
+	while (!pending.empty ())
+	{
+		auto const [hash, expanded] = pending.back ();
+		pending.pop_back ();
+		if (voting_ancestry.contains (hash) || settled.contains (hash)) continue;
+		auto block = any.block_get (transaction, hash);
+		if (block ? cemented.block_exists (transaction, *block) : any.block_pruned (transaction, hash))
+		{
+			settled.insert (hash);
+			continue;
+		}
+		if (!block)
+		{
+			voting_ancestry.emplace (hash, false);
+			continue;
+		}
+		auto const deps = dependencies (transaction, *block);
+		if (expanded)
+		{
+			// Index dependencies even when this claim is immature. A later verdict can
+			// affect any uncemented account chain or receive that depends on them.
+			for (auto const & dep : deps)
+			{
+				if (voting_ancestry.contains (dep))
+				{
+					voting_dependents[dep].insert (hash);
+				}
+			}
+			auto const valid = claim_mature (transaction, *block) && std::all_of (deps.begin (), deps.end (), [&] (auto const & dep) {
+				return dep.is_zero () || settled.contains (dep) || voting_ancestry.at (dep);
+			});
+			voting_ancestry.emplace (hash, valid);
+		}
+		else
+		{
+			pending.emplace_back (hash, true);
+			for (auto const & dep : deps)
+				if (!dep.is_zero () && !voting_ancestry.contains (dep)) pending.emplace_back (dep, false);
+		}
+	}
+	return settled.contains (head) || voting_ancestry.at (head);
+}
+
+void nano::ledger::remove_voting_ancestry (secure::transaction const & transaction, nano::block const & block)
+{
+	if (constants.has_ledger_genesis) return;
+
+	auto const hash = block.hash ();
+	voting_ancestry.erase (hash);
+	voting_dependents.erase (hash);
+	for (auto const & dep : dependencies (transaction, block))
+	{
+		if (auto const entry = voting_dependents.find (dep); entry != voting_dependents.end ())
+		{
+			entry->second.erase (hash);
+			if (entry->second.empty ()) voting_dependents.erase (entry);
+		}
+	}
+}
+
+void nano::ledger::update_voting_exclusion (secure::transaction const & transaction, nano::account const & account)
+{
+	if (auto it = excluded_voting_accounts.find (account); it != excluded_voting_accounts.end ())
+	{
+		auto const & info = it->second;
+		auto weight = excluded_voting_weights.find (info.representative);
+		release_assert (weight != excluded_voting_weights.end () && weight->second >= info.balance.number ());
+		weight->second -= info.balance.number ();
+		if (weight->second == 0) excluded_voting_weights.erase (weight);
+		excluded_voting_accounts.erase (it);
+	}
+	if (auto it = unconfirmed_accounts.find (account); it != unconfirmed_accounts.end ()
+		&& !it->second.balance.is_zero () && !voting_ancestry_eligible (transaction, it->second.head))
+	{
+		auto const & info = it->second;
+		excluded_voting_weights[info.representative] += info.balance.number ();
+		excluded_voting_accounts.emplace (account, info);
+	}
+}
+
+nano::uint128_t nano::ledger::eligible_voting_weight (nano::account const & rep, nano::uint128_t raw) const
+{
+	if (raw == 0) return 0; // The raw cache omits weights below its minimum.
+	if (auto it = excluded_voting_weights.find (rep); it != excluded_voting_weights.end ())
+	{
+		release_assert (raw >= it->second, "ineligible account balance exceeds representative weight");
+		raw -= it->second;
+	}
+	return raw < options.min_rep_weight ? 0 : raw;
+}
+
+void nano::ledger::publish_dirty_voting_weights (secure::transaction const & transaction)
+{
+	if (dirty_voting_accounts.empty ()) return;
+	for (auto const & account : dirty_voting_accounts)
+	{
+		update_voting_exclusion (transaction, account);
+	}
+	dirty_voting_accounts.clear ();
+
+	std::lock_guard guard{ voting_weights_mutex };
+	for (auto const & rep : dirty_voting_reps)
+	{
+		auto weight = eligible_voting_weight (rep, rep_weights.get (rep));
+		if (weight == 0) voting_weights.erase (rep);
+		else voting_weights[rep] = weight;
+	}
+	dirty_voting_reps.clear ();
 }
 
 // Rollback blocks until `block_a' doesn't exist or it tries to penetrate the confirmation height
@@ -684,6 +953,7 @@ bool nano::ledger::rollback (secure::write_transaction const & transaction_a, na
 			error = rollback.error;
 			if (!error)
 			{
+				remove_voting_ancestry (transaction_a, *block_l);
 				list_a.push_back (block_l);
 				--cache.block_count;
 			}
@@ -693,6 +963,7 @@ bool nano::ledger::rollback (secure::write_transaction const & transaction_a, na
 			error = true;
 		}
 	}
+	if (depth == 0) publish_dirty_voting_weights (transaction_a);
 	return error;
 }
 
@@ -716,11 +987,49 @@ nano::root nano::ledger::latest_root (secure::transaction const & transaction_a,
 	}
 }
 
+std::array<nano::block_hash, 2> nano::ledger::dependencies (secure::transaction const & transaction, nano::block const & block) const
+{
+	auto result = block.dependencies ();
+	// Persisted outpoints identify Bitcoin claims; their external txid is not a Nano dependency.
+	if (!constants.has_ledger_genesis && !result[1].is_zero () && block.type () == nano::block_type::state
+		&& store.fastcoin_outpoint.has_claim (transaction, block.hash ()))
+	{
+		result[1].clear ();
+	}
+	return result;
+}
+
+bool nano::ledger::claim_mature (secure::transaction const & transaction, nano::block const & block) const
+{
+	if (block.type () != nano::block_type::state || !block.is_receive ()) return true;
+	auto const & state = static_cast<nano::state_block const &> (block);
+	auto consumed = store.fastcoin_outpoint.for_claim_block (transaction, block.hash ());
+	if (consumed.empty ())
+	{
+		// An ordinary receive resolves to a Nano source. An unresolved increase
+		// without issuance records must never be authorized as a Bitcoin claim.
+		return any.block_exists_or_pruned (transaction, state.hashables.link.as_block_hash ());
+	}
+	if (!options.fastcoin_claim_verifier) return false;
+	auto verified = options.fastcoin_claim_verifier->verify_state_claim (state.hashables.account, state.hashables.link);
+	if (verified.status != nano::fastcoin::claim_verification_status::valid) return false;
+	for (auto const & [outpoint, record] : consumed)
+	{
+		if (outpoint.bitcoin_genesis != verified.bitcoin_genesis || outpoint.txid != verified.txid) return false;
+		auto const vout = outpoint.vout;
+		auto const raw_amount = record.raw_amount;
+		auto found = std::find_if (verified.outputs.begin (), verified.outputs.end (), [vout, raw_amount] (auto const & output) { return output.vout == vout && output.raw_amount == raw_amount; });
+		if (found == verified.outputs.end () || record.claim_block != block.hash () || record.account != state.hashables.account) return false;
+	}
+	// Admission checked the balance delta. Persisted output bindings remain
+	// authoritative after pruning removes the previous block body.
+	return true;
+}
+
 bool nano::ledger::dependencies_cemented (secure::transaction const & transaction, nano::block const & block) const
 {
-	release_assert (block.has_sideband ());
-	auto dependencies = block.dependencies ();
-	return std::all_of (dependencies.begin (), dependencies.end (), [this, &transaction] (nano::block_hash const & hash) {
+	auto const deps = dependencies (transaction, block);
+	return std::all_of (deps.begin (), deps.end (), [this, &transaction] (nano::block_hash const & hash) {
 		return hash.is_zero () || cemented.block_exists_or_pruned (transaction, hash);
 	});
 }
@@ -893,6 +1202,15 @@ nano::link nano::ledger::epoch_link (nano::epoch epoch) const
 
 void nano::ledger::update_account (secure::write_transaction const & transaction_a, nano::account const & account_a, nano::account_info const & old_a, nano::account_info const & new_a)
 {
+	if (!constants.has_ledger_genesis)
+	{
+		auto const confirmed = store.confirmation_height.get (transaction_a, account_a);
+		if (!new_a.head.is_zero () && (!confirmed || new_a.block_count > confirmed->height)) unconfirmed_accounts[account_a] = new_a;
+		else unconfirmed_accounts.erase (account_a);
+		dirty_voting_accounts.insert (account_a);
+		dirty_voting_reps.insert (old_a.representative);
+		dirty_voting_reps.insert (new_a.representative);
+	}
 	if (!new_a.head.is_zero ())
 	{
 		// Blocks that change neither representative nor balance, e.g. epoch blocks, keep the existing delegator index entry valid

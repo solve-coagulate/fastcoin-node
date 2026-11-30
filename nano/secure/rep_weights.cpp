@@ -10,32 +10,12 @@ nano::rep_weights::rep_weights (nano::store::ledger::rep_weight_view & rep_weigh
 
 void nano::rep_weights::add (store::write_transaction const & txn, nano::account const & rep, nano::uint128_t const & amount_add)
 {
-	auto const previous_weight = rep_weight_store.get (txn, rep);
-	auto const new_weight = previous_weight + amount_add;
-	release_assert (new_weight >= previous_weight, "new weight must be greater than or equal to previous weight");
-
-	put_store (txn, rep, previous_weight, new_weight);
-
-	std::lock_guard guard{ mutex };
-	put_cache (rep, new_weight);
-
-	weight_committed += amount_add;
-	weight_unused -= amount_add;
+	move_impl (txn, rep, 0, rep, amount_add, false);
 }
 
 void nano::rep_weights::sub (store::write_transaction const & txn, nano::account const & rep, nano::uint128_t const & amount_sub)
 {
-	auto const previous_weight = rep_weight_store.get (txn, rep);
-	auto const new_weight = previous_weight - amount_sub;
-	release_assert (new_weight <= previous_weight, "new weight must be less than or equal to previous weight");
-
-	put_store (txn, rep, previous_weight, new_weight);
-
-	std::lock_guard guard{ mutex };
-	put_cache (rep, new_weight);
-
-	weight_committed -= amount_sub;
-	weight_unused += amount_sub;
+	move_impl (txn, rep, amount_sub, rep, 0, false);
 }
 
 void nano::rep_weights::move (store::write_transaction const & txn, nano::account const & source_rep, nano::account const & dest_rep, nano::uint128_t const & amount)
@@ -45,39 +25,50 @@ void nano::rep_weights::move (store::write_transaction const & txn, nano::accoun
 
 void nano::rep_weights::move_add_sub (store::write_transaction const & txn, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest)
 {
-	if (source_rep == dest_rep) // The same rep on both sides only sees the balance difference
-	{
-		if (amount_dest > amount_source)
-		{
-			add (txn, dest_rep, amount_dest - amount_source);
-		}
-		else if (amount_source > amount_dest)
-		{
-			sub (txn, source_rep, amount_source - amount_dest);
-		}
-		return;
-	}
+	move_impl (txn, source_rep, amount_source, dest_rep, amount_dest, false);
+}
 
+void nano::rep_weights::move_issued (store::write_transaction const & txn, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest)
+{
+	move_impl (txn, source_rep, amount_source, dest_rep, amount_dest, true);
+}
+
+void nano::rep_weights::move_impl (store::write_transaction const & txn, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest, bool issued)
+{
 	auto const previous_weight_source = rep_weight_store.get (txn, source_rep);
-	auto const previous_weight_dest = rep_weight_store.get (txn, dest_rep);
-	release_assert (previous_weight_source >= amount_source, "source representative must have enough weight to move");
-
-	auto const new_weight_source = previous_weight_source - amount_source;
-	auto const new_weight_dest = previous_weight_dest + amount_dest;
-	release_assert (new_weight_dest >= previous_weight_dest, "new weight for destination representative must be greater than or equal to previous weight");
-
-	put_store (txn, source_rep, previous_weight_source, new_weight_source);
+	auto const previous_weight_dest = source_rep == dest_rep ? previous_weight_source : rep_weight_store.get (txn, dest_rep);
+	nano::uint128_t new_weight_source, new_weight_dest;
+	if (source_rep == dest_rep)
+	{
+		// Only the net balance change affects a shared representative.
+		auto const removed = amount_source > amount_dest ? amount_source - amount_dest : nano::uint128_t{ 0 };
+		auto const added = amount_dest > amount_source ? amount_dest - amount_source : nano::uint128_t{ 0 };
+		release_assert (previous_weight_source >= removed, "representative must have enough weight to subtract");
+		new_weight_dest = previous_weight_dest - removed + added;
+		release_assert (new_weight_dest >= previous_weight_dest - removed, "representative weight overflow");
+		new_weight_source = new_weight_dest;
+	}
+	else
+	{
+		release_assert (previous_weight_source >= amount_source, "source representative must have enough weight to move");
+		new_weight_source = previous_weight_source - amount_source;
+		new_weight_dest = previous_weight_dest + amount_dest;
+		release_assert (new_weight_dest >= previous_weight_dest, "representative weight overflow");
+		put_store (txn, source_rep, previous_weight_source, new_weight_source);
+	}
 	put_store (txn, dest_rep, previous_weight_dest, new_weight_dest);
 
-	// Both reps and the totals change under one lock, so a batch read sees the whole update or none of it
+	// Both reps and the totals change under one lock, so readers see the whole update.
 	std::lock_guard guard{ mutex };
 	put_cache (source_rep, new_weight_source);
-	put_cache (dest_rep, new_weight_dest);
-
+	if (source_rep != dest_rep) put_cache (dest_rep, new_weight_dest);
 	weight_committed += amount_dest;
 	weight_committed -= amount_source;
-	weight_unused += amount_source;
-	weight_unused -= amount_dest;
+	if (!issued)
+	{
+		weight_unused += amount_source;
+		weight_unused -= amount_dest;
+	}
 }
 
 void nano::rep_weights::put (nano::account const & rep, nano::uint128_t const & weight)
@@ -144,14 +135,14 @@ void nano::rep_weights::append_from (nano::rep_weights const & other)
 	weight_unused += other.weight_unused;
 }
 
-void nano::rep_weights::verify_consistency (nano::uint128_t const burn_balance) const
+void nano::rep_weights::verify_consistency (nano::uint128_t const burn_balance, nano::uint128_t const total_supply) const
 {
 	std::shared_lock guard{ mutex };
 
 	auto const total_weight = weight_committed + weight_unused;
-	release_assert (total_weight == std::numeric_limits<nano::uint128_t>::max (), "total weight exceeds maximum value", to_string (weight_committed) + " + " + to_string (weight_unused));
+	release_assert (total_weight == total_supply, "total weight does not match configured supply", to_string (weight_committed) + " + " + to_string (weight_unused) + " != " + to_string (total_supply));
 
-	auto const expected_total = std::numeric_limits<nano::uint128_t>::max () - burn_balance;
+	auto const expected_total = total_supply - burn_balance;
 	release_assert (weight_committed <= expected_total, "total weight does not match expected value accounting for burn", to_string (weight_committed) + " + " + to_string (weight_unused) + " != " + to_string (expected_total) + " (burn: " + to_string (burn_balance) + ")");
 
 	auto const cached_weight = std::accumulate (rep_amounts.begin (), rep_amounts.end (), nano::uint256_t{ 0 }, [] (nano::uint256_t sum, const auto & entry) {

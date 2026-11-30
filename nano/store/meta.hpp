@@ -22,6 +22,12 @@ enum class meta_key : uint64_t
 	account_receivable_by_amount_index_enabled = 17,
 	account_delegator_by_weight_index_enabled = 18,
 	account_block_by_height_index_enabled = 19,
+
+	// Fastcoin immutable ledger identity
+	fastcoin_network_id = 20,
+	fastcoin_issued_supply = 21,
+	fastcoin_bitcoin_network = 22,
+	fastcoin_required_confirmations = 23,
 };
 
 class meta_view
@@ -36,10 +42,10 @@ public:
 	bool get_flag (nano::store::transaction const &, nano::store::meta_key) const;
 	void put_flag (nano::store::write_transaction const &, nano::store::meta_key, bool value);
 
-private:
 	std::optional<nano::uint256_union> get_value (nano::store::transaction const &, nano::store::meta_key) const;
 	void put_value (nano::store::write_transaction const &, nano::store::meta_key, nano::uint256_union const & value);
 
+private:
 	nano::store::backend & backend;
 };
 }

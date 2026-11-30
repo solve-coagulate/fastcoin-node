@@ -353,7 +353,8 @@ nano::uint128_t nano::online_reps::delta () const
 	auto weight = static_cast<nano::uint256_t> (std::max ({ cached_online, cached_trended, config.online_weight_minimum.number () }));
 	auto delta = ((weight * online_weight_quorum) / 100).convert_to<nano::uint128_t> ();
 	release_assert (delta >= config.online_weight_minimum.number () / 100 * online_weight_quorum);
-	return delta;
+	// A zero online-weight floor is valid for genesis, but quorum must never be zero
+	return std::max (delta, nano::uint128_t{ 1 });
 }
 
 std::vector<nano::account> nano::online_reps::list ()

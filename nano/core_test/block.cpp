@@ -8,6 +8,7 @@
 #include <nano/node/endpoint.hpp>
 #include <nano/secure/network_params.hpp>
 #include <nano/test_common/testutil.hpp>
+#include <nano/test_common/random.hpp>
 
 #include <gtest/gtest.h>
 
@@ -472,6 +473,48 @@ TEST (blocks, work_version)
 	ASSERT_EQ (nano::work_version::work_1, nano::change_block ().work_version ());
 	ASSERT_EQ (nano::work_version::work_1, nano::open_block ().work_version ());
 	ASSERT_EQ (nano::work_version::work_1, nano::state_block ().work_version ());
+}
+
+TEST (fastcoin_state_link, standard_state_shape_encoding_json_and_hash_domain)
+{
+	nano::keypair key;
+	auto const previous = nano::test::random_hash ();
+	auto const txid = nano::test::random_hash ();
+	auto original = std::make_shared<nano::state_block> (key.pub, previous, key.pub, 123, txid, key.prv, key.pub, 0x1234);
+	ASSERT_EQ (nano::block_type::state, original->type ());
+	ASSERT_EQ (nano::state_block::size, nano::block::size (original->type ()));
+	ASSERT_EQ (txid, original->hashables.link);
+	ASSERT_FALSE (nano::validate_message (key.pub, original->hash (), original->signature));
+
+	std::vector<uint8_t> framed;
+	{
+		nano::vectorstream stream{ framed };
+		nano::serialize_block (stream, *original);
+	}
+	ASSERT_EQ (1 + nano::state_block::size, framed.size ());
+	ASSERT_EQ (static_cast<uint8_t> (nano::block_type::state), framed[0]);
+	{
+		nano::bufferstream stream{ framed.data (), framed.size () };
+		auto decoded = nano::deserialize_block (stream);
+		ASSERT_NE (nullptr, decoded);
+		ASSERT_EQ (*original, *decoded);
+		ASSERT_EQ (original->hash (), decoded->hash ());
+		ASSERT_TRUE (nano::at_end (stream));
+	}
+
+	std::string json;
+	original->serialize_json (json);
+	std::stringstream json_stream{ json };
+	boost::property_tree::ptree tree;
+	boost::property_tree::read_json (json_stream, tree);
+	ASSERT_EQ ("state", tree.get<std::string> ("type"));
+	ASSERT_EQ (txid.to_string (), tree.get<std::string> ("link"));
+	auto from_json = nano::deserialize_block_json (tree);
+	ASSERT_NE (nullptr, from_json);
+	ASSERT_EQ (*original, *from_json);
+
+	nano::state_block ordinary (key.pub, previous, key.pub, 123, txid, key.prv, key.pub, 0x1234);
+	ASSERT_EQ (ordinary.hash (), original->hash ());
 }
 
 TEST (block_uniquer, null)

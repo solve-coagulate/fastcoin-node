@@ -21,7 +21,18 @@ enum class network_type : uint16_t
 	nano_live_network = 0x5243, // 'R', 'C'
 	// Normal work parameters, secret test genesis key, test IP ports
 	nano_test_network = 0x5258, // 'R', 'X'
+	// Isolated Fastcoin development network. Never shares Nano's wire ID.
+	fastcoin_dev_network = 0x4650, // 'F', 'P'
+	fastcoin_main_network = 0x464D, // 'F', 'M'
+	fastcoin_test_network = 0x4654, // 'F', 'T'
 };
+
+constexpr bool is_fastcoin_network (nano::network_type network)
+{
+	return network == nano::network_type::fastcoin_dev_network
+	|| network == nano::network_type::fastcoin_main_network
+	|| network == nano::network_type::fastcoin_test_network;
+}
 
 std::string_view to_string (nano::network_type);
 std::optional<nano::network_type> parse_network (std::string);

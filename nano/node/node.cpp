@@ -32,6 +32,7 @@
 #include <nano/node/endpoint.hpp>
 #include <nano/node/epoch_upgrader.hpp>
 #include <nano/node/fork_cache.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/ledger_notifications.hpp>
 #include <nano/node/local_block_broadcaster.hpp>
 #include <nano/node/local_vote_history.hpp>
@@ -93,10 +94,13 @@
 #include <boost/property_tree/json_parser.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <future>
 #include <sstream>
+#include <stdexcept>
+#include <utility>
 
 nano::node::node (uint16_t peering_port_a, std::filesystem::path const & application_path_a, nano::work_pool & work_a, nano::node_flags flags_a, unsigned seq) :
 	node (
@@ -120,6 +124,9 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	stats{ *stats_impl },
 	store_impl{ nano::make_store (logger, stats, application_path_a, network_params.ledger, flags.read_only, true, config) },
 	store{ *store_impl },
+	fastcoin_bitcoin_service_impl{ config.fastcoin_bitcoin_enabled
+		? std::make_shared<nano::fastcoin::bitcoin_service> (config, logger)
+		: nullptr },
 	wallets_backend_impl{ std::make_unique<nano::wallet::lmdb::wallets_backend_lmdb> (application_path_a / "wallets.ldb", config.lmdb_config) },
 	wallets_backend{ *wallets_backend_impl },
 	ledger_impl{ std::make_unique<nano::ledger> (store, network_params, stats, logger,
@@ -130,7 +137,9 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	// Auto-populating extended indices is a live node behavior, hence the inactive_node gate
 	.enable_pruning = flags_a.enable_pruning,
 	.enable_topo_index = !flags_a.disable_topo_index,
-	.enable_extended_ledger_index = config.extended_ledger_index && !flags_a.inactive_node }) },
+	.enable_extended_ledger_index = config.extended_ledger_index && !flags_a.inactive_node,
+	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier :
+		std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_bitcoin_service_impl) }) },
 	ledger{ *ledger_impl },
 	observers_impl{ std::make_unique<nano::node_observers> () },
 	observers{ *observers_impl },
@@ -248,6 +257,149 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	node_seq{ seq }
 {
 	logger.debug (nano::log::type::node, "Constructing node...");
+	if (network_params.network.is_fastcoin_network ())
+	{
+		if (auto const error = config.fastcoin_profile_error (); !error.empty ()) throw std::runtime_error (error);
+		auto bitcoin_network_code = [&] () -> uint64_t {
+			if (config.fastcoin_bitcoin_network == "regtest") return 1;
+			if (config.fastcoin_bitcoin_network == "testnet4") return 2;
+			if (config.fastcoin_bitcoin_network == "mainnet") return 3;
+			throw std::runtime_error ("Fastcoin ledger identity cannot be established: unsupported Bitcoin network '" + config.fastcoin_bitcoin_network + "'");
+		} ();
+		auto expected_network_id = nano::uint256_union{ config.network_identifier () };
+		auto expected_bitcoin_network = nano::uint256_union{ bitcoin_network_code };
+		auto expected_confirmations = nano::uint256_union{ config.fastcoin_bitcoin_required_confirmations };
+		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 3>{ {
+			{ nano::store::meta_key::fastcoin_network_id, expected_network_id },
+			{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network },
+			{ nano::store::meta_key::fastcoin_required_confirmations, expected_confirmations }
+		} };
+
+		bool ledger_empty;
+		bool any_identity_value = false;
+		bool complete_identity = true;
+		bool identity_matches = true;
+		{
+			auto transaction = store.tx_begin_read ();
+			ledger_empty = store.empty (transaction);
+			for (auto const & [key, expected] : expected_identity)
+			{
+				auto stored = store.meta.get_value (transaction, key);
+				any_identity_value |= stored.has_value ();
+				complete_identity &= stored.has_value ();
+				identity_matches &= stored && *stored == expected;
+			}
+		}
+		if (complete_identity)
+		{
+			if (!identity_matches)
+			{
+				throw std::runtime_error ("Fastcoin ledger identity mismatch: configured Fastcoin network ID, Bitcoin network, or required confirmations differ from the values stored in this ledger");
+			}
+		}
+		else if (any_identity_value)
+		{
+			throw std::runtime_error ("Fastcoin ledger identity metadata is incomplete; refusing to open this ledger");
+		}
+		else if (!ledger_empty)
+		{
+			throw std::runtime_error ("Fastcoin ledger has no bound network identity; refusing to adopt a populated legacy ledger. Use a fresh ledger directory or an explicit migration");
+		}
+		else if (store.get_mode () == nano::store::open_mode::read_only)
+		{
+			throw std::runtime_error ("Fastcoin ledger is empty but unbound and opened read-only; open it writable once to initialize its network identity");
+		}
+		else
+		{
+			auto transaction = store.tx_begin_write ();
+			for (auto const & [key, expected] : expected_identity)
+			{
+				store.meta.put_value (transaction, key, expected);
+			}
+		}
+	}
+	if (fastcoin_bitcoin_service_impl)
+	{
+		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
+		// Restore unfinalized claims before starting the verifier worker.
+		{
+			auto transaction = ledger.tx_begin_read ();
+			for (auto const & info : store.fastcoin_outpoint.claims (transaction))
+			{
+				auto block = ledger.any.block_get (transaction, info.claim_block);
+				if (!block || ledger.cemented.block_exists_or_pruned (transaction, info.claim_block)) continue;
+				auto const link = block->link_field ().value ();
+				fastcoin_bitcoin_service_impl->track_immature_claim (info.account, link, info.claim_block);
+				fastcoin_bitcoin_service_impl->verify_state_claim (info.account, link);
+			}
+		}
+		cementing_set.cemented_observers.add ([this] (auto const & block) {
+			fastcoin_bitcoin_service_impl->forget_immature_claim (block->hash ());
+		});
+		ledger_notifications.blocks_rolled_back.add ([this] (auto const & blocks, auto const &) {
+			for (auto const & block : blocks) fastcoin_bitcoin_service_impl->forget_immature_claim (block->hash ());
+		});
+		fastcoin_bitcoin_service_impl->set_claim_change_trigger ([this] (auto const & hashes, auto status) {
+			{
+				auto transaction = ledger.tx_begin_write ();
+				for (auto const & hash : hashes)
+				{
+					auto block = ledger.any.block_get (transaction, hash);
+					if (!block || ledger.cemented.block_exists_or_pruned (transaction, hash))
+					{
+						fastcoin_bitcoin_service_impl->forget_immature_claim (hash);
+						continue;
+					}
+					if (status != nano::fastcoin::claim_verification_status::invalid
+						|| store.final_vote.get (transaction, block->qualified_root ())) continue;
+
+					std::deque<std::shared_ptr<nano::block>> rolled_back;
+					auto const rollback_error = ledger.rollback (transaction, hash, rolled_back);
+					if (!rolled_back.empty ())
+					{
+						logger.warn (nano::log::type::node, "{} unfinalized Fastcoin claim {} after Bitcoin disappearance",
+						rollback_error ? "Partially rolled back" : "Rolled back", hash);
+						// Even a bounded/partial rollback removed real blocks. Publish them so
+						// ordinary observers release their elections, history and verifier pins.
+						ledger_notifications.notify_rolled_back (transaction, std::move (rolled_back), block->qualified_root ());
+					}
+				}
+				ledger.refresh_claim_voting_weights (transaction, hashes);
+			}
+			if (status == nano::fastcoin::claim_verification_status::valid)
+			{
+				auto transaction = ledger.tx_begin_read ();
+				for (auto const & hash : hashes)
+				{
+					auto block = ledger.any.block_get (transaction, hash);
+					if (block && !ledger.cemented.block_exists_or_pruned (transaction, hash))
+					{
+						scheduler.priority.activate (transaction, block->account ());
+					}
+				}
+				cementing_set.retry_deferred ();
+			}
+		});
+		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this] {
+			{
+				auto transaction = ledger.tx_begin_write ();
+				ledger.refresh_voting_weights (transaction);
+			}
+			if (!fastcoin_bitcoin_service_impl->is_synchronized ()) return;
+			// Repopulate evicted verdict keys from Nano's bounded unchecked queue on view changes.
+			auto transaction = ledger.tx_begin_read ();
+			unchecked.for_each ([this, &transaction] (nano::unchecked_key const &, nano::unchecked_info const & info) {
+				if (info.block->type () != nano::block_type::state) return;
+				auto const & state = static_cast<nano::state_block const &> (*info.block);
+				auto previous = state.previous ().is_zero () ? std::optional<nano::amount>{ nano::amount{ 0 } } : ledger.any.block_balance (transaction, state.previous ());
+				if (previous && state.hashables.balance > *previous && !state.hashables.link.is_zero ()
+					&& !ledger.any.block_exists_or_pruned (transaction, state.hashables.link.as_block_hash ()))
+				{
+					fastcoin_bitcoin_service_impl->verify_state_claim (state.hashables.account, state.hashables.link);
+				}
+			});
+		});
+	}
 
 	// Prioritize bootstrapping accounts with stale elections to find alternative forks
 	active.election_stale.add ([this] (auto const & election) {
@@ -342,8 +494,15 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	logger.info (nano::log::type::node, "Version: {}", NANO_VERSION_STRING);
 	logger.info (nano::log::type::node, "Build information: {}", BUILD_INFO);
 	logger.info (nano::log::type::node, "Active network: {}", network_label);
-	logger.info (nano::log::type::node, "Genesis block: {}", config.network_params.ledger.genesis->hash ());
-	logger.info (nano::log::type::node, "Genesis account: {}", config.network_params.ledger.genesis->account ());
+	if (config.network_params.ledger.has_ledger_genesis)
+	{
+		logger.info (nano::log::type::node, "Genesis block: {}", config.network_params.ledger.genesis->hash ());
+		logger.info (nano::log::type::node, "Genesis account: {}", config.network_params.ledger.genesis->account ());
+	}
+	else
+	{
+		logger.info (nano::log::type::node, "Fastcoin ledger starts empty; network ID: {}", config.network_identifier ());
+	}
 	logger.info (nano::log::type::node, "Node ID: {}", nano::log::as_node_id (node_id.pub));
 	logger.info (nano::log::type::node, "Database backend: {}", store.get_vendor ());
 	logger.info (nano::log::type::node, "Data path: {}", application_path.string ());
@@ -373,7 +532,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 		burst_ratio);
 	}
 
-	if (!block_or_pruned_exists (config.network_params.ledger.genesis->hash ()))
+	if (config.network_params.ledger.has_ledger_genesis && !block_or_pruned_exists (config.network_params.ledger.genesis->hash ()))
 	{
 		logger.critical (nano::log::type::node, "Genesis block not found. This commonly indicates a configuration issue, check that the --network or --data_path command line arguments are correct, and also the ledger backend node config option. If using a read-only CLI command a ledger must already exist, start the node with --daemon first.");
 
@@ -540,6 +699,10 @@ void nano::node::process_local_async (std::shared_ptr<nano::block> const & block
 
 void nano::node::start ()
 {
+	if (fastcoin_bitcoin_service_impl)
+	{
+		fastcoin_bitcoin_service_impl->start ();
+	}
 	network.start ();
 	network_reachout.start ();
 	message_processor.start ();
@@ -617,6 +780,10 @@ void nano::node::stop ()
 	}
 
 	logger.info (nano::log::type::node, "Stopping...");
+	if (fastcoin_bitcoin_service_impl)
+	{
+		fastcoin_bitcoin_service_impl->stop ();
+	}
 
 	tcp_listener.stop ();
 	online_reps.stop ();
@@ -966,7 +1133,7 @@ nano::messages::telemetry_data nano::node::local_telemetry () const
 	telemetry_data.protocol_version = network_params.network.protocol_version;
 	telemetry_data.uptime = std::chrono::duration_cast<std::chrono::seconds> (std::chrono::steady_clock::now () - startup_time).count ();
 	telemetry_data.unchecked_count = unchecked.count ();
-	telemetry_data.genesis_block = network_params.ledger.genesis->hash ();
+	telemetry_data.genesis_block = config.network_identifier ();
 	telemetry_data.peer_count = nano::narrow_cast<decltype (telemetry_data.peer_count)> (network.size ());
 	telemetry_data.account_count = ledger.account_count ();
 	telemetry_data.major_version = nano::get_major_node_version ();

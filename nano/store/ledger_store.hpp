@@ -5,6 +5,7 @@
 #include <nano/store/common.hpp>
 #include <nano/store/fwd.hpp>
 #include <nano/store/write_queue.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -62,6 +63,7 @@ private:
 	std::unique_ptr<nano::store::ledger::pruned_view> pruned_impl;
 	std::unique_ptr<nano::store::ledger::peer_view> peer_impl;
 	std::unique_ptr<nano::store::ledger::confirmation_height_view> confirmation_height_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_outpoint_view> fastcoin_outpoint_impl;
 	std::unique_ptr<nano::store::ledger::final_vote_view> final_vote_impl;
 	std::unique_ptr<nano::store::ledger::topology_view> topology_impl;
 	std::unique_ptr<nano::store::ledger::meta_view> meta_impl;
@@ -83,6 +85,7 @@ public:
 	nano::store::ledger::pruned_view & pruned;
 	nano::store::ledger::peer_view & peer;
 	nano::store::ledger::confirmation_height_view & confirmation_height;
+	nano::store::ledger::fastcoin_outpoint_view & fastcoin_outpoint;
 	nano::store::ledger::final_vote_view & final_vote;
 	nano::store::ledger::topology_view & topology;
 	nano::store::ledger::meta_view & meta;
@@ -97,8 +100,8 @@ public:
 	} extended;
 
 public:
-	static nano::store::backend_version_t constexpr version_minimum{ 21 };
-	static nano::store::backend_version_t constexpr version_current{ 27 };
+	static nano::store::backend_version_t constexpr version_current{ 32 };
+	static nano::store::backend_version_t constexpr version_minimum{ version_current };
 
 public:
 	static nano::store::column_schema const schema_current;

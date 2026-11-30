@@ -14,16 +14,25 @@
 #include <nano/store/ledger_store.hpp>
 #include <nano/weights/bootstrap_weights.hpp>
 
+#include <array>
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace nano
 {
 class ledger;
 class ledger_set_any;
 class ledger_set_cemented;
+class voting_policy;
+namespace fastcoin
+{
+class claim_verifier;
+}
 
 class ledger_cache
 {
@@ -47,6 +56,8 @@ struct ledger_options
 	bool enable_pruning{ false };
 	bool enable_topo_index{ true };
 	bool enable_extended_ledger_index{ false };
+	// Local adapter to the operator-controlled Bitcoin verifier service.
+	std::shared_ptr<nano::fastcoin::claim_verifier const> fastcoin_claim_verifier;
 };
 
 /**
@@ -74,6 +85,7 @@ struct ledger_flags
 
 class ledger final
 {
+	friend class voting_policy;
 	template <typename T>
 	friend class receivable_iterator;
 
@@ -156,6 +168,10 @@ public:
 	 * Checks if all blocks that this block depends on are cemented (or pruned)
 	 */
 	bool dependencies_cemented (secure::transaction const &, nano::block const &) const;
+	/** Current local maturity and output binding of a persisted Bitcoin claim; ordinary blocks pass. */
+	bool claim_mature (secure::transaction const &, nano::block const &) const;
+	/** Ledger dependencies, excluding external Bitcoin txids of persisted claims. */
+	std::array<nano::block_hash, 2> dependencies (secure::transaction const &, nano::block const &) const;
 
 	/**
 	 * Computes the priority balance and timestamp for bucket-based prioritization
@@ -164,6 +180,10 @@ public:
 	block_priority_result block_priority (secure::transaction const &, nano::block const &) const;
 
 	void verify_consistency (secure::transaction const &) const;
+	/** Publish voting weights after a verifier view reset, under the ledger writer guard. */
+	void refresh_voting_weights (secure::write_transaction const &);
+	/** Publish affected voting weights after cached verdicts change in the current verifier view. */
+	void refresh_claim_voting_weights (secure::write_transaction const &, std::span<nano::block_hash const>);
 
 	uint64_t cemented_count () const;
 	uint64_t block_count () const;
@@ -258,6 +278,23 @@ public:
 private:
 	void initialize ();
 	void initialize_extended_ledger_indices ();
+	void refresh_voting_weights_impl (secure::transaction const &);
+	bool voting_ancestry_eligible (secure::transaction const &, nano::block_hash const &);
+	void remove_voting_ancestry (secure::transaction const &, nano::block const &);
+	void update_voting_exclusion (secure::transaction const &, nano::account const &);
+	void publish_dirty_voting_weights (secure::transaction const &);
+	nano::uint128_t eligible_voting_weight (nano::account const &, nano::uint128_t raw) const;
+	// Ledger writers maintain cached ancestry and incremental representative exclusions.
+	std::unordered_map<nano::account, nano::account_info> unconfirmed_accounts;
+	std::unordered_map<nano::block_hash, bool> voting_ancestry;
+	std::unordered_map<nano::block_hash, std::unordered_set<nano::block_hash>> voting_dependents;
+	std::unordered_map<nano::account, nano::account_info> excluded_voting_accounts;
+	nano::rep_weight_map excluded_voting_weights;
+	std::unordered_set<nano::account> dirty_voting_accounts;
+	std::unordered_set<nano::account> dirty_voting_reps;
+	// Readers see one publication for all affected representatives.
+	mutable std::mutex voting_weights_mutex;
+	nano::rep_weight_map voting_weights;
 
 	void cement_one (secure::write_transaction &, nano::block const & block);
 

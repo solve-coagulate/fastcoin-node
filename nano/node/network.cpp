@@ -512,9 +512,11 @@ bool nano::network::verify_handshake_response (const nano::messages::node_id_han
 		return false; // Fail
 	}
 
-	// Prevent mismatched genesis
+	// Prevent mismatched network identity. Fastcoin has no ledger-genesis block;
+	// use the configured chain identifier in the existing handshake field.
 	auto genesis = response.genesis ();
-	if (genesis && *genesis != node.network_params.ledger.genesis->hash ())
+	auto const fastcoin = node.network_params.network.is_fastcoin_network ();
+	if ((fastcoin && !genesis) || (genesis && *genesis != node.config.network_identifier ()))
 	{
 		node.stats.inc (nano::stat::type::handshake, nano::stat::detail::invalid_genesis);
 		return false; // Fail
@@ -560,7 +562,7 @@ nano::messages::node_id_handshake::response_payload nano::network::prepare_hands
 		{
 			response_payload::v3_payload v3{};
 			v3.salt = nano::random_pool::generate<uint256_union> ();
-			v3.genesis = node.network_params.ledger.genesis->hash ();
+			v3.genesis = node.config.network_identifier ();
 			v3.flags = node.get_capabilities ();
 			response.ext = v3;
 			break;
@@ -569,7 +571,7 @@ nano::messages::node_id_handshake::response_payload nano::network::prepare_hands
 		{
 			response_payload::v2_payload v2{};
 			v2.salt = nano::random_pool::generate<uint256_union> ();
-			v2.genesis = node.network_params.ledger.genesis->hash ();
+			v2.genesis = node.config.network_identifier ();
 			response.ext = v2;
 			break;
 		}

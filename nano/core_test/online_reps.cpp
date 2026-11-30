@@ -12,6 +12,7 @@
 #include <nano/node/vote_processor.hpp>
 #include <nano/node/vote_router.hpp>
 #include <nano/node/wallet.hpp>
+#include <nano/secure/election_ballot.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/test_common/chains.hpp>
 #include <nano/test_common/system.hpp>
@@ -19,7 +20,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <span>
 #include <thread>
 
 TEST (online_reps, basic)
@@ -39,6 +43,36 @@ TEST (online_reps, basic)
 	node1.online_reps.clear ();
 	node1.online_reps.force_sample ();
 	ASSERT_EQ (nano::dev::constants.genesis_amount, node1.online_reps.trended ());
+}
+
+TEST (online_reps, zero_online_weight_has_nonzero_quorum)
+{
+	nano::test::system system;
+	auto config = system.default_config ();
+	config.online_weight_minimum = 0;
+	auto & node = *system.add_node (config);
+
+	ASSERT_EQ (0, node.online_reps.online ());
+	ASSERT_EQ (0, node.online_reps.trended ());
+	auto const threshold = node.online_reps.delta ();
+	ASSERT_EQ (nano::uint128_t{ 1 }, threshold);
+
+	// Even a final vote from a zero-weight representative cannot meet either quorum.
+	auto const weight_query = [] (std::span<nano::account const>, std::span<nano::uint128_t> weights) {
+		std::fill (weights.begin (), weights.end (), 0);
+	};
+	nano::election_ballot ballot{ nano::dev::genesis, weight_query };
+	nano::keypair zero_weight_rep;
+	auto const vote_result = ballot.vote (
+	zero_weight_rep.pub,
+	nano::vote::timestamp_final,
+	nano::dev::genesis->hash (),
+	std::chrono::seconds{ 0 },
+	std::chrono::steady_clock::now ());
+	ASSERT_EQ (nano::election_ballot::vote_result::accepted, vote_result);
+	auto const round = ballot.evaluate (threshold);
+	ASSERT_FALSE (round.quorum);
+	ASSERT_FALSE (round.final_quorum);
 }
 
 TEST (online_reps, rep_crawler)

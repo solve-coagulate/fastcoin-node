@@ -311,8 +311,17 @@ auto nano::rep_crawler::prepare_query_target () const -> hash_root_t
 	constexpr int max_attempts = 32;
 
 	auto transaction = node.ledger.tx_begin_read ();
+	// `ledger.random_blocks` assumes the block store is non-empty. Nano's
+	// networks always have a ledger genesis, but a fresh Fastcoin ledger does
+	// not. Until its first Bitcoin-backed open arrives, retain the existing
+	// genesis fallback and let the crawler retry on its normal interval.
+	if (node.ledger.block_count () == 0)
+	{
+		return std::make_pair (node.network_params.ledger.genesis->hash (), node.network_params.ledger.genesis->root ());
+	}
 
 	auto random_blocks = node.ledger.random_blocks (transaction, max_attempts);
+	std::shared_ptr<nano::block> fallback_block;
 	for (auto const & block : random_blocks)
 	{
 		// Avoid blocks that could still have live votes coming in
@@ -324,9 +333,30 @@ auto nano::rep_crawler::prepare_query_target () const -> hash_root_t
 		// Nodes will not respond to queries for blocks that are not confirmed
 		if (!node.ledger.cemented.block_exists (transaction, block->hash ()))
 		{
+			// Fastcoin has no ledger genesis block. A new peer can have the
+			// same claim history as an established peer without having cemented
+			// any of it yet. Use one of those known blocks as a discovery
+			// challenge; peers only answer with a final vote if they have
+			// cemented it, so this does not make an unconfirmed block trusted.
+			if (!node.network_params.ledger.has_ledger_genesis && !fallback_block)
+			{
+				fallback_block = block;
+			}
 			continue;
 		}
 
+		return std::make_pair (block->hash (), block->root ());
+	}
+	if (fallback_block)
+	{
+		return std::make_pair (fallback_block->hash (), fallback_block->root ());
+	}
+	if (!node.network_params.ledger.has_ledger_genesis && !random_blocks.empty ())
+	{
+		// Fastcoin has no ledger genesis to use when every sampled block was
+		// recently confirmed. Query one of our own blocks instead; peers cannot
+		// answer a query for the synthetic Nano genesis anchor.
+		auto const & block = random_blocks.front ();
 		return std::make_pair (block->hash (), block->root ());
 	}
 

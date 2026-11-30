@@ -5,6 +5,7 @@
 #include <nano/lib/utility.hpp>
 #include <nano/lib/work.hpp>
 #include <nano/secure/common.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_processor.hpp>
 #include <nano/secure/ledger_set_any.hpp>
@@ -12,9 +13,13 @@
 #include <nano/secure/rep_weights.hpp>
 #include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/block.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger/pending.hpp>
 #include <nano/store/ledger/topology.hpp>
 #include <nano/store/ledger_store.hpp>
+
+#include <limits>
+#include <unordered_set>
 
 nano::ledger_processor::ledger_processor (nano::secure::write_transaction const & transaction_a, nano::ledger & ledger_a) :
 	transaction (transaction_a),
@@ -121,7 +126,7 @@ void nano::ledger_processor::receive_block (nano::receive_block & block_a)
 									result = pending.value ().epoch == nano::epoch::epoch_0 ? nano::block_status::progress : nano::block_status::unreceivable; // Are we receiving a state-only send? (Malformed)
 									if (result == nano::block_status::progress)
 									{
-										nano::block_details block_details (nano::epoch::epoch_0, false /* unused */, false /* unused */, false /* unused */);
+										nano::block_details block_details (nano::epoch::epoch_0, false /* unused */, ledger.work.subtype_thresholds, false /* unused */);
 										result = ledger.work.difficulty (block_a) >= ledger.work.threshold (block_a.work_version (), block_details) ? nano::block_status::progress : nano::block_status::insufficient_work; // Does this block have sufficient work? (Malformed)
 										if (result == nano::block_status::progress)
 										{
@@ -192,7 +197,7 @@ void nano::ledger_processor::open_block (nano::open_block & block_a)
 							result = pending.value ().epoch == nano::epoch::epoch_0 ? nano::block_status::progress : nano::block_status::unreceivable; // Are we receiving a state-only send? (Malformed)
 							if (result == nano::block_status::progress)
 							{
-								nano::block_details block_details (nano::epoch::epoch_0, false /* unused */, false /* unused */, false /* unused */);
+								nano::block_details block_details (nano::epoch::epoch_0, false /* unused */, ledger.work.subtype_thresholds, false /* unused */);
 								result = ledger.work.difficulty (block_a) >= ledger.work.threshold (block_a.work_version (), block_details) ? nano::block_status::progress : nano::block_status::insufficient_work; // Does this block have sufficient work? (Malformed)
 								if (result == nano::block_status::progress)
 								{
@@ -332,6 +337,8 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 				auto is_receive (false);
 				std::optional<nano::pending_info> pending;
 				auto account_error (ledger.store.account.get (transaction, block_a.hashables.account, info));
+				auto is_fastcoin_claim = false;
+				nano::fastcoin::state_claim_verification_result fastcoin_claim;
 				if (!account_error)
 				{
 					// Account already exists
@@ -365,17 +372,77 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 					{
 						if (!block_a.hashables.link.is_zero ())
 						{
-							result = ledger.any.block_exists_or_pruned (transaction, block_a.hashables.link.as_block_hash ()) ? nano::block_status::progress : nano::block_status::gap_source; // Have we seen the source block already? (Harmless)
+							auto const source_known = ledger.any.block_exists_or_pruned (transaction, block_a.hashables.link.as_block_hash ());
+							if (source_known)
+							{
+								result = nano::block_status::progress;
+							}
+							else if (is_receive && ledger.options.fastcoin_claim_verifier)
+							{
+								fastcoin_claim = ledger.options.fastcoin_claim_verifier->verify_state_claim (block_a.hashables.account, block_a.hashables.link);
+								if (fastcoin_claim.status == nano::fastcoin::claim_verification_status::invalid)
+								{
+									result = nano::block_status::unreceivable;
+								}
+								else if (fastcoin_claim.status == nano::fastcoin::claim_verification_status::not_yet_synced)
+								{
+									result = nano::block_status::gap_source;
+								}
+								else if ((fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid || fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid_immature) && !fastcoin_claim.outputs.empty ())
+								{
+									std::vector<nano::fastcoin::state_claim_output> unconsumed_outputs;
+									std::unordered_set<std::uint32_t> output_indices;
+									nano::uint128_t unconsumed_total{ 0 };
+									for (auto const & output : fastcoin_claim.outputs)
+									{
+										if (output.raw_amount.is_zero () || !output_indices.insert (output.vout).second)
+										{
+											result = nano::block_status::gap_source;
+											break;
+										}
+										nano::store::ledger::fastcoin_outpoint_key outpoint{ fastcoin_claim.bitcoin_genesis, fastcoin_claim.txid, output.vout };
+										if (!ledger.store.fastcoin_outpoint.exists (transaction, outpoint))
+										{
+											if (output.raw_amount.number () > std::numeric_limits<nano::uint128_t>::max () - unconsumed_total)
+											{
+												result = nano::block_status::balance_mismatch;
+												break;
+											}
+											unconsumed_total += output.raw_amount.number ();
+											unconsumed_outputs.push_back (output);
+										}
+									}
+									if (result == nano::block_status::progress)
+									{
+										fastcoin_claim.outputs = std::move (unconsumed_outputs);
+										if (fastcoin_claim.outputs.empty ()) result = nano::block_status::unreceivable;
+										else if (amount.number () != unconsumed_total) result = nano::block_status::balance_mismatch;
+										else if (unconsumed_total > std::numeric_limits<nano::uint128_t>::max () - ledger.store.fastcoin_outpoint.total_issued (transaction).number ()) result = nano::block_status::balance_mismatch;
+										else is_fastcoin_claim = true;
+									}
+								}
+								else
+								{
+									result = nano::block_status::gap_source;
+								}
+							}
+							else
+							{
+								result = nano::block_status::gap_source;
+							}
 							if (result == nano::block_status::progress)
 							{
-								nano::pending_key key (block_a.hashables.account, block_a.hashables.link.as_block_hash ());
-								pending = ledger.store.pending.get (transaction, key);
-								result = !pending ? nano::block_status::unreceivable : nano::block_status::progress; // Has this source already been received (Malformed)
-								if (result == nano::block_status::progress)
+								if (!is_fastcoin_claim)
 								{
-									result = amount == pending.value ().amount ? nano::block_status::progress : nano::block_status::balance_mismatch;
-									source_epoch = pending.value ().epoch;
-									epoch = std::max (epoch, source_epoch);
+									nano::pending_key key (block_a.hashables.account, block_a.hashables.link.as_block_hash ());
+									pending = ledger.store.pending.get (transaction, key);
+									result = !pending ? nano::block_status::unreceivable : nano::block_status::progress;
+									if (result == nano::block_status::progress)
+									{
+										result = amount == pending.value ().amount ? nano::block_status::progress : nano::block_status::balance_mismatch;
+										source_epoch = pending.value ().epoch;
+										epoch = std::max (epoch, source_epoch);
+									}
 								}
 							}
 						}
@@ -393,6 +460,15 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 					if (result == nano::block_status::progress)
 					{
 						ledger.stats.inc (nano::stat::type::ledger, nano::stat::detail::state_block);
+						if (is_fastcoin_claim)
+						{
+							for (auto const & output : fastcoin_claim.outputs)
+							{
+								nano::store::ledger::fastcoin_outpoint_key outpoint{ fastcoin_claim.bitcoin_genesis, fastcoin_claim.txid, output.vout };
+								// All keys were checked for absence and uniqueness in this write transaction.
+								release_assert (ledger.store.fastcoin_outpoint.put (transaction, outpoint, { hash, block_a.hashables.account, output.raw_amount }));
+							}
+						}
 						std::shared_ptr<nano::block> prev_block;
 						std::shared_ptr<nano::block> source_block;
 						if (ledger.flags.topo_index)
@@ -402,13 +478,18 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 								prev_block = ledger.store.block.get (transaction, block_a.hashables.previous);
 								release_assert (prev_block); // topo_index is incompatible with pruning; deps must be present
 							}
-							if (is_receive && !block_a.hashables.link.is_zero ())
+							if (is_receive && !is_fastcoin_claim && !block_a.hashables.link.is_zero ())
 							{
 								source_block = ledger.store.block.get (transaction, block_a.hashables.link.as_block_hash ());
 								release_assert (source_block); // topo_index is incompatible with pruning; deps must be present
 							}
 						}
-						auto const topo = topology_height (prev_block, source_block);
+						// A Bitcoin claim is an ordinary state receive, but its external Bitcoin txid
+						// is not a Nano block dependency. Index an open claim alongside other
+						// rootless opens so topology bootstrap can discover and fetch it.
+						auto const topo = is_fastcoin_claim && block_a.hashables.previous.is_zero () && ledger.flags.topo_index
+						? uint64_t{ 1 }
+						: topology_height (prev_block, source_block);
 						block_a.sideband_set (nano::block_sideband{
 						/* account */ block_a.hashables.account,
 						/* balance */ block_a.hashables.balance,
@@ -423,15 +504,18 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 							ledger.store.topology.put (transaction, { topo, hash });
 						}
 
-						if (!info.head.is_zero ())
+						if (is_fastcoin_claim)
 						{
-							// Move existing representation & add in amount delta
-							// ledger.rep_weights.representation_add_dual (transaction, info.representative, 0 - info.balance.number (), block_a.hashables.representative, block_a.hashables.balance.number ());
+							// Issuance increases supply instead of consuming unused weight.
+							ledger.rep_weights.move_issued (transaction, info.representative, info.balance, block_a.hashables.representative, block_a.hashables.balance);
+						}
+						else if (!info.head.is_zero ())
+						{
+							// Ordinary account blocks move existing weight from the unused pool.
 							ledger.rep_weights.move_add_sub (transaction, info.representative, info.balance, block_a.hashables.representative, block_a.hashables.balance);
 						}
 						else
 						{
-							// Add in amount delta only
 							ledger.rep_weights.add (transaction, block_a.hashables.representative, block_a.hashables.balance);
 						}
 
@@ -441,13 +525,17 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 							nano::pending_info info (block_a.hashables.account, amount.number (), epoch);
 							ledger.put_pending (transaction, key, info);
 						}
-						else if (!block_a.hashables.link.is_zero ())
+						else if (!is_fastcoin_claim && !block_a.hashables.link.is_zero ())
 						{
 							ledger.del_pending (transaction, nano::pending_key (block_a.hashables.account, block_a.hashables.link.as_block_hash ()), pending.value ());
 						}
 
 						nano::account_info new_info (hash, block_a.hashables.representative, info.open_block.is_zero () ? hash : info.open_block, block_a.hashables.balance, nano::seconds_since_epoch (), info.block_count + 1, epoch);
 						ledger.update_account (transaction, block_a.hashables.account, info, new_info);
+						if (is_fastcoin_claim)
+						{
+							ledger.options.fastcoin_claim_verifier->track_immature_claim (block_a.hashables.account, block_a.hashables.link, hash);
+						}
 					}
 				}
 			}

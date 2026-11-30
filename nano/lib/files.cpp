@@ -177,6 +177,15 @@ std::filesystem::path nano::working_path (nano::network_type network)
 		case nano::network_type::nano_test_network:
 			result /= "NanoTest";
 			break;
+		case nano::network_type::fastcoin_dev_network:
+			result /= "FastcoinDev";
+			break;
+		case nano::network_type::fastcoin_main_network:
+			result /= "Fastcoin";
+			break;
+		case nano::network_type::fastcoin_test_network:
+			result /= "FastcoinTest";
+			break;
 	}
 	return result;
 }

@@ -2,6 +2,10 @@ add_library(
   secure
   account_info.hpp
   account_info.cpp
+  fastcoin_bitcoin_types.hpp
+  fastcoin_amount.hpp
+  fastcoin_amount.cpp
+  fastcoin_claim_verifier.hpp
   account_iterator.cpp
   account_iterator.hpp
   account_iterator_impl.hpp

@@ -95,7 +95,10 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 		condition.notify_all ();
 	});
 
-	accounts.priority_set (node_config_a.network_params.ledger.genesis->account_field ().value ());
+	if (node_config_a.network_params.ledger.has_ledger_genesis)
+	{
+		accounts.priority_set (node_config_a.network_params.ledger.genesis->account_field ().value ());
+	}
 }
 
 bootstrap_context::~bootstrap_context ()

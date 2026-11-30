@@ -32,6 +32,9 @@ public:
 	/* Take amount_source from the source rep and give amount_dest to the destination rep in one cache update, as a block changing representative and balance at once requires */
 	void move_add_sub (store::write_transaction const &, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest);
 
+	/* Changes delegated weights for backing issuance without treating it as previously unused supply */
+	void move_issued (store::write_transaction const &, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest);
+
 	/* Only use this method when loading rep weights from the database table */
 	void put (nano::account const & rep, nano::uint128_t const & weight);
 	void put_unused (nano::uint128_t const & weight);
@@ -59,9 +62,11 @@ public:
 	nano::uint128_t get_weight_unused () const;
 
 	/* Release asserts that committed and unused weight add up to the whole supply, that `burn_balance` is counted as unused and that the cached weights do not exceed the committed weight */
-	void verify_consistency (nano::uint128_t burn_balance) const;
+	void verify_consistency (nano::uint128_t burn_balance, nano::uint128_t total_supply = std::numeric_limits<nano::uint128_t>::max ()) const;
 
 private:
+	void move_impl (store::write_transaction const &, nano::account const & source_rep, nano::uint128_t const & amount_source, nano::account const & dest_rep, nano::uint128_t const & amount_dest, bool issued);
+
 	nano::store::ledger::rep_weight_view & rep_weight_store;
 	nano::uint128_t const min_weight;
 
