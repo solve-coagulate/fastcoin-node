@@ -14,7 +14,7 @@ if [ "$(git -C "$ELECTRUM" rev-parse HEAD)" != "$ELECTRUM_COMMIT" ]; then
 fi
 if [ ! -x "$PYTHON" ]; then
     echo "Electrum venv missing: $PYTHON" >&2
-    echo "Create it using the pinned setup in docs/upstreams.md before running this service." >&2
+    echo "Create it using the pinned setup in docs/verifier.md before running this service." >&2
     exit 1
 fi
 exec "$PYTHON" "$ROOT/tools/fastcoin_electrum_verifier.py" "$@"
