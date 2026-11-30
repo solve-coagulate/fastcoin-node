@@ -16,6 +16,7 @@ This repository contains the Fastcoin node source and mainnet profile. It is not
 
 - The mainnet profile uses Bitcoin mainnet, 1,008 confirmations, and ports 18075–18078.
 - The Testnet4 profile uses six confirmations and ports 28075–28078.
+- The node requires a separately run local Electrum SPV verifier. That verifier is not packaged in this repository.
 - Public Fastcoin bootstrap peers are not configured here. Operators must configure compatible peers for nodes to discover one another.
 - Public-network startup and live claim settlement have not been validated end to end.
 
