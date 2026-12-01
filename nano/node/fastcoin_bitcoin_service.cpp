@@ -274,6 +274,58 @@ void nano::fastcoin::bitcoin_service::synchronize_once ()
 	}
 }
 
+nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_deposits (nano::account const & account, deposit_cursor cursor) const
+{
+	constexpr std::size_t limit{ 16 };
+	auto const response = parse_json (request_json ("/v1/account/" + account.to_string () + "/deposits?limit=" + std::to_string (limit)
+		+ "&history_offset=" + std::to_string (cursor.history) + "&history_output_offset=" + std::to_string (cursor.output)));
+	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
+	auto const state = response.get<std::string> ("status");
+	auto const & deposits = response.get_child ("deposits");
+	if (decode_display_hash (response.get<std::string> ("bitcoin_genesis")) != genesis
+		|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
+		|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations
+		|| read_unsigned<std::uint32_t> (response, "history_offset") != cursor.history
+		|| read_unsigned<std::uint32_t> (response, "history_output_offset") != cursor.output
+		|| (state != "ready" && state != "syncing") || deposits.size () > limit || !deposits.data ().empty ())
+	{
+		throw std::runtime_error{ "invalid Bitcoin deposit page" };
+	}
+
+	wallet_deposit_page result;
+	result.address = response.get<std::string> ("address");
+	result.ready = state == "ready";
+	std::set<std::pair<nano::link, std::uint32_t>> seen;
+	for (auto const & [name, item] : deposits)
+	{
+		auto const txid_text = item.get<std::string> ("txid");
+		nano::link txid;
+		auto const output = read_unsigned<std::uint32_t> (item, "vout");
+		auto const satoshis = read_unsigned<std::uint64_t> (item, "output_value_satoshis");
+		if (!name.empty () || txid_text.size () != 64 || txid.decode_hex (txid_text) || txid.is_zero ()
+			|| !satoshis || !amount_from_satoshis (satoshis) || !seen.emplace (txid, output).second)
+		{
+			throw std::runtime_error{ "invalid Bitcoin deposit output" };
+		}
+		auto const confirmations = read_unsigned<std::uint32_t> (item, "confirmations");
+		auto const mature = result.ready && item.get<bool> ("mature") && item.get<bool> ("verified_inclusion")
+			&& item.get<std::string> ("status") == "confirmed" && confirmations >= config.fastcoin_bitcoin_required_confirmations;
+		result.deposits.push_back ({ txid, output, satoshis, confirmations, mature });
+	}
+	if (response.get<bool> ("has_more"))
+	{
+		deposit_cursor next{ read_unsigned<std::uint32_t> (response, "next_history_offset"),
+			read_unsigned<std::uint32_t> (response, "next_history_output_offset") };
+		if (std::pair{ next.history, next.output } <= std::pair{ cursor.history, cursor.output }
+			|| next.history > 1'000'000 || next.output > 100'000)
+		{
+			throw std::runtime_error{ "invalid Bitcoin deposit page cursor" };
+		}
+		result.next = next;
+	}
+	return result;
+}
+
 nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service::fetch_state_claim (
 	nano::account const & account, nano::link const & link, std::string const & revision)
 {

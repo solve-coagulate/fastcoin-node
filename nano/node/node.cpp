@@ -457,7 +457,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 
 	auto const network_label = network_params.network.get_current_network_as_string ();
 
-	logger.info (nano::log::type::node, "Version: {}", NANO_VERSION_STRING);
+	logger.info (nano::log::type::node, "Version: {}", nano::node_vendor (network_params.network.current_network));
 	logger.info (nano::log::type::node, "Build information: {}", BUILD_INFO);
 	logger.info (nano::log::type::node, "Active network: {}", network_label);
 	if (config.network_params.ledger.has_ledger_genesis)

@@ -18,6 +18,8 @@
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger/pending.hpp>
 #include <nano/store/typed_iterator_templ.hpp>
 #include <nano/wallet/wallet_value.hpp>
@@ -1016,7 +1018,7 @@ std::shared_ptr<nano::block> wallet::receive_action (nano::block_hash const & se
 	}
 	if (block != nullptr)
 	{
-		if (action_complete (block, account_a, generate_work_a, details))
+		if (action_complete (block, account_a, generate_work_a, details) != nano::block_status::progress)
 		{
 			// Return null block after work generation or ledger process error
 			block = nullptr;
@@ -1064,7 +1066,7 @@ std::shared_ptr<nano::block> wallet::change_action (nano::account const & source
 	}
 	if (block != nullptr)
 	{
-		if (action_complete (block, source_a, generate_work_a, details))
+		if (action_complete (block, source_a, generate_work_a, details) != nano::block_status::progress)
 		{
 			// Return null block after work generation or ledger process error
 			block = nullptr;
@@ -1191,7 +1193,7 @@ std::shared_ptr<nano::block> wallet::send_action (nano::account const & source_a
 
 	if (!error && block != nullptr && !cached_block)
 	{
-		if (action_complete (block, source_a, generate_work_a, details))
+		if (action_complete (block, source_a, generate_work_a, details) != nano::block_status::progress)
 		{
 			// Return null block after work generation or ledger process error
 			block = nullptr;
@@ -1200,36 +1202,28 @@ std::shared_ptr<nano::block> wallet::send_action (nano::account const & source_a
 	return block;
 }
 
-bool wallet::action_complete (std::shared_ptr<nano::block> const & block_a, nano::account const & account_a, bool const generate_work_a, nano::block_details const & details_a)
+nano::block_status wallet::action_complete (std::shared_ptr<nano::block> const & block_a, nano::account const & account_a, bool const generate_work_a, nano::block_details const & details_a)
 {
-	bool error{ false };
 	// Unschedule any work caching for this account
 	wallets.delayed_work->erase (account_a);
-	if (block_a != nullptr)
+	if (!block_a) return nano::block_status::invalid;
+	auto const required_difficulty = wallets.network_params.work.threshold (block_a->work_version (), details_a);
+	if (wallets.network_params.work.difficulty (*block_a) < required_difficulty)
 	{
-		auto required_difficulty{ wallets.network_params.work.threshold (block_a->work_version (), details_a) };
-		if (wallets.network_params.work.difficulty (*block_a) < required_difficulty)
-		{
-			logger.info (nano::log::type::wallet, "Cached or provided work for block: {}, account {}: is invalid, regenerating...",
-			block_a->hash (),
-			account_a);
+		logger.info (nano::log::type::wallet, "Cached or provided work for block: {}, account {}: is invalid, regenerating...",
+		block_a->hash (),
+		account_a);
 
-			debug_assert (required_difficulty <= wallets.node.max_work_generate_difficulty (block_a->work_version ()));
-			error = !wallets.node.work_generate_blocking (*block_a, required_difficulty).has_value ();
-		}
-		if (!error)
-		{
-			auto result = wallets.node.process_local (block_a);
-			error = !result || result.value () != nano::block_status::progress;
-			debug_assert (error || block_a->sideband ().details == details_a);
-		}
-		if (!error && generate_work_a)
-		{
-			// Pregenerate work for next block based on the block just created
-			work_ensure (account_a, block_a->hash ());
-		}
+		debug_assert (required_difficulty <= wallets.node.max_work_generate_difficulty (block_a->work_version ()));
+		if (!wallets.node.work_generate_blocking (*block_a, required_difficulty)) return nano::block_status::insufficient_work;
 	}
-	return error;
+	auto const result = wallets.node.process_local (block_a).value_or (nano::block_status::invalid);
+	if (result == nano::block_status::progress)
+	{
+		debug_assert (block_a->sideband ().details == details_a);
+		if (generate_work_a) work_ensure (account_a, block_a->hash ());
+	}
+	return result;
 }
 
 bool wallet::change_sync (nano::account const & source_a, nano::account const & representative_a)
@@ -1271,6 +1265,99 @@ void wallet::receive_async (nano::block_hash const & hash_a, nano::account const
 	wallets.queue_wallet_action (amount_a, this_l, [this_l, hash_a, representative_a, amount_a, account_a, action_a, work_a, generate_work_a] (wallet & wallet_a) {
 		auto block (wallet_a.receive_action (hash_a, representative_a, amount_a, account_a, work_a, generate_work_a));
 		action_a (block);
+	});
+}
+
+void wallet::claim_bitcoin_async (nano::account const & account, nano::link const & txid, std::function<void (bitcoin_claim_status)> callback)
+{
+	wallets.queue_wallet_action (wallets::high_priority, shared_from_this (), [account, txid, callback = std::move (callback)] (wallet & owner) {
+		using status = bitcoin_claim_status;
+		auto const & ledger = owner.wallets.ledger;
+		auto const & config = owner.wallets.config;
+		auto const & verifier = ledger.options.fastcoin_claim_verifier;
+		if (!verifier || txid.is_zero () || (config.fastcoin_bitcoin_network != "testnet4" && config.fastcoin_bitcoin_network != "regtest"))
+		{
+			callback (status::rejected);
+			return;
+		}
+		auto const verdict = verifier->verify_state_claim (account, txid);
+		if (verdict.status != nano::fastcoin::claim_verification_status::valid)
+		{
+			callback (verdict.status == nano::fastcoin::claim_verification_status::invalid ? status::rejected : status::waiting_for_bitcoin);
+			return;
+		}
+
+		nano::block_details details;
+		details.is_receive = true;
+		std::shared_ptr<nano::block> block;
+		{
+			auto const ledger_tx = ledger.tx_begin_read ();
+			if (ledger.any.block_exists_or_pruned (ledger_tx, txid.as_block_hash ()))
+			{
+				callback (status::rejected);
+				return;
+			}
+			auto const info = ledger.any.account_get (ledger_tx, account);
+			auto balance = info ? info->balance.number () : nano::uint128_t{ 0 };
+			auto const original_balance = balance;
+			std::unordered_set<std::uint32_t> indices;
+			for (auto const & output : verdict.outputs)
+			{
+				auto const raw = output.raw_amount.number ();
+				if (raw == 0 || !indices.insert (output.vout).second)
+				{
+					callback (status::rejected);
+					return;
+				}
+				nano::store::ledger::fastcoin_outpoint_key outpoint{ verdict.bitcoin_genesis, verdict.txid, output.vout };
+				if (!ledger.store.fastcoin_outpoint.exists (ledger_tx, outpoint))
+				{
+					if (raw > std::numeric_limits<nano::uint128_t>::max () - balance)
+					{
+						callback (status::rejected);
+						return;
+					}
+					balance += raw;
+				}
+			}
+			if (balance == original_balance)
+			{
+				callback (verdict.outputs.empty () ? status::rejected : status::already_claimed);
+				return;
+			}
+
+			// Wallet destruction takes the same writer before invalidating the handle.
+			auto const wallet_tx = owner.wallets.tx_begin_write ();
+			if (!owner.live ())
+			{
+				callback (status::key_unavailable);
+				return;
+			}
+			auto const representative = info ? info->representative : owner.store.representative (wallet_tx);
+			if (representative.is_zero ())
+			{
+				callback (status::representative_required);
+				return;
+			}
+			auto const key = owner.store.fetch (wallet_tx, account);
+			if (!key)
+			{
+				callback (status::key_unavailable);
+				return;
+			}
+			if (info) details.epoch = info->epoch ();
+			block = std::make_shared<nano::state_block> (account, info ? info->head : nano::block_hash{}, representative,
+				balance, txid, key.value (), account, owner.store.work_get (wallet_tx, account).value_or (0));
+		}
+		switch (owner.action_complete (block, account, true, details))
+		{
+			case nano::block_status::progress: callback (status::submitted); break;
+			case nano::block_status::old: callback (status::already_claimed); break;
+			case nano::block_status::gap_source:
+			case nano::block_status::gap_bitcoin:
+			case nano::block_status::gap_previous: callback (status::deferred); break;
+			default: callback (status::rejected); break;
+		}
 	});
 }
 

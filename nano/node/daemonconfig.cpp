@@ -7,6 +7,11 @@ nano::daemon_config::daemon_config (std::filesystem::path const & data_path_a, n
 	node{ network_params },
 	data_path{ data_path_a }
 {
+	// Standalone nodes and the Qt wallet share the runtime bootstrap seed.
+	if (network_params.network.is_fastcoin_network ())
+	{
+		node.preconfigured_peers.emplace_back ("198.44.11.15");
+	}
 }
 
 nano::error nano::daemon_config::serialize_toml (nano::tomlconfig & toml)

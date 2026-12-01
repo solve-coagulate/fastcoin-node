@@ -1,3 +1,4 @@
+#include <nano/lib/networks.hpp>
 #include <nano/lib/version.hpp>
 
 #include <boost/lexical_cast.hpp>
@@ -26,6 +27,15 @@ std::string_view const NANO_PATCH_VERSION_STRING{ xstr (PATCH_VERSION_STRING) };
 std::string_view const NANO_PRE_RELEASE_VERSION_STRING{ xstr (PRE_RELEASE_VERSION_STRING) };
 
 std::string_view const BUILD_INFO{ xstr (GIT_COMMIT_HASH BOOST_COMPILER) " \"BOOST " xstr (BOOST_VERSION) "\" BUILT " xstr (__DATE__) };
+
+std::string node_vendor (nano::network_type network)
+{
+	if (nano::is_fastcoin_network (network))
+	{
+		return std::string{ "Fastcoin " } + nano::fastcoin_version;
+	}
+	return std::string{ "Nano " } + std::string{ NANO_VERSION_STRING };
+}
 
 uint8_t get_major_node_version ()
 {

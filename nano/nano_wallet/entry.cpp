@@ -13,6 +13,7 @@
 #include <nano/nano_wallet/appearance.hpp>
 #include <nano/nano_wallet/icon.hpp>
 #include <nano/nano_wallet/splash_screen.hpp>
+#include <nano/lib/version.hpp>
 #include <nano/node/cli.hpp>
 #include <nano/node/daemonconfig.hpp>
 #include <nano/node/ipc/ipc_server.hpp>
@@ -23,7 +24,6 @@
 #include <nano/node/peer_blocklist.hpp>
 #include <nano/node/rpc_process.hpp>
 #include <nano/node/wallet.hpp>
-#include <nano/qt/branding.hpp>
 #include <nano/qt/qt.hpp>
 #include <nano/rpc/rpc_host.hpp>
 
@@ -54,7 +54,7 @@ QPixmap fastcoin_brand_image (bool splash)
 	font.setPixelSize (splash ? 34 : 80);
 	painter.setFont (font);
 	painter.drawText (image.rect ().adjusted (0, 0, 0, splash ? -30 : 0), Qt::AlignCenter,
-		splash ? QString ("Fastcoin Wallet %1").arg (nano_qt::fastcoin_wallet_version) : QString ("F"));
+		splash ? QString ("Fastcoin Wallet %1").arg (nano::fastcoin_version) : QString ("F"));
 	painter.end ();
 	return image;
 }
@@ -107,6 +107,7 @@ public:
 
 		nano::network_params network_params{ nano::get_active_network () };
 		nano::daemon_config config{ data_path, network_params };
+		config.node.fastcoin_bitcoin_enabled = network_params.network.current_network == nano::network_type::fastcoin_test_network;
 		nano::wallet_config wallet_config;
 
 		auto error = nano::read_node_config_toml (data_path, config, flags.config_overrides);
@@ -308,10 +309,14 @@ int main (int argc, char * const * argv)
 			}
 			nano::set_active_network (parsed.value ());
 		}
+		else
+		{
+			nano::set_active_network (nano::network_type::fastcoin_test_network);
+		}
 		if (nano::is_fastcoin_network (nano::get_active_network ()))
 		{
 			application.setApplicationDisplayName ("Fastcoin Wallet");
-			application.setApplicationVersion (nano_qt::fastcoin_wallet_version);
+			application.setApplicationVersion (nano::fastcoin_version);
 			application.setWindowIcon (QIcon (fastcoin_brand_image (false)));
 		}
 

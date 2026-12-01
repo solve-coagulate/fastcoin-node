@@ -5,21 +5,19 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
-	<string>True</string>
+	<true/>
 	<key>CFBundleExecutable</key>
 	<string>nano_wallet</string>
 	<key>CFBundleName</key>
 	<string>@NANO_OSX_PACKAGE_NAME@</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
-	<key>CFBundleIconFile</key>
-	<string>Nano.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>org.nano.nano_wallet</string>
+	<string>org.fastcoin.wallet</string>
 	<key>CFBundleShortVersionString</key>
-	<string>@CPACK_PACKAGE_VERSION_MAJOR@.@CPACK_PACKAGE_VERSION_MINOR@.@CPACK_PACKAGE_VERSION_PATCH@</string>
+	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>@CPACK_PACKAGE_VERSION_MAJOR@.@CPACK_PACKAGE_VERSION_MINOR@.@CPACK_PACKAGE_VERSION_PATCH@</string>
+	<string>1.0.0</string>
 	<key>NSRequiresAquaSystemAppearance</key>
 	<true/>
 </dict>

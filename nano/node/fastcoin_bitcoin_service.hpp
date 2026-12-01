@@ -26,6 +26,29 @@ namespace fastcoin
 /** Return the configured Bitcoin chain ID in outpoint-key byte order. */
 nano::bitcoin::hash_bytes bitcoin_genesis (std::string const & network);
 
+struct wallet_deposit
+{
+	nano::link txid;
+	std::uint32_t vout;
+	std::uint64_t satoshis;
+	std::uint32_t confirmations;
+	bool mature;
+};
+
+struct deposit_cursor
+{
+	std::uint32_t history{};
+	std::uint32_t output{};
+};
+
+struct wallet_deposit_page
+{
+	std::string address;
+	std::vector<wallet_deposit> deposits;
+	std::optional<deposit_cursor> next;
+	bool ready{};
+};
+
 /** Thin adapter to the operator-owned loopback Bitcoin verifier. */
 class bitcoin_service final : public claim_verifier
 {
@@ -44,6 +67,8 @@ public:
 	void set_deferred_claim_trigger (std::function<void (nano::block_hash const &)>);
 	void set_claim_revalidation_trigger (std::function<void ()>);
 	bool is_synchronized () const;
+	/** Account history for display in the embedded wallet. Admission uses exact claim verdicts. */
+	wallet_deposit_page wallet_deposits (nano::account const &, deposit_cursor) const;
 
 private:
 	friend class nano::node;

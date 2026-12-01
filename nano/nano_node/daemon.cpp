@@ -69,7 +69,7 @@ void nano::daemon::run (std::filesystem::path const & data_path, nano::node_flag
 	install_abort_signal_handler ();
 
 	logger.info (nano::log::type::daemon, "Daemon started");
-	logger.info (nano::log::type::daemon, "Version: {}", NANO_VERSION_STRING);
+	logger.info (nano::log::type::daemon, "Version: {}", nano::node_vendor (nano::get_active_network ()));
 	logger.info (nano::log::type::daemon, "Build info: {}", BUILD_INFO);
 	logger.info (nano::log::type::daemon, "Data path: {}", data_path.string ());
 

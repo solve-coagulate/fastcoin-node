@@ -2015,7 +2015,9 @@ int main (int argc, char * const * argv)
 		}
 		else if (vm.count ("version"))
 		{
-			std::cout << "Version " << NANO_VERSION_STRING << "\n"
+			auto const network = nano::get_active_network ();
+			auto const version = nano::is_fastcoin_network (network) ? nano::node_vendor (network) : std::string{ NANO_VERSION_STRING };
+			std::cout << "Version " << version << "\n"
 					  << "Build Info " << BUILD_INFO << std::endl;
 		}
 		else
