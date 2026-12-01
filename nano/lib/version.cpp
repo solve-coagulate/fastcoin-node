@@ -32,7 +32,7 @@ std::string node_vendor (nano::network_type network)
 {
 	if (nano::is_fastcoin_network (network))
 	{
-		return std::string{ "Fastcoin " } + nano::fastcoin_version;
+		return "Fastcoin v1.0.0-dev";
 	}
 	return std::string{ "Nano " } + std::string{ NANO_VERSION_STRING };
 }
