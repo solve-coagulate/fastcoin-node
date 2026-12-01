@@ -16,6 +16,8 @@ The Fastcoin profile selects the **Fastcoin peer network**. Its Bitcoin setting 
 | `fastcoin-dev` | Developer fixtures, unit and integration tests, and private development networks | Verification is off by default. Configure regtest or Testnet4 and choose a threshold. The example below uses 6 confirmations. | 44100 / 45100 / 46100 / 47100 |
 | `fastcoin` | Fastcoin mainnet, including operating a node that tracks mainnet | Bitcoin mainnet, 1,008 confirmations | 18075 / 18076 / 18077 / 18078 |
 
+Mainnet and community Testnet enable Bitcoin claim verification by default using their own loopback verifier. The node stays online if the verifier is unavailable or syncing, and defers new Bitcoin claims until it can verify them. Dev requires explicit opt-in.
+
 Testnet and dev use inexpensive proof of work. Mainnet uses production work thresholds. The three profiles have separate peer networks, balances, and representative votes. Peers must use the same profile and Fastcoin network ID. Give each instance its own data directory. The headless node also supports inherited Nano profiles, so pass `--network` explicitly.
 
 Switching profiles leaves balances and account history on the original Fastcoin ledger. Reusing an account on `fastcoin-test` lets its owner claim qualifying Testnet4 deposits that are still unclaimed on that ledger, including deposits previously claimed on a separate dev ledger.
@@ -59,7 +61,7 @@ Start the node in a second terminal:
 ```sh
 build/node/nano_node --daemon --network fastcoin-test \
   --data_path "$PWD/build/fastcoin-test/node" --enable_rpc \
-  --config node.fastcoin_bitcoin_enabled=true node.enable_upnp=false
+  --config node.enable_upnp=false
 ```
 
 Check the Bitcoin verifier and query the node's local RPC:
@@ -76,7 +78,6 @@ The repository also includes a foreground launcher that runs both processes and 
 
 ```toml
 [node]
-fastcoin_bitcoin_enabled = true
 enable_upnp = false
 
 [rpc]
@@ -125,7 +126,7 @@ sh tools/run_fastcoin_electrum_verifier.sh --network mainnet --port 8760 \
 ```sh
 build/node/nano_node --daemon --network fastcoin \
   --data_path "$PWD/build/fastcoin-mainnet/node" --enable_rpc \
-  --config node.fastcoin_bitcoin_enabled=true node.enable_upnp=false
+  --config node.enable_upnp=false
 ```
 
 Mainnet RPC uses port `18076` on loopback. The mainnet profile requires Bitcoin mainnet, 1,008 confirmations, and the reserved all-zero Fastcoin network ID. Running the node and verifier does not require depositing Bitcoin.

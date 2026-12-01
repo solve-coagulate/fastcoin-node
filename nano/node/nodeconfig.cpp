@@ -132,12 +132,14 @@ nano::node_config::node_config (nano::network_params const & network_params) :
 			preconfigured_representatives.push_back (network_params.ledger.genesis->account ());
 			break;
 		case nano::network_type::fastcoin_main_network:
+			fastcoin_bitcoin_enabled = true;
 			fastcoin_bitcoin_network = "mainnet";
 			fastcoin_bitcoin_network_id = std::string (64, '0');
 			[[fallthrough]];
 		case nano::network_type::fastcoin_test_network:
 			if (network_params.network.network () == nano::network_type::fastcoin_test_network)
 			{
+				fastcoin_bitcoin_enabled = true;
 				fastcoin_bitcoin_network = "testnet4";
 				fastcoin_bitcoin_verifier_port = "8761";
 				fastcoin_bitcoin_network_id = std::string (63, '0') + "1";
