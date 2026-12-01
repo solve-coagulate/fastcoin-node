@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Loopback Bitcoin verifier backed by Electrum's watch-only SPV wallet.
+"""Loopback Bitcoin verifier backed by Electrum SPV.
 
 Run with the repository-local Electrum environment via
 ``tools/run_fastcoin_electrum_verifier.sh``.  Electrum owns server connections,
 address subscriptions, header validation, transaction download, and Merkle SPV.
-This adapter only derives Fastcoin's funding script and returns a compact view
-of Electrum's wallet state to the local Fastcoin node.
+Node claims use one-shot transaction and proof lookups. Wallet deposit discovery
+uses a separate watch list.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import argparse
 import faulthandler
 import signal
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import Future
 import json
 import os
@@ -22,7 +23,6 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import monotonic
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -42,6 +42,7 @@ from electrum.network import Network  # noqa: E402
 from electrum.simple_config import SimpleConfig  # noqa: E402
 from electrum.storage import WalletStorage  # noqa: E402
 from electrum.transaction import Transaction  # noqa: E402
+from electrum.verifier import MerkleVerificationFailure, verify_tx_is_in_block  # noqa: E402
 from electrum.wallet import Imported_Wallet  # noqa: E402
 from electrum.wallet_db import WalletDB  # noqa: E402
 
@@ -50,7 +51,7 @@ TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 PUBKEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 REVISION_RE = re.compile(r"^[0-9a-f]{32}:[0-9]{1,20}$")
 LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?$", re.IGNORECASE)
-# Bound persistent subscriptions even when peers submit arbitrary claim accounts.
+# Bound persistent subscriptions used for wallet deposit discovery.
 MAX_WATCHED_ADDRESSES = 10_000
 # A serialized transaction cannot exceed Bitcoin's 4,000,000-weight-unit block bound.
 MAX_BITCOIN_TX_HEX_CHARS = 2 * 4_000_000
@@ -58,6 +59,8 @@ MAX_BITCOIN_TX_HEX_CHARS = 2 * 4_000_000
 # before Electrum's whole-history accessor, which computes a height per tx.
 MAX_ACCOUNT_HISTORY_ROWS = 10_000
 MAX_HISTORY_SCANNED_PER_PAGE = 64
+MAX_CACHED_CLAIMS = 1024
+MAX_CACHED_CLAIM_OUTPUTS = 256
 
 
 class WatchCapacityError(RuntimeError):
@@ -66,6 +69,10 @@ class WatchCapacityError(RuntimeError):
 
 class HistoryCapacityError(RuntimeError):
     """History exceeds this service's work bound; callers must defer/retry."""
+
+
+class VerboseTransactionUnsupported(RuntimeError):
+    """The selected Electrum server cannot provide verbose transactions."""
 
 
 class ViewRevision:
@@ -117,6 +124,7 @@ class Verifier:
         self.maturity = maturity
         self.max_watched_addresses = max_watched_addresses
         self.revision = ViewRevision()
+        self._claim_proofs: OrderedDict[tuple[str, bytes], tuple[int, str, list[dict]]] = OrderedDict()
         self._loop, self._loop_stop_future, self._loop_thread = util.create_and_start_event_loop()
         server = os.environ.get("FASTCOIN_ELECTRUM_SERVER", "")
         options = {
@@ -312,77 +320,132 @@ class Verifier:
     def deposit(self, account_public_key: str, txid: str, *, timeout: float = 8) -> dict:
         if not isinstance(txid, str) or not TXID_RE.fullmatch(txid):
             raise ValueError("txid must be 32-byte hex")
-        deadline = monotonic() + timeout
         txid = txid.lower()
         address, script = self.derive_address(account_public_key)
-        args = (account_public_key, txid, address, script)
-        result = self.call("_wallet_deposit", *args, timeout=deadline - monotonic())
-        if result is not None:
-            return result
-
-        # The HTTP worker can wait for a first lookup while the owner loop
-        # continues wallet synchronization. Existing subscriptions skip this.
         if threading.current_thread() is self._loop_thread:
-            raise RuntimeError("first deposit lookup must run outside the Electrum event loop")
-        preflight = self._preflight_deposit(txid, script, deadline - monotonic())
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        return self.call("_wallet_deposit", *args, preflight=preflight, timeout=remaining)
+            raise RuntimeError("deposit lookup must run outside the Electrum event loop")
+        return self.network.run_from_another_thread(
+            asyncio.wait_for(self._lookup_claim(account_public_key, txid, address, script), timeout),
+            timeout=timeout,
+        )
 
-    async def _request_deposit_transaction(self, txid: str):
+    async def _lookup_claim(self, account_public_key: str, txid: str, address: str, script: bytes) -> dict:
         interface = self.network.interface
-        if interface is None:
-            raise ConnectionError("Electrum transaction lookup unavailable")
-        # Interface.get_transaction parses and caches before returning data.
-        # Use its session request directly so this one-shot lookup can bound
-        # the raw response before parsing and leave wallet caching to Electrum.
-        return await interface.session.send_request("blockchain.transaction.get", [txid])
+        result = {"status": "unknown", "txid": txid, "address": address}
+        if interface is None or not self._headers_caught_up():
+            result["status"] = "syncing"
+            return self._deposit_response(account_public_key, result)
 
-    def _preflight_deposit(self, txid: str, script: bytes, timeout: float) -> str:
-        if timeout <= 0:
-            raise TimeoutError
+        key = (txid, script)
+        cached = self._claim_proofs.pop(key, None)
+        if cached is not None:
+            height, block_hash, outputs = cached
+            chain = self.network.blockchain()
+            if height <= chain.height() and chain.get_hash(height) == block_hash:
+                self._claim_proofs[key] = cached
+                return self._confirmed_claim(account_public_key, result, height, block_hash, outputs)
+
         try:
-            raw = self.network.run_from_another_thread(
-                asyncio.wait_for(self._request_deposit_transaction(txid), timeout), timeout=timeout
-            )
-        except CodeMessageError:
-            # A server error provides no definitive evidence about the claim.
-            return "unknown"
-        if not isinstance(raw, str) or not 0 < len(raw) <= MAX_BITCOIN_TX_HEX_CHARS:
-            raise RuntimeError("invalid Electrum transaction response")
-        try:
+            # The server's transaction location is only a hint. Inclusion is
+            # established against the local header by the Merkle proof below.
+            try:
+                verbose = await interface.session.send_request("blockchain.transaction.get", [txid, True])
+            except CodeMessageError as exc:
+                message = exc.message.lower()
+                if exc.code in {-32601, -32602} or ("verbose" in message and ("unsupported" in message or "not supported" in message)):
+                    raise VerboseTransactionUnsupported("Bitcoin claims require an Electrum server with verbose transaction lookup") from exc
+                raise
+            if not isinstance(verbose, dict):
+                raise VerboseTransactionUnsupported("Bitcoin claims require an Electrum server with verbose transaction lookup")
+            raw = verbose.get("hex")
+            if not isinstance(raw, str) or not 0 < len(raw) <= MAX_BITCOIN_TX_HEX_CHARS:
+                raise RuntimeError("invalid Electrum transaction response")
             tx = Transaction(raw)
             if tx.txid() != txid:
                 raise RuntimeError("Electrum transaction did not match the requested txid")
-            return "matching" if next(self._matching_outputs(tx, script), None) else "nonmatching"
-        except ValueError as exc:
-            raise RuntimeError("invalid Electrum transaction response") from exc
+            outputs = list(self._matching_outputs(tx, script))
+            if not outputs:
+                result["status"] = "nonmatching"
+                return self._deposit_response(account_public_key, result)
 
-    def _wallet_deposit(self, account_public_key: str, txid: str, address: str, script: bytes,
-                        *, preflight: str | None = None) -> dict | None:
-        if address not in self.watched:
-            if preflight is None:
-                return None
-            if preflight != "matching":
-                return self._deposit_response(account_public_key, {
-                    "status": preflight, "txid": txid, "address": address,
-                })
-            self._register_account(account_public_key)
+            height = verbose.get("height")
+            blockhash_hint = verbose.get("blockhash")
+            confirmations = verbose.get("confirmations")
+            tip_at_hint = None
+            if type(height) is not int or height <= 0:
+                if type(confirmations) is not int or confirmations <= 0:
+                    if type(confirmations) is int and confirmations == 0:
+                        result.update(status="mempool", matching_outputs=outputs,
+                                      total_sats=sum(output["value_sats"] for output in outputs),
+                                      inclusion_height=0, inclusion_block_hash=None)
+                    return self._deposit_response(account_public_key, result)
+                tip_at_hint = self.network.get_server_height()
+                height = tip_at_hint - confirmations + 1
 
-        # WalletDB indexes related inputs/outputs by txid. A confirmed lookup
-        # need not compute every transaction height in the address history.
-        db = self.wallet.db
-        related = bool(db.get_txo_addr(txid, address) or db.get_txi_addr(txid, address))
-        mined_height = self.wallet.adb.get_tx_height(txid).height() if related else None
-        server_height = None
-        if mined_height is not None and mined_height <= 0:
-            history = db.get_addr_history(address)
-            if len(history) > MAX_ACCOUNT_HISTORY_ROWS:
-                raise HistoryCapacityError("Electrum account history capacity exceeded")
-            server_height = next((height for known_txid, height in history if known_txid == txid), None)
-        result = self._deposit_verdict(txid, address, script, mined_height, server_height)
-        return self._deposit_response(account_public_key, result)
+            async def verify_location(candidate_height):
+                if candidate_height <= 0:
+                    return None
+                if candidate_height > self.network.get_local_height():
+                    return None
+                try:
+                    proof = await interface.get_merkle_for_transaction(txid, candidate_height)
+                except CodeMessageError:
+                    return None
+                height = proof.get("block_height")
+                if not isinstance(height, int) or not 0 < height <= self.network.get_local_height():
+                    return None
+                chain = self.network.blockchain()
+                if chain.read_header(height) is None and height <= constants.net.max_checkpoint():
+                    await interface.request_chunk_below_max_checkpoint(height=height)
+                async with self.network.bhi_lock:
+                    if interface is not self.network.interface or not self._headers_caught_up():
+                        return None
+                    chain = self.network.blockchain()
+                    if height > chain.height():
+                        return None
+                    header = chain.read_header(height)
+                    if header is None:
+                        return None
+                    block_hash = hash_header(header)
+                    if blockhash_hint and block_hash != blockhash_hint:
+                        return None
+                    try:
+                        verify_tx_is_in_block(txid, proof["merkle"], proof["pos"], header, height)
+                    except MerkleVerificationFailure:
+                        return None
+                    if len(outputs) <= MAX_CACHED_CLAIM_OUTPUTS:
+                        self._claim_proofs[key] = (height, block_hash, outputs)
+                        self._claim_proofs.move_to_end(key)
+                        if len(self._claim_proofs) > MAX_CACHED_CLAIMS:
+                            self._claim_proofs.popitem(last=False)
+                    return self._confirmed_claim(account_public_key, result, height, block_hash, outputs)
+
+            confirmed = await verify_location(height)
+            if confirmed is None and tip_at_hint is not None:
+                # The server may announce a new tip just after the transaction
+                # reply. Retry the derived height once if that happens.
+                new_tip = self.network.get_server_height()
+                if new_tip > tip_at_hint:
+                    confirmed = await verify_location(new_tip - confirmations + 1)
+            return confirmed if confirmed is not None else self._deposit_response(account_public_key, result)
+        except CodeMessageError:
+            # An Electrum server error provides no definitive evidence about a claim.
+            return self._deposit_response(account_public_key, result)
+
+    def _confirmed_claim(self, account_public_key: str, result: dict, height: int,
+                         block_hash: str, outputs: list) -> dict:
+        confirmations = self.network.get_local_height() - height + 1
+        return self._deposit_response(account_public_key, {
+            **result,
+            "status": "confirmed",
+            "confirmations": confirmations,
+            "mature": confirmations >= self.maturity,
+            "verified_inclusion": True,
+            "matching_outputs": outputs,
+            "total_sats": sum(output["value_sats"] for output in outputs),
+            "inclusion_height": height,
+            "inclusion_block_hash": block_hash,
+        })
 
     def _deposit_response(self, account_public_key: str, result: dict) -> dict:
         return {
@@ -652,6 +715,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, self._verifier_call("deposit", parts[4], parts[3]))
             except ValueError as exc:
                 return self._reply(400, {"error": str(exc)})
+            except VerboseTransactionUnsupported as exc:
+                return self._reply(503, {"error": str(exc)})
             except Exception:
                 return self._reply(503, {"error": "Electrum Bitcoin view unavailable"})
         return self._reply(404, {"error": "not found"})

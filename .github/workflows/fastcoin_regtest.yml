@@ -1,0 +1,60 @@
+name: Fastcoin Bitcoin Regtest
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  claim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool libclang-dev zlib1g-dev libbz2-dev ninja-build python3-venv
+
+      - name: Build the Fastcoin node
+        run: |
+          cmake -S . -B build/node -G Ninja -DCMAKE_BUILD_TYPE=Release -DNANO_GUI=OFF -DNANO_TEST=OFF
+          cmake --build build/node --target nano_node --parallel 4
+
+      - name: Set up the pinned Electrum verifier
+        run: |
+          git clone --no-checkout https://github.com/spesmilo/electrum.git upstream/electrum
+          git -C upstream/electrum checkout --detach 39cab571526b8304864c18e0e7d7fe034054a0ab
+          python3 -m venv build/dependencies/electrum-venv
+          build/dependencies/electrum-venv/bin/python -m pip install -e upstream/electrum pycryptodomex
+
+      - name: Install Bitcoin Core and electrs
+        run: |
+          mkdir -p build/dependencies
+          cd build/dependencies
+          base=https://bitcoincore.org/bin/bitcoin-core-29.0
+          archive=bitcoin-29.0-x86_64-linux-gnu.tar.gz
+          curl --fail --silent --show-error --location --retry 3 --remote-name "$base/$archive"
+          curl --fail --silent --show-error --location --retry 3 --remote-name "$base/SHA256SUMS"
+          sha256sum --check --ignore-missing SHA256SUMS
+          tar -xzf "$archive"
+          cargo install --locked --git https://github.com/romanz/electrs.git --tag v0.10.10 --root electrs --jobs 4
+
+      - name: Verify claim maturity, cementing, and replay
+        run: |
+          export PATH="$PWD/build/dependencies/bitcoin-29.0/bin:$PWD/build/dependencies/electrs/bin:$PATH"
+          build/dependencies/electrum-venv/bin/python tools/test_fastcoin_electrum_verifier.py
+          build/dependencies/electrum-venv/bin/python systest/fastcoin_claim_regtest.py build/node/nano_node
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fastcoin-regtest-logs
+          path: build/claim-regtest-*/*.log
