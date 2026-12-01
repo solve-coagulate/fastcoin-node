@@ -3595,6 +3595,7 @@ void nano::json_handler::process ()
 								break;
 							}
 							case nano::block_status::gap_source:
+							case nano::block_status::gap_bitcoin:
 							{
 								if (block->type () == nano::block_type::state && rpc_l->node.ledger.options.fastcoin_claim_verifier)
 								{

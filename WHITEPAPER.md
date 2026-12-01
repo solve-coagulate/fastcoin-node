@@ -14,11 +14,11 @@ SPV verification proves transaction inclusion against the verifier's locally val
 
 ## Maturity and finality
 
-A matching claim may enter the ledger provisionally before its Bitcoin deposit reaches maturity. The claim and its uncemented descendants cannot first cement without a current, locally mature Bitcoin verdict. Balances whose uncemented ancestry contains an immature or unverifiable claim do not contribute eligible voting weight. Once eligible, the claim uses ordinary Fastcoin representative voting. The network profile defines its Bitcoin confirmation threshold; the deposit block counts as confirmation one.
+A node admits a Bitcoin-backed claim after its local verifier confirms the required Bitcoin depth. The deposit block counts as confirmation one. Once admitted, a claim supplies ordinary representative weight and follows the same voting, dependency, and cementing rules as other Fastcoin blocks.
 
-If synchronized Bitcoin history drops a deposit before its claim cements, Fastcoin can roll back the provisional claim and dependent blocks. A recorded final vote cannot be revoked, but first cementing still requires current local Bitcoin maturity. Once a claim cements, existing nodes preserve that Fastcoin history, including FAST transferred from it, even if Bitcoin later reorganizes and removes the deposit.
+A later Bitcoin reorganization does not change that local admission. Ordinary Fastcoin fork resolution can still remove an uncemented claim, in which case the outpoints are released and readmission requires a mature Bitcoin verdict. Once cemented, the Fastcoin history remains final under the usual representative rules.
 
-A node starting from an empty ledger validates claims against its current Bitcoin view. If that view no longer contains a burn, the node refuses to import the affected claim and dependent history. Existing nodes may retain that history, so recovery can require manual operator action. A peer's assertion that a claim previously cemented does not replace current Bitcoin evidence during bootstrap.
+A fresh node checks each claim against its current Bitcoin view. If a reorganization removes a burn after other nodes admit the claim, the fresh node may refuse to import the affected block and dependent history. Recovery may require operator action. The configured confirmation delay limits exposure to this divergence.
 
 ## Issuance cost and market price
 

@@ -506,8 +506,8 @@ void topo_strategy::inspect (nano::block_status result, nano::block const & bloc
 {
 	debug_assert (!ctx.mutex.try_lock ());
 
-	// Any source: the block is in the ledger now, so the gap we tracked for it (if any) is resolved
-	if (result == nano::block_status::progress)
+	// Any source: admitted blocks and recognized Bitcoin dependencies need no peer lookup.
+	if (result == nano::block_status::progress || result == nano::block_status::gap_bitcoin)
 	{
 		gaps.resolve (block.hash ());
 		return;

@@ -39,8 +39,5 @@ public:
 	virtual ~claim_verifier () = default;
 	/** Verify an ordinary state block's unresolved link as a Bitcoin txid. */
 	virtual state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const { return {}; }
-	/** Track an unfinalized claim for maturity activation and disappearance checks. */
-	virtual void track_immature_claim (nano::account const &, nano::link const &, nano::block_hash const &) const {}
-	virtual void forget_immature_claim (nano::block_hash const &) const {}
 };
 }

@@ -317,74 +317,40 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 				store.meta.put_value (transaction, key, expected);
 			}
 		}
+
+		// Old ledgers could contain an immature claim and dependent balances.
+		// Only old cemented claims have already crossed a Bitcoin maturity gate.
+		nano::uint256_union const admission_policy{ 1 };
+		bool mark_admission_policy;
+		{
+			auto transaction = ledger.tx_begin_read ();
+			auto stored = store.meta.get_value (transaction, nano::store::meta_key::fastcoin_admission_policy);
+			if (stored && *stored != admission_policy)
+			{
+				throw std::runtime_error ("Unsupported Fastcoin claim admission policy in this ledger");
+			}
+			mark_admission_policy = !stored;
+			if (mark_admission_policy)
+			{
+				for (auto const & claim : store.fastcoin_outpoint.claims (transaction))
+				{
+					if (!ledger.cemented.block_exists_or_pruned (transaction, claim.claim_block))
+					{
+						throw std::runtime_error ("Old Fastcoin ledger contains uncemented Bitcoin claims. Resolve them with the preceding version or use a fresh ledger directory");
+					}
+				}
+			}
+		}
+		if (mark_admission_policy && store.get_mode () != nano::store::open_mode::read_only)
+		{
+			auto transaction = store.tx_begin_write ();
+			store.meta.put_value (transaction, nano::store::meta_key::fastcoin_admission_policy, admission_policy);
+		}
 	}
 	if (fastcoin_bitcoin_service_impl)
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
-		// Restore unfinalized claims before starting the verifier worker.
-		{
-			auto transaction = ledger.tx_begin_read ();
-			for (auto const & info : store.fastcoin_outpoint.claims (transaction))
-			{
-				auto block = ledger.any.block_get (transaction, info.claim_block);
-				if (!block || ledger.cemented.block_exists_or_pruned (transaction, info.claim_block)) continue;
-				auto const link = block->link_field ().value ();
-				fastcoin_bitcoin_service_impl->track_immature_claim (info.account, link, info.claim_block);
-				fastcoin_bitcoin_service_impl->verify_state_claim (info.account, link);
-			}
-		}
-		cementing_set.cemented_observers.add ([this] (auto const & block) {
-			fastcoin_bitcoin_service_impl->forget_immature_claim (block->hash ());
-		});
-		ledger_notifications.blocks_rolled_back.add ([this] (auto const & blocks, auto const &) {
-			for (auto const & block : blocks) fastcoin_bitcoin_service_impl->forget_immature_claim (block->hash ());
-		});
-		fastcoin_bitcoin_service_impl->set_claim_change_trigger ([this] (auto const & hashes, auto status) {
-			{
-				auto transaction = ledger.tx_begin_write ();
-				for (auto const & hash : hashes)
-				{
-					auto block = ledger.any.block_get (transaction, hash);
-					if (!block || ledger.cemented.block_exists_or_pruned (transaction, hash))
-					{
-						fastcoin_bitcoin_service_impl->forget_immature_claim (hash);
-						continue;
-					}
-					if (status != nano::fastcoin::claim_verification_status::invalid
-						|| store.final_vote.get (transaction, block->qualified_root ())) continue;
-
-					std::deque<std::shared_ptr<nano::block>> rolled_back;
-					auto const rollback_error = ledger.rollback (transaction, hash, rolled_back);
-					if (!rolled_back.empty ())
-					{
-						logger.warn (nano::log::type::node, "{} unfinalized Fastcoin claim {} after Bitcoin disappearance",
-						rollback_error ? "Partially rolled back" : "Rolled back", hash);
-						// Even a bounded/partial rollback removed real blocks. Publish them so
-						// ordinary observers release their elections, history and verifier pins.
-						ledger_notifications.notify_rolled_back (transaction, std::move (rolled_back), block->qualified_root ());
-					}
-				}
-				ledger.refresh_claim_voting_weights (transaction, hashes);
-			}
-			if (status == nano::fastcoin::claim_verification_status::valid)
-			{
-				auto transaction = ledger.tx_begin_read ();
-				for (auto const & hash : hashes)
-				{
-					auto block = ledger.any.block_get (transaction, hash);
-					if (block && !ledger.cemented.block_exists_or_pruned (transaction, hash))
-					{
-						scheduler.priority.activate (transaction, block->account ());
-					}
-				}
-				cementing_set.retry_deferred ();
-			}
-		});
 		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this] {
-			{
-				auto transaction = ledger.tx_begin_write ();
-				ledger.refresh_voting_weights (transaction);
-			}
 			if (!fastcoin_bitcoin_service_impl->is_synchronized ()) return;
 			// Repopulate evicted verdict keys from Nano's bounded unchecked queue on view changes.
 			auto transaction = ledger.tx_begin_read ();

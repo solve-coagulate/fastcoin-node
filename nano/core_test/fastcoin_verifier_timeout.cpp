@@ -272,22 +272,9 @@ TEST (fastcoin_verifier_timeout, cache_capacity_evicts_old_verdicts)
 	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, first).status);
 	EXPECT_EQ (1, verifier.unique_deposit_requests ());
 
-	// Pending ledger claims reserve room beyond unchecked capacity. Releasing
-	// them must shrink the cache immediately, rather than retain its peak size.
-	nano::link third{ nano::block_hash{ 3 } };
-	service.track_immature_claim (account, first, nano::block_hash{ 101 });
-	service.track_immature_claim (account, second, nano::block_hash{ 102 });
-	service.verify_state_claim (account, second);
-	service.verify_state_claim (account, third);
-	service.synchronize_once ();
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, first).status);
-	service.forget_immature_claim (nano::block_hash{ 101 });
-	service.forget_immature_claim (nano::block_hash{ 102 });
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, service.verify_state_claim (account, first).status);
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, service.verify_state_claim (account, second).status);
 }
 
-TEST (fastcoin_verifier_timeout, completed_claims_stop_refreshing_but_shared_pending_claims_remain)
+TEST (fastcoin_verifier_timeout, mature_verdicts_stop_scheduled_refresh)
 {
 	stalled_verifier verifier{ R"({"bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","status":"confirmed","verified_inclusion":true,"mature":true,"maturity_confirmations":1008,"confirmations":1008,"matching_outputs":[{"vout":0,"value_sats":1}]})" };
 	nano::test::system system;
@@ -299,71 +286,11 @@ TEST (fastcoin_verifier_timeout, completed_claims_stop_refreshing_but_shared_pen
 	nano::fastcoin::bitcoin_service service{ config, node->logger };
 	nano::account const account{ 1 };
 	nano::link const link{ nano::block_hash{ 1 } };
-	service.track_immature_claim (account, link, nano::block_hash{ 101 });
-	service.track_immature_claim (account, link, nano::block_hash{ 102 });
 	service.verify_state_claim (account, link);
 	service.synchronize_once ();
 	ASSERT_EQ (1, verifier.total_deposit_requests ());
-	service.forget_immature_claim (nano::block_hash{ 101 });
 	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, link).status);
-	service.forget_immature_claim (nano::block_hash{ 102 });
-	// Even after the refresh deadline, health polling must not fetch completed history.
 	std::this_thread::sleep_for (std::chrono::milliseconds{ 550 });
 	service.synchronize_once ();
 	EXPECT_EQ (1, verifier.total_deposit_requests ());
-	// New unresolved work for the same deposit can still enqueue a fresh lookup.
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, service.verify_state_claim (account, link).status);
-	service.synchronize_once ();
-	EXPECT_EQ (2, verifier.total_deposit_requests ());
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, link).status);
-}
-
-TEST (fastcoin_verifier_timeout, unchecked_cache_churn_keeps_tracked_claims_scheduled)
-{
-	stalled_verifier verifier{ R"({"bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","status":"confirmed","verified_inclusion":true,"mature":true,"maturity_confirmations":1008,"confirmations":1008,"matching_outputs":[{"vout":0,"value_sats":1}]})" };
-	nano::test::system system;
-	static nano::network_params const params{ nano::network_type::fastcoin_dev_network };
-	nano::node_config config{ params };
-	config.fastcoin_bitcoin_verifier_port = std::to_string (verifier.port ());
-	config.max_unchecked_blocks = 1;
-	auto node = system.add_node (config);
-	nano::fastcoin::bitcoin_service service{ config, node->logger };
-	nano::account const account{ 1 };
-	nano::link const tracked{ nano::block_hash{ 1 } };
-	service.verify_state_claim (account, tracked);
-	service.synchronize_once ();
-	service.track_immature_claim (account, tracked, nano::block_hash{ 101 });
-	for (unsigned index = 2; index != 34; ++index)
-	{
-		EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced,
-		service.verify_state_claim (account, nano::link{ nano::block_hash{ index } }).status);
-		EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, tracked).status);
-	}
-	service.forget_immature_claim (nano::block_hash{ 101 });
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, service.verify_state_claim (account, tracked).status);
-	service.synchronize_once ();
-	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, tracked).status);
-}
-
-TEST (fastcoin_verifier_timeout, overdue_tracked_refresh_precedes_new_lookup)
-{
-	stalled_verifier verifier{ R"({"bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","status":"confirmed","verified_inclusion":true,"mature":true,"maturity_confirmations":1008,"confirmations":1008,"matching_outputs":[{"vout":0,"value_sats":1}]})" };
-	nano::test::system system;
-	static nano::network_params const params{ nano::network_type::fastcoin_dev_network };
-	nano::node_config config{ params };
-	config.fastcoin_bitcoin_verifier_port = std::to_string (verifier.port ());
-	config.fastcoin_bitcoin_sync_interval_seconds = 1;
-	auto node = system.add_node (config);
-	nano::fastcoin::bitcoin_service service{ config, node->logger };
-	nano::account const account{ 1 };
-	nano::link const tracked{ nano::block_hash{ 1 } };
-	service.track_immature_claim (account, tracked, nano::block_hash{ 101 });
-	service.verify_state_claim (account, tracked);
-	service.synchronize_once ();
-	ASSERT_EQ (1, verifier.unique_deposit_requests ());
-	std::this_thread::sleep_for (std::chrono::milliseconds{ 550 });
-	service.verify_state_claim (account, nano::link{ nano::block_hash{ 2 } });
-	service.synchronize_once ();
-	EXPECT_EQ (2, verifier.total_deposit_requests ());
-	EXPECT_EQ (1, verifier.unique_deposit_requests ()) << "fresh misses must not starve overdue active claims";
 }

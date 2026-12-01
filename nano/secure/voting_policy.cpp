@@ -1,9 +1,9 @@
 #include <nano/lib/assert.hpp>
 #include <nano/lib/blocks.hpp>
-#include <nano/lib/block_type.hpp>
 #include <nano/lib/config.hpp>
 #include <nano/lib/vote.hpp>
 #include <nano/secure/ledger.hpp>
+#include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
 #include <nano/secure/voting_policy.hpp>
 #include <nano/store/ledger/final_vote.hpp>
@@ -67,10 +67,6 @@ std::optional<nano::vote_permit> nano::voting_policy::vote (nano::secure::transa
 		}
 		else // No final vote recorded, proceed with a normal vote
 		{
-			// Bitcoin proof validity can change as the verifier's selected chain
-			// advances or reorganizes. Recheck it at vote time,
-			// independently of the proof check made when the block entered the ledger.
-			if (!ledger.claim_mature (txn, block)) return std::nullopt;
 			return nano::vote_permit{ block.qualified_root (), block.hash (), vote_type::normal };
 		}
 	}
@@ -81,20 +77,6 @@ std::optional<nano::vote_permit> nano::voting_policy::vote_final (nano::secure::
 {
 	if (ledger.dependencies_cemented (txn, block))
 	{
-		// A previously recorded final vote is an irreversible commitment. Allow
-		// its replay even if the Bitcoin view has since reorganized, but never let
-		// a competing hash consume the same qualified-root slot.
-		if (auto final_hash = ledger.store.final_vote.get (txn, block.qualified_root ()))
-		{
-			if (*final_hash == block.hash ())
-			{
-				return nano::vote_permit{ block.qualified_root (), *final_hash, vote_type::final };
-			}
-			return std::nullopt;
-		}
-
-		if (!ledger.claim_mature (txn, block)) return std::nullopt;
-
 		// This checks for existing final vote and only inserts if no record exists, or if the same hash is already recorded for this root
 		if (ledger.store.final_vote.put (txn, block.qualified_root (), block.hash ()))
 		{

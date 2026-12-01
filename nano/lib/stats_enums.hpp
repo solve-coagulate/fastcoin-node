@@ -245,6 +245,7 @@ enum class detail
 	old,
 	gap_previous,
 	gap_source,
+	gap_bitcoin,
 	rollback,
 	rollback_failed,
 	progress,

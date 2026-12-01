@@ -2,13 +2,16 @@
 #include <nano/lib/files.hpp>
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/tomlconfig.hpp>
+#include <nano/lib/work.hpp>
 #include <nano/node/cli.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/json_handler.hpp>
 #include <nano/node/node_rpc_config.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/secure/account_info.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
+#include <nano/secure/ledger_set_cemented.hpp>
 #include <nano/secure/network_params.hpp>
 #include <nano/store/ledger_store.hpp>
 #include <nano/store/ledger/account.hpp>
@@ -169,6 +172,65 @@ TEST (fastcoin_network, populated_unbound_ledger_is_rejected)
 	catch (std::runtime_error const & error)
 	{
 		EXPECT_NE (std::string{ error.what () }.find ("has no bound network identity"), std::string::npos);
+	}
+}
+
+TEST (fastcoin_network, legacy_ledger_requires_all_bitcoin_claims_to_be_cemented)
+{
+	class fixture_verifier final : public nano::fastcoin::claim_verifier
+	{
+	public:
+		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override
+		{
+			nano::fastcoin::state_claim_verification_result result{ nano::fastcoin::claim_verification_status::valid };
+			result.outputs.push_back ({ 0, nano::amount{ 1 } });
+			return result;
+		}
+	};
+
+	nano::test::system system;
+	auto const path = nano::unique_path (nano::network_type::fastcoin_dev_network);
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_required_confirmations = 6;
+	nano::ledger_options options;
+	options.fastcoin_claim_verifier = std::make_shared<fixture_verifier> ();
+	nano::logger logger;
+	nano::stats stats{ logger };
+	nano::keypair owner;
+	nano::work_pool work{ params.network, 1 };
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, owner.pub, nano::amount{ 1 },
+		nano::link{ nano::block_hash{ 7 } }, owner.prv, owner.pub, work.generate (owner.pub).value ());
+	{
+		auto store = nano::test::make_store (path);
+		nano::ledger ledger{ *store, params, stats, logger, options };
+		auto transaction = ledger.tx_begin_write ();
+		store->meta.put_value (transaction, nano::store::meta_key::fastcoin_network_id, nano::uint256_union{ config.network_identifier () });
+		store->meta.put_value (transaction, nano::store::meta_key::fastcoin_bitcoin_network, nano::uint256_union{ 1 });
+		store->meta.put_value (transaction, nano::store::meta_key::fastcoin_required_confirmations, nano::uint256_union{ 6 });
+		ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, claim));
+	}
+	try
+	{
+		nano::node node{ path, config, system.work, nano::node_flags{} };
+		FAIL () << "Expected an uncemented legacy claim to block startup";
+	}
+	catch (std::runtime_error const & error)
+	{
+		EXPECT_NE (std::string_view{ error.what () }.find ("uncemented Bitcoin claims"), std::string_view::npos);
+	}
+	{
+		auto store = nano::test::make_store (path);
+		nano::ledger ledger{ *store, params, stats, logger, options };
+		auto transaction = ledger.tx_begin_write ();
+		EXPECT_FALSE (store->meta.get_value (transaction, nano::store::meta_key::fastcoin_admission_policy));
+		ASSERT_EQ (1, ledger.cement (transaction, claim->hash ()).size ());
+	}
+	{
+		nano::node node{ path, config, system.work, nano::node_flags{} };
+		auto transaction = node.ledger.tx_begin_read ();
+		EXPECT_EQ (nano::uint256_union{ 1 }, node.store.meta.get_value (transaction, nano::store::meta_key::fastcoin_admission_policy));
+		EXPECT_TRUE (node.ledger.cemented.block_exists_or_pruned (transaction, claim->hash ()));
 	}
 }
 

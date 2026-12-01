@@ -7,6 +7,7 @@
 #include <nano/node/backlog_scan.hpp>
 #include <nano/node/election.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/cementing_set.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/nodeconfig.hpp>
@@ -186,92 +187,9 @@ nano::node_config lifecycle_config (nano::test::system & system, lifecycle_verif
 }
 }
 
-TEST (fastcoin_node_lifecycle, two_http_verifiers_gate_claim_and_transfer_cementing_independently)
+TEST (fastcoin_node_lifecycle, immature_claim_waits_and_bitcoin_is_irrelevant_after_admission)
 {
-	nano::keypair owner;
-	nano::keypair recipient;
-	nano::block_hash const txid{ 961 };
-	lifecycle_verifier verifier_a{ owner.pub, txid };
-	lifecycle_verifier verifier_b{ owner.pub, txid };
-	nano::test::system system;
-	auto node_a = system.add_node (lifecycle_config (system, verifier_a));
-	auto node_b = system.add_node (lifecycle_config (system, verifier_b));
-	ASSERT_TRUE (system.wallet (0)->insert_adhoc (owner.prv));
-	ASSERT_TIMELY (10s, node_a->network.size () == 1 && node_b->network.size () == 1);
-	ASSERT_TIMELY (10s, node_a->fastcoin_bitcoin_service_impl->is_synchronized () && node_b->fastcoin_bitcoin_service_impl->is_synchronized ());
-
-	auto const minted = nano::fastcoin::amount_from_satoshis (1).value ();
-	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub, minted,
-		nano::link{ txid }, owner.prv, owner.pub, 0);
-	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub, nano::amount{ 0 },
-		nano::link{ recipient.pub }, owner.prv, owner.pub, 0);
-	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, owner.pub, minted,
-		nano::link{ send->hash () }, recipient.prv, recipient.pub, 0);
-	for (auto const & block : { claim, send, receive }) ASSERT_TRUE (node_a->work_generate_blocking (*block));
-	ASSERT_EQ (nano::block_status::gap_source, node_a->process_local (claim));
-	ASSERT_TIMELY (10s, node_a->block_or_pruned_exists (claim->hash ()));
-	node_a->network.flood_block (claim, nano::transport::traffic_type::test);
-	ASSERT_TIMELY (10s, node_b->block_or_pruned_exists (claim->hash ()));
-	for (auto const & block : { send, receive })
-	{
-		ASSERT_EQ (nano::block_status::progress, node_a->process_local (block));
-		node_a->network.flood_block (block, nano::transport::traffic_type::test);
-		ASSERT_TIMELY (10s, node_b->block_or_pruned_exists (block->hash ()));
-	}
-	EXPECT_GT (verifier_a.requests (), 0);
-	EXPECT_GT (verifier_b.requests (), 0);
-	EXPECT_EQ (0, node_a->ledger.weight (owner.pub));
-	EXPECT_EQ (0, node_b->ledger.weight (owner.pub));
-	EXPECT_FALSE (node_a->block_confirmed (receive->hash ()));
-	EXPECT_FALSE (node_b->block_confirmed (receive->hash ()));
-
-	verifier_a.set_state (lifecycle_verifier::state::mature);
-	ASSERT_TIMELY (10s, node_a->ledger.weight (owner.pub) == minted.number ());
-	ASSERT_TIMELY (10s, node_a->wallets.have_voting_reps ());
-	for (auto const & block : { claim, send, receive })
-	{
-		auto future = node_a->scheduler.manual.push (block);
-		ASSERT_TIMELY (10s, future.wait_for (0s) == std::future_status::ready);
-		ASSERT_NE (nullptr, future.get ());
-		ASSERT_TIMELY (10s, node_a->block_confirmed (block->hash ()));
-	}
-	// A's final votes cannot bypass B's independent, still-immature Bitcoin view.
-	EXPECT_EQ (0, node_b->ledger.weight (owner.pub));
-	EXPECT_FALSE (node_b->block_confirmed (claim->hash ()));
-	EXPECT_FALSE (node_b->block_confirmed (receive->hash ()));
-
-	verifier_b.set_state (lifecycle_verifier::state::mature);
-	ASSERT_TIMELY (10s, node_b->ledger.weight (owner.pub) == minted.number ());
-	for (auto const & block : { claim, send, receive })
-	{
-		auto future = node_b->scheduler.manual.push (block);
-		ASSERT_TIMELY (10s, future.wait_for (0s) == std::future_status::ready);
-		ASSERT_NE (nullptr, future.get ());
-		ASSERT_TIMELY (15s, node_b->block_confirmed (block->hash ()));
-	}
-	for (auto const & node : { node_a, node_b })
-	{
-		EXPECT_EQ (3, node->ledger.cemented_count ());
-		EXPECT_EQ (0, node->balance (owner.pub));
-		EXPECT_EQ (minted, node->balance (recipient.pub));
-		EXPECT_EQ (minted, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
-	}
-
-	// A subsequent same-height disappearance cannot revoke cemented claim or transfer history.
-	verifier_a.set_state (lifecycle_verifier::state::local);
-	verifier_b.set_state (lifecycle_verifier::state::local);
-	for (auto const & node : { node_a, node_b })
-	{
-		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->verify_state_claim (owner.pub, claim->hashables.link).status == nano::fastcoin::claim_verification_status::invalid);
-		EXPECT_TRUE (node->block_confirmed (receive->hash ()));
-		EXPECT_EQ (minted, node->balance (recipient.pub));
-	}
-}
-
-TEST (fastcoin_node_lifecycle, http_outage_disappearance_and_restart_restore_unfinalized_outputs)
-{
-	nano::keypair owner;
-	nano::keypair recipient;
+	nano::keypair owner, recipient;
 	nano::block_hash const txid{ 962 };
 	lifecycle_verifier verifier{ owner.pub, txid };
 	nano::test::system system;
@@ -291,42 +209,39 @@ TEST (fastcoin_node_lifecycle, http_outage_disappearance_and_restart_restore_unf
 		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->is_synchronized ());
 		for (auto const & block : { claim, send, receive }) ASSERT_TRUE (node->work_generate_blocking (*block));
 		ASSERT_EQ (nano::block_status::gap_source, node->process_local (claim));
-		ASSERT_TIMELY (10s, node->block_or_pruned_exists (claim->hash ()));
-		ASSERT_EQ (nano::block_status::progress, node->process_local (send));
-		ASSERT_EQ (nano::block_status::progress, node->process_local (receive));
+		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->verify_state_claim (owner.pub, claim->hashables.link).status == nano::fastcoin::claim_verification_status::valid_immature);
+		EXPECT_EQ (nano::block_status::gap_bitcoin, node->process_local (claim));
+		EXPECT_EQ (nano::block_status::gap_previous, node->process_local (send));
+		EXPECT_EQ (nano::block_status::gap_source, node->process_local (receive));
+		EXPECT_FALSE (node->block_or_pruned_exists (claim->hash ()));
+		EXPECT_EQ (0, node->ledger.weight (owner.pub));
+		EXPECT_EQ (nano::amount{ 0 }, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
+
+		verifier.set_state (lifecycle_verifier::state::mature);
+		ASSERT_TIMELY (10s, node->block_or_pruned_exists (receive->hash ()));
 		EXPECT_EQ (minted, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
+		EXPECT_EQ (minted.number (), node->ledger.weight (recipient.pub));
+		EXPECT_FALSE (node->block_confirmed (claim->hash ()));
 
 		verifier.set_available (false);
 		ASSERT_TIMELY (10s, !node->fastcoin_bitcoin_service_impl->is_synchronized ());
-		for (auto const & block : { claim, send, receive }) EXPECT_TRUE (node->block_or_pruned_exists (block->hash ()));
-		EXPECT_EQ (minted, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
-		EXPECT_EQ (0, node->ledger.weight (recipient.pub));
-
-		// Recovery reports a definitive disappearance at the same Bitcoin height.
-		verifier.set_state (lifecycle_verifier::state::local);
-		verifier.set_available (true);
-		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->is_synchronized () && !node->block_or_pruned_exists (claim->hash ()));
-		for (auto const & block : { send, receive }) EXPECT_FALSE (node->block_or_pruned_exists (block->hash ()));
-		EXPECT_TRUE (node->store.fastcoin_outpoint.for_claim_block (node->ledger.tx_begin_read (), claim->hash ()).empty ());
-		EXPECT_EQ (nano::amount{ 0 }, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
-
-		// Reappearance admits the same signed history again, without permanent outpoint reservations.
-		verifier.set_state (lifecycle_verifier::state::immature);
-		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->verify_state_claim (owner.pub, claim->hashables.link).status == nano::fastcoin::claim_verification_status::valid_immature);
-		for (auto const & block : { claim, send, receive }) ASSERT_EQ (nano::block_status::progress, node->process_local (block));
-		EXPECT_EQ (minted, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
+		EXPECT_TRUE (node->block_or_pruned_exists (receive->hash ()));
+		EXPECT_EQ (minted.number (), node->ledger.weight (recipient.pub));
 		node->stop ();
 	}
 
-	// Persisted claims are independently checked against the current HTTP view on reopen.
 	verifier.set_state (lifecycle_verifier::state::local);
+	verifier.set_available (true);
 	{
 		auto node = std::make_shared<nano::node> (path, config, system.work, nano::node_flags{});
 		node->start ();
-		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->is_synchronized () && !node->block_or_pruned_exists (claim->hash ()));
-		for (auto const & block : { send, receive }) EXPECT_FALSE (node->block_or_pruned_exists (block->hash ()));
-		EXPECT_EQ (nano::amount{ 0 }, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
-		EXPECT_TRUE (node->store.fastcoin_outpoint.for_claim_block (node->ledger.tx_begin_read (), claim->hash ()).empty ());
+		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->is_synchronized ());
+		ASSERT_TRUE (node->block_or_pruned_exists (receive->hash ()));
+		EXPECT_EQ (minted.number (), node->ledger.weight (recipient.pub));
+		node->cementing_set.add (receive->hash ());
+		ASSERT_TIMELY (10s, node->block_confirmed (receive->hash ()));
+		EXPECT_TRUE (node->block_confirmed (claim->hash ()));
+		EXPECT_EQ (minted, node->store.fastcoin_outpoint.total_issued (node->ledger.tx_begin_read ()));
 		node->stop ();
 	}
 }

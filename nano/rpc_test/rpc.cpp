@@ -2604,12 +2604,12 @@ TEST (rpc, available_supply)
 
 TEST (rpc, fastcoin_available_supply)
 {
-	class immature_claim_verifier final : public nano::fastcoin::claim_verifier
+	class mature_claim_verifier final : public nano::fastcoin::claim_verifier
 	{
 	public:
 		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
 		{
-			nano::fastcoin::state_claim_verification_result result{ nano::fastcoin::claim_verification_status::valid_immature };
+			nano::fastcoin::state_claim_verification_result result{ nano::fastcoin::claim_verification_status::valid };
 			result.bitcoin_genesis = nano::fastcoin::bitcoin_genesis ("regtest");
 			std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
 			result.outputs.push_back ({ 0, nano::amount{ nano::nano_ratio } });
@@ -2620,7 +2620,7 @@ TEST (rpc, fastcoin_available_supply)
 	static nano::network_params const params{ nano::network_type::fastcoin_dev_network };
 	nano::test::system system;
 	nano::node_config config{ params };
-	config.fastcoin_claim_verifier = std::make_shared<immature_claim_verifier> ();
+	config.fastcoin_claim_verifier = std::make_shared<mature_claim_verifier> ();
 	auto node = add_ipc_enabled_node (system, config);
 	auto const rpc_ctx = add_rpc (system, node);
 	boost::property_tree::ptree request;

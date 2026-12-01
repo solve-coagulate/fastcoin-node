@@ -153,12 +153,15 @@ class self_pane
 public:
 	self_pane (nano_qt::wallet &, nano::account const &);
 	void set_balance_text (std::pair<nano::uint128_t, nano::uint128_t>);
+	void update_bitcoin_status ();
+	void show_bitcoin_address ();
 	QWidget * window;
 	QVBoxLayout * layout;
 	QHBoxLayout * self_layout;
 	QWidget * self_window;
 	QLabel * your_account_label;
 	QLabel * version;
+	QLabel * bitcoin_status{ nullptr };
 	QWidget * account_window;
 	QHBoxLayout * account_layout;
 	QLineEdit * account_text;
@@ -341,6 +344,8 @@ public:
 	void empty_password ();
 	void change_rendering_ratio (nano::uint128_t const &);
 	std::string format_balance (nano::uint128_t const &) const;
+	std::string format_account (nano::account const &) const;
+	bool parse_account (nano::account &, std::string) const;
 	nano::uint128_t rendering_ratio;
 	nano::node & node;
 	std::shared_ptr<nano::wallet::wallet> wallet_m;

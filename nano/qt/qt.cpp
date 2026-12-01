@@ -6,12 +6,15 @@
 #include <nano/lib/thread_pool.hpp>
 #include <nano/lib/version.hpp>
 #include <nano/node/election_status.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node_observers.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/node/transport/traffic_type.hpp>
 #include <nano/node/unchecked_map.hpp>
 #include <nano/node/wallet.hpp>
+#include <nano/qt/bitcoin_address.hpp>
+#include <nano/qt/branding.hpp>
 #include <nano/qt/qt.hpp>
 #include <nano/secure/election_ballot.hpp>
 #include <nano/secure/ledger.hpp>
@@ -27,12 +30,29 @@
 #include <iomanip>
 #include <sstream>
 
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFontDatabase>
+
 #include <fmt/format.h>
 
 using namespace nano;
 
 namespace
 {
+std::string bitcoin_network_label (std::string const & network)
+{
+	if (network == "mainnet")
+	{
+		return "Mainnet";
+	}
+	if (network == "testnet4")
+	{
+		return "Testnet4";
+	}
+	return network;
+}
+
 void show_line_error (QLineEdit & line)
 {
 	line.setStyleSheet ("QLineEdit { color: red }");
@@ -81,7 +101,7 @@ nano_qt::self_pane::self_pane (nano_qt::wallet & wallet_a, nano::account const &
 	layout (new QVBoxLayout),
 	self_layout (new QHBoxLayout),
 	self_window (new QWidget),
-	your_account_label (new QLabel ("Your Nano account:")),
+	your_account_label (new QLabel (wallet_a.node.network_params.network.is_fastcoin_network () ? "Your Fastcoin account:" : "Your Nano account:")),
 	account_window (new QWidget),
 	account_layout (new QHBoxLayout),
 	account_text (new QLineEdit),
@@ -99,7 +119,8 @@ nano_qt::self_pane::self_pane (nano_qt::wallet & wallet_a, nano::account const &
 	{
 		network[0] = std::toupper (network[0]);
 	}
-	version = new QLabel (fmt::format ("{} {} network", NANO_VERSION_STRING, network).c_str ());
+	auto display_version = wallet.node.network_params.network.is_fastcoin_network () ? nano_qt::fastcoin_wallet_version : NANO_VERSION_STRING;
+	version = new QLabel (fmt::format ("{} {} network", display_version, network).c_str ());
 
 	self_layout->addWidget (your_account_label);
 	self_layout->addStretch ();
@@ -120,11 +141,26 @@ nano_qt::self_pane::self_pane (nano_qt::wallet & wallet_a, nano::account const &
 	balance_layout->setContentsMargins (0, 0, 0, 0);
 	balance_window->setLayout (balance_layout);
 	layout->addWidget (balance_window);
+	if (wallet.node.network_params.network.is_fastcoin_network ())
+	{
+		auto * bitcoin_row = new QHBoxLayout;
+		bitcoin_status = new QLabel;
+		bitcoin_status->setWordWrap (true);
+		bitcoin_row->addWidget (bitcoin_status, 1);
+		update_bitcoin_status ();
+		if (wallet.node.config.fastcoin_bitcoin_enabled)
+		{
+			auto * show_address = new QPushButton (QStringLiteral ("Bitcoin address…"));
+			bitcoin_row->addWidget (show_address);
+			QObject::connect (show_address, &QPushButton::clicked, window, [this] () { show_bitcoin_address (); });
+		}
+		layout->addLayout (bitcoin_row);
+	}
 	layout->setContentsMargins (5, 5, 5, 5);
 	window->setLayout (layout);
 
 	QObject::connect (copy_button, &QPushButton::clicked, [this] () {
-		this->wallet.application.clipboard ()->setText (QString (this->wallet.account.to_account ().c_str ()));
+		this->wallet.application.clipboard ()->setText (QString (this->wallet.format_account (this->wallet.account).c_str ()));
 		copy_button->setText ("Copied!");
 		this->wallet.node.workers.post_delayed (std::chrono::seconds (2), [this] () {
 			this->wallet.application.postEvent (&this->wallet.processor, new eventloop_event ([this] () {
@@ -132,6 +168,55 @@ nano_qt::self_pane::self_pane (nano_qt::wallet & wallet_a, nano::account const &
 			}));
 		});
 	});
+}
+
+void nano_qt::self_pane::update_bitcoin_status ()
+{
+	if (bitcoin_status == nullptr)
+	{
+		return;
+	}
+	auto const & config = wallet.node.config;
+	auto const & verifier = wallet.node.fastcoin_bitcoin_service_impl;
+	auto state = !config.fastcoin_bitcoin_enabled ? "Verifier disabled" : verifier && verifier->is_synchronized () ? "Verifier ready" : "Waiting for Bitcoin sync";
+	auto network = bitcoin_network_label (config.fastcoin_bitcoin_network);
+	bitcoin_status->setText (QStringLiteral ("Bitcoin %1 · %2 confirmations required · %3")
+		.arg (QString::fromStdString (network))
+		.arg (config.fastcoin_bitcoin_required_confirmations)
+		.arg (state));
+}
+
+void nano_qt::self_pane::show_bitcoin_address ()
+{
+	auto const & network = wallet.node.config.fastcoin_bitcoin_network;
+	auto address = QString::fromStdString (nano_qt::bitcoin_burn_address (network, wallet.account.bytes));
+
+	QDialog dialog (window);
+	dialog.setWindowTitle (QString ("Bitcoin %1 burn address").arg (QString::fromStdString (bitcoin_network_label (network))));
+	auto * content = new QVBoxLayout (&dialog);
+	auto * warning = new QLabel (network == "mainnet"
+		? "Sending real BTC to this address permanently burns it."
+		: "Use test coins only. Sending here permanently burns them.");
+	warning->setWordWrap (true);
+	content->addWidget (warning);
+	auto * address_field = new QLineEdit (address);
+	address_field->setReadOnly (true);
+	address_field->setAccessibleName ("Bitcoin burn address");
+	address_field->setFont (QFontDatabase::systemFont (QFontDatabase::FixedFont));
+	address_field->setMinimumWidth (address_field->fontMetrics ().horizontalAdvance (address) + 24);
+	content->addWidget (address_field);
+
+	auto * buttons = new QDialogButtonBox (QDialogButtonBox::Close);
+	auto * copy = buttons->addButton ("Copy address", QDialogButtonBox::ActionRole);
+	copy->setEnabled (!address.isEmpty ());
+	QObject::connect (copy, &QPushButton::clicked, &dialog, [this, address, copy] () {
+		wallet.application.clipboard ()->setText (address);
+		copy->setText ("Copied");
+	});
+	QObject::connect (buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	content->addWidget (buttons);
+	buttons->button (QDialogButtonBox::Close)->setFocus ();
+	dialog.exec ();
 }
 
 void nano_qt::self_pane::set_balance_text (std::pair<nano::uint128_t, nano::uint128_t> balance_a)
@@ -188,7 +273,7 @@ nano_qt::accounts::accounts (nano_qt::wallet & wallet_a) :
 		if (selection.size () == 1)
 		{
 			nano::account account_l;
-			auto error (account_l.decode_account (model->item (selection[0].row (), 1)->text ().toStdString ()));
+			auto error (wallet.parse_account (account_l, model->item (selection[0].row (), 1)->text ().toStdString ()));
 			(void)error;
 			debug_assert (!error);
 			this->wallet.select_account (account_l);
@@ -345,7 +430,7 @@ void nano_qt::accounts::refresh ()
 			QList<QStandardItem *> items;
 			std::string balance = wallet.format_balance (balance_amount);
 			items.push_back (new QStandardItem (balance.c_str ()));
-			auto account (new QStandardItem (QString (key.to_account ().c_str ())));
+			auto account (new QStandardItem (QString (wallet.format_account (key).c_str ())));
 			account->setForeground (brush);
 			items.push_back (account);
 			model->appendRow (items);
@@ -885,7 +970,7 @@ void nano_qt::history::refresh ()
 		{
 			block->visit (visitor);
 			items.push_back (new QStandardItem (QString (visitor.type.c_str ())));
-			items.push_back (new QStandardItem (QString (visitor.account.to_account ().c_str ())));
+			items.push_back (new QStandardItem (QString (wallet.format_account (visitor.account).c_str ())));
 			auto balanceItem = new QStandardItem (QString (wallet.format_balance (visitor.amount).c_str ()));
 			balanceItem->setData (Qt::AlignRight, Qt::TextAlignmentRole);
 			items.push_back (balanceItem);
@@ -1026,13 +1111,13 @@ nano_qt::account_viewer::account_viewer (nano_qt::wallet & wallet_a) :
 	});
 	QObject::connect (refresh, &QPushButton::released, [this] () {
 		account.clear ();
-		if (!account.decode_account (account_line->text ().toStdString ()))
+		if (!wallet.parse_account (account, account_line->text ().toStdString ()))
 		{
 			show_line_ok (*account_line);
 			this->history.account = account;
 			this->history.refresh ();
 			auto balance (this->wallet.node.balance_pending (account, false));
-			auto final_text (std::string ("Balance (NANO): ") + wallet.format_balance (balance.first));
+			auto final_text (std::string ("Balance: ") + wallet.format_balance (balance.first));
 			if (!balance.second.is_zero ())
 			{
 				final_text += "\nReady to receive: " + wallet.format_balance (balance.second);
@@ -1305,11 +1390,15 @@ nano_qt::wallet::wallet (QApplication & application_a, nano_qt::eventloop_proces
 	active_status (*this),
 	needs_deterministic_restore (false)
 {
+	if (node.network_params.network.is_fastcoin_network ())
+	{
+		client_window->setWindowTitle (QString ("Fastcoin Wallet %1").arg (nano_qt::fastcoin_wallet_version));
+	}
 	update_connected ();
 	empty_password ();
 	settings.update_locked (true, true);
 	send_blocks_layout->addWidget (send_account_label);
-	send_account->setPlaceholderText (node.network_params.ledger.zero_key.pub.to_account ().c_str ());
+	send_account->setPlaceholderText (format_account (node.network_params.ledger.zero_key.pub).c_str ());
 	send_blocks_layout->addWidget (send_account);
 	send_blocks_layout->addWidget (send_count_label);
 	send_count->setPlaceholderText ("0");
@@ -1384,6 +1473,7 @@ void nano_qt::wallet::ongoing_refresh ()
 		if (auto this_l = wallet_w.lock ())
 		{
 			this_l->active_status.set_text ();
+			this_l->self.update_bitcoin_status ();
 		}
 	}));
 
@@ -1429,7 +1519,7 @@ void nano_qt::wallet::start ()
 				QString account_text (this_l->send_account->text ());
 				std::string account_text_narrow (account_text.toLocal8Bit ());
 				nano::account account_l;
-				auto parse_error (account_l.decode_account (account_text_narrow));
+				auto parse_error (this_l->parse_account (account_l, account_text_narrow));
 				if (!parse_error)
 				{
 					auto balance (this_l->node.balance (this_l->account));
@@ -1665,7 +1755,7 @@ void nano_qt::wallet::observe_lock ()
 void nano_qt::wallet::refresh ()
 {
 	debug_assert (wallet_m->exists (account));
-	self.account_text->setText (QString (account.to_account ().c_str ()));
+	self.account_text->setText (QString (format_account (account).c_str ()));
 	needs_balance_refresh = true;
 	accounts.refresh ();
 	// The history keeps its own copy of the account it shows
@@ -1774,12 +1864,32 @@ void nano_qt::wallet::change_rendering_ratio (nano::uint128_t const & rendering_
 std::string nano_qt::wallet::format_balance (nano::uint128_t const & balance) const
 {
 	auto balance_str = nano::amount (balance).format_balance (rendering_ratio, 3, false);
-	auto unit = std::string ("nano");
+	auto unit = std::string (node.network_params.network.is_fastcoin_network () ? "FAST" : "nano");
 	if (rendering_ratio == nano::raw_ratio)
 	{
 		unit = std::string ("raw");
 	}
 	return balance_str + " " + unit;
+}
+
+std::string nano_qt::wallet::format_account (nano::account const & account_a) const
+{
+	auto address = account_a.to_account ();
+	if (node.network_params.network.is_fastcoin_network ())
+	{
+		address.replace (0, 5, "fast_");
+	}
+	return address;
+}
+
+bool nano_qt::wallet::parse_account (nano::account & account_a, std::string address) const
+{
+	// Address prefixes are a GUI convention. Keep the core account codec unchanged.
+	if (node.network_params.network.is_fastcoin_network () && address.starts_with ("fast_"))
+	{
+		address.replace (0, 5, "nano_");
+	}
+	return account_a.decode_account (address);
 }
 
 void nano_qt::wallet::push_main_stack (QWidget * widget_a)
@@ -1830,7 +1940,7 @@ nano_qt::settings::settings (nano_qt::wallet & wallet_a) :
 	layout->addWidget (representative);
 	current_representative->setTextInteractionFlags (Qt::TextSelectableByMouse);
 	layout->addWidget (current_representative);
-	new_representative->setPlaceholderText (wallet.node.network_params.ledger.zero_key.pub.to_account ().c_str ());
+	new_representative->setPlaceholderText (wallet.format_account (wallet.node.network_params.ledger.zero_key.pub).c_str ());
 	layout->addWidget (new_representative);
 	layout->addWidget (change_rep);
 	layout->addStretch ();
@@ -1886,7 +1996,7 @@ nano_qt::settings::settings (nano_qt::wallet & wallet_a) :
 	});
 	QObject::connect (change_rep, &QPushButton::released, [this] () {
 		nano::account representative_l;
-		if (!representative_l.decode_account (new_representative->text ().toStdString ()))
+		if (!wallet.parse_account (representative_l, new_representative->text ().toStdString ()))
 		{
 			if (!this->wallet.wallet_m->is_locked ())
 			{
@@ -1896,7 +2006,7 @@ nano_qt::settings::settings (nano_qt::wallet & wallet_a) :
 				change_rep->setEnabled (true);
 				show_button_success (*change_rep);
 				change_rep->setText ("Representative was changed");
-				current_representative->setText (QString (representative_l.to_account ().c_str ()));
+				current_representative->setText (QString (wallet.format_account (representative_l).c_str ()));
 				new_representative->clear ();
 				this->wallet.node.workers.post_delayed (std::chrono::seconds (5), [this] () {
 					this->wallet.application.postEvent (&this->wallet.processor, new eventloop_event ([this] () {
@@ -1992,11 +2102,11 @@ void nano_qt::settings::refresh_representative ()
 	auto error (wallet.node.store.account.get (transaction, this->wallet.account, info));
 	if (!error)
 	{
-		current_representative->setText (QString (info.representative.to_account ().c_str ()));
+		current_representative->setText (QString (wallet.format_account (info.representative).c_str ()));
 	}
 	else
 	{
-		current_representative->setText (this->wallet.wallet_m->get_representative ().to_account ().c_str ());
+		current_representative->setText (wallet.format_account (wallet.wallet_m->get_representative ()).c_str ());
 	}
 }
 
@@ -2049,7 +2159,7 @@ nano_qt::advanced_actions::advanced_actions (nano_qt::wallet & wallet_a) :
 	scale_layout (new QHBoxLayout),
 	scale_label (new QLabel ("Scale:")),
 	ratio_group (new QButtonGroup),
-	nano_unit (new QRadioButton ("nano")),
+	nano_unit (new QRadioButton (wallet_a.node.network_params.network.is_fastcoin_network () ? "FAST" : "nano")),
 	raw_unit (new QRadioButton ("raw")),
 	back (new QPushButton ("Back")),
 	ledger_window (new QWidget),
@@ -2240,7 +2350,7 @@ void nano_qt::advanced_actions::refresh_ledger ()
 	for (auto i (wallet.node.ledger.store.account.begin (transaction)), j (wallet.node.ledger.store.account.end (transaction)); i != j; ++i)
 	{
 		QList<QStandardItem *> items;
-		items.push_back (new QStandardItem (QString (i->first.to_account ().c_str ())));
+		items.push_back (new QStandardItem (QString (wallet.format_account (i->first).c_str ())));
 		nano::account_info const & info (i->second);
 		std::string balance = nano::amount (info.balance.number () / wallet.rendering_ratio).to_string_dec ();
 		items.push_back (new QStandardItem (QString (balance.c_str ())));
@@ -2492,7 +2602,7 @@ void nano_qt::block_creation::activate_change ()
 void nano_qt::block_creation::create_send ()
 {
 	nano::account account_l;
-	auto error (account_l.decode_account (account->text ().toStdString ()));
+	auto error (wallet.parse_account (account_l, account->text ().toStdString ()));
 	if (!error)
 	{
 		nano::amount amount_l;
@@ -2500,7 +2610,7 @@ void nano_qt::block_creation::create_send ()
 		if (!error)
 		{
 			nano::account destination_l;
-			error = destination_l.decode_account (destination->text ().toStdString ());
+			error = wallet.parse_account (destination_l, destination->text ().toStdString ());
 			if (!error)
 			{
 				auto block_transaction = wallet.node.ledger.tx_begin_read ();
@@ -2662,11 +2772,11 @@ void nano_qt::block_creation::create_receive ()
 void nano_qt::block_creation::create_change ()
 {
 	nano::account account_l;
-	auto error (account_l.decode_account (account->text ().toStdString ()));
+	auto error (wallet.parse_account (account_l, account->text ().toStdString ()));
 	if (!error)
 	{
 		nano::account representative_l;
-		error = representative_l.decode_account (representative->text ().toStdString ());
+		error = wallet.parse_account (representative_l, representative->text ().toStdString ());
 		if (!error)
 		{
 			auto block_transaction (wallet.node.store.tx_begin_read ());
@@ -2735,7 +2845,7 @@ void nano_qt::block_creation::create_open ()
 	if (!error)
 	{
 		nano::account representative_l;
-		error = representative_l.decode_account (representative->text ().toStdString ());
+		error = wallet.parse_account (representative_l, representative->text ().toStdString ());
 		if (!error)
 		{
 			auto block_transaction = wallet.node.ledger.tx_begin_read ();

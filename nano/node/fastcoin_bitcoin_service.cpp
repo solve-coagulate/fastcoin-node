@@ -347,13 +347,11 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 
 void nano::fastcoin::bitcoin_service::trim_claim_cache (std::size_t spare) const
 {
-	auto const capacity = std::max<std::size_t> (1, config.max_unchecked_blocks) + immature_claims.size ();
+	auto const capacity = std::max<std::size_t> (1, config.max_unchecked_blocks);
 	while (claim_cache.size () + spare > capacity)
 	{
-		// Active ledger claims retain their periodic maturity/disappearance checks.
-		// The reserved capacity covers them; only untracked keys enter this LRU.
-		release_assert (!claim_order.empty ());
-		scheduled_claims.erase (claim_cache.at (claim_order.front ()).scheduled);
+		auto const & entry = claim_cache.at (claim_order.front ());
+		if (entry.scheduled != scheduled_claims.end ()) scheduled_claims.erase (entry.scheduled);
 		claim_cache.erase (claim_order.front ());
 		claim_order.pop_front ();
 	}
@@ -369,24 +367,26 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 	{
 		trim_claim_cache (1);
 		cached_claim entry;
-		entry.position = claim_order.end ();
-		if (!immature_by_deposit.contains (key))
-		{
-			claim_order.push_back (key);
-			entry.position = std::prev (claim_order.end ());
-		}
-		// Fresh misses must not jump ahead of already-overdue ledger rechecks.
+		claim_order.push_back (key);
+		entry.position = std::prev (claim_order.end ());
 		entry.scheduled = scheduled_claims.emplace (clock::now (), key);
 		it = claim_cache.emplace (key, std::move (entry)).first;
 	}
-	else if (it->second.position != claim_order.end ())
+	else
 	{
 		claim_order.splice (claim_order.end (), claim_order, it->second.position);
 	}
-	auto const & entry = it->second;
+	auto & entry = it->second;
 	if (entry.view_epoch != view_epoch || view_revision.empty () || stop_requested.load ())
 	{
-		return state_claim_verification_result{ claim_verification_status::not_yet_synced };
+		if (entry.scheduled == scheduled_claims.end ())
+		{
+			entry.scheduled = scheduled_claims.emplace (clock::now (), key);
+		}
+		// A stale result never authorizes admission. Remember an already identified
+		// Bitcoin txid so bootstrap does not start asking Fastcoin peers for it.
+		auto const known = entry.result.status == claim_verification_status::valid || entry.result.status == claim_verification_status::valid_immature;
+		return state_claim_verification_result{ known ? claim_verification_status::valid_immature : claim_verification_status::not_yet_synced };
 	}
 	return entry.result;
 }
@@ -409,6 +409,7 @@ bool nano::fastcoin::bitcoin_service::refresh_claim ()
 {
 	claim_key key;
 	std::string revision;
+	std::uint64_t epoch;
 	{
 		std::lock_guard guard{ mutex };
 		if (view_revision.empty () || scheduled_claims.empty () || scheduled_claims.begin ()->first > clock::now ())
@@ -417,98 +418,36 @@ bool nano::fastcoin::bitcoin_service::refresh_claim ()
 		}
 		key = scheduled_claims.begin ()->second;
 		revision = view_revision;
+		epoch = view_epoch;
 	}
 	auto result = fetch_state_claim (key.first, key.second, revision);
 	std::function<void (nano::block_hash const &)> retry;
-	decltype (claim_change_trigger) changed;
-	std::vector<nano::block_hash> affected;
 	auto const after = result.status;
 	{
 		std::lock_guard guard{ mutex };
 		auto it = claim_cache.find (key);
-		if (view_revision != revision || it == claim_cache.end ()) return true;
+		if (view_epoch != epoch || it == claim_cache.end ()) return true;
 		auto & entry = it->second;
 		auto const before = entry.view_epoch == view_epoch ? entry.result.status : claim_verification_status::not_yet_synced;
-		auto const now = clock::now ();
-		bool const outputs_changed = before == claim_verification_status::valid && after == before
-			&& !std::equal (entry.result.outputs.begin (), entry.result.outputs.end (), result.outputs.begin (), result.outputs.end (),
-				[] (auto const & left, auto const & right) { return left.vout == right.vout && left.raw_amount == right.raw_amount; });
 		entry.result = std::move (result);
 		entry.view_epoch = view_epoch;
 		scheduled_claims.erase (entry.scheduled);
-		auto const delay = std::chrono::milliseconds{ 500 * std::min<std::uint32_t> (30, config.fastcoin_bitcoin_sync_interval_seconds) };
-		entry.scheduled = scheduled_claims.emplace (now + delay, key);
-		if (before != after || outputs_changed)
+		entry.scheduled = scheduled_claims.end ();
+		if (after == claim_verification_status::not_yet_synced || after == claim_verification_status::valid_immature)
 		{
-			retry = deferred_claim_trigger;
-			if (before == claim_verification_status::valid || after == claim_verification_status::valid
-				|| after == claim_verification_status::invalid)
-			{
-				changed = claim_change_trigger;
-				auto const [first, end] = immature_by_deposit.equal_range (key);
-				for (auto claim = first; claim != end; ++claim) affected.push_back (claim->second);
-			}
+			auto const delay = std::chrono::milliseconds{ 500 * std::min<std::uint32_t> (30, config.fastcoin_bitcoin_sync_interval_seconds) };
+			entry.scheduled = scheduled_claims.emplace (clock::now () + delay, key);
 		}
+		if (before != after) retry = deferred_claim_trigger;
 	}
 	if (retry) retry (key.second.as_block_hash ());
-	if (changed && !affected.empty ()) changed (affected, after);
 	return true;
-}
-
-void nano::fastcoin::bitcoin_service::track_immature_claim (nano::account const & account, nano::link const & link,
-	nano::block_hash const & hash) const
-{
-	std::lock_guard guard{ mutex };
-	claim_key const key{ account, link };
-	if (immature_claims.emplace (hash, key).second)
-	{
-		immature_by_deposit.emplace (key, hash);
-		if (auto entry = claim_cache.find (key); entry != claim_cache.end () && entry->second.position != claim_order.end ())
-		{
-			claim_order.erase (entry->second.position);
-			entry->second.position = claim_order.end ();
-		}
-	}
-}
-
-void nano::fastcoin::bitcoin_service::forget_immature_claim (nano::block_hash const & hash) const
-{
-	std::lock_guard guard{ mutex };
-	auto const claim = immature_claims.find (hash);
-	if (claim == immature_claims.end ()) return;
-	auto const key = claim->second;
-	auto const [first, end] = immature_by_deposit.equal_range (claim->second);
-	for (auto match = first; match != end; ++match)
-	{
-		if (match->second != hash) continue;
-		immature_by_deposit.erase (match);
-		break;
-	}
-	immature_claims.erase (claim);
-	// Cemented/rolled-back history no longer needs periodic Bitcoin verdicts.
-	// Keep a shared deposit alive while another unfinalized claim still uses it;
-	// a later lookup can enqueue the key again through the ordinary cache miss.
-	if (!immature_by_deposit.contains (key))
-	{
-		if (auto entry = claim_cache.find (key); entry != claim_cache.end ())
-		{
-			scheduled_claims.erase (entry->second.scheduled);
-			claim_cache.erase (entry);
-		}
-	}
-	trim_claim_cache ();
 }
 
 void nano::fastcoin::bitcoin_service::set_deferred_claim_trigger (std::function<void (nano::block_hash const &)> trigger)
 {
 	std::lock_guard guard{ mutex };
 	deferred_claim_trigger = std::move (trigger);
-}
-
-void nano::fastcoin::bitcoin_service::set_claim_change_trigger (std::function<void (std::vector<nano::block_hash> const &, claim_verification_status)> trigger)
-{
-	std::lock_guard guard{ mutex };
-	claim_change_trigger = std::move (trigger);
 }
 
 void nano::fastcoin::bitcoin_service::set_claim_revalidation_trigger (std::function<void ()> trigger)

@@ -618,6 +618,12 @@ void bootstrap_context::inspect (secure::transaction const & tx, nano::block_sta
 			}
 		}
 		break;
+		case nano::block_status::gap_bitcoin:
+		{
+			// A previous ambiguous lookup may have queued a Fastcoin peer request.
+			accounts.unblock (block.account_field ().value (), block.link_field ().value ().as_block_hash ());
+		}
+		break;
 		case nano::block_status::gap_previous:
 		{
 			// Prevent live traffic from evicting accounts from the priority list

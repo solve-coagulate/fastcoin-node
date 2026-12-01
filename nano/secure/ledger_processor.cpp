@@ -388,7 +388,11 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 								{
 									result = nano::block_status::gap_source;
 								}
-								else if ((fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid || fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid_immature) && !fastcoin_claim.outputs.empty ())
+								else if (fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid_immature)
+								{
+									result = nano::block_status::gap_bitcoin;
+								}
+								else if (fastcoin_claim.status == nano::fastcoin::claim_verification_status::valid && !fastcoin_claim.outputs.empty ())
 								{
 									std::vector<nano::fastcoin::state_claim_output> unconsumed_outputs;
 									std::unordered_set<std::uint32_t> output_indices;
@@ -532,10 +536,6 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 
 						nano::account_info new_info (hash, block_a.hashables.representative, info.open_block.is_zero () ? hash : info.open_block, block_a.hashables.balance, nano::seconds_since_epoch (), info.block_count + 1, epoch);
 						ledger.update_account (transaction, block_a.hashables.account, info, new_info);
-						if (is_fastcoin_claim)
-						{
-							ledger.options.fastcoin_claim_verifier->track_immature_claim (block_a.hashables.account, block_a.hashables.link, hash);
-						}
 					}
 				}
 			}

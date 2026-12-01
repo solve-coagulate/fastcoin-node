@@ -28,6 +28,7 @@ enum class meta_key : uint64_t
 	fastcoin_issued_supply = 21,
 	fastcoin_bitcoin_network = 22,
 	fastcoin_required_confirmations = 23,
+	fastcoin_admission_policy = 24,
 };
 
 class meta_view

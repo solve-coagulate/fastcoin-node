@@ -525,10 +525,11 @@ nano::block_status nano::block_processor::process_one (secure::write_transaction
 			break;
 		}
 		case nano::block_status::gap_source:
+		case nano::block_status::gap_bitcoin:
 		{
 			release_assert (block->source_field () || block->link_field ());
 			unchecked.put (block->source_field ().value_or (block->link_field ().value_or (0).as_block_hash ()), block);
-			stats.inc (nano::stat::type::ledger, nano::stat::detail::gap_source);
+			stats.inc (nano::stat::type::ledger, nano::to_stat_detail (result));
 			break;
 		}
 		case nano::block_status::old:

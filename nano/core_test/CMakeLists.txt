@@ -13,7 +13,6 @@ add_executable(
   block.cpp
   fastcoin_claim_ledger.cpp
   fastcoin_node_lifecycle.cpp
-  fastcoin_performance.cpp
 	fastcoin_network.cpp
   fastcoin_profiles.cpp
 	fastcoin_verifier_timeout.cpp

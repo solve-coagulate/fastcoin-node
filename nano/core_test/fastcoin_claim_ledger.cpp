@@ -203,46 +203,6 @@ TEST (fastcoin_state_claim, rebuilding_topology_keeps_only_ledger_dependencies)
 	EXPECT_TRUE (ledger.store.topology.exists (transaction, { 2, second->hash () }));
 }
 
-TEST (fastcoin_state_claim, included_immature_claim_uses_normal_account_chain_until_mature)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner;
-	nano::keypair recipient;
-	nano::block_hash txid{ 941 };
-	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
-	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-	nano::voting_policy policy{ ledger };
-	auto transaction = ledger.tx_begin_write ();
-	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid_immature);
-	EXPECT_EQ (nano::block_status::progress, ledger.process (transaction, claim));
-	EXPECT_EQ (fixture.minted, ledger.any.account_balance (transaction, owner.pub));
-	EXPECT_EQ (0, ledger.weight (owner.pub));
-	EXPECT_EQ (fixture.minted.number (), ledger.weight_exact (transaction, owner.pub));
-	ASSERT_TRUE (ledger.store.block.exists (transaction, claim->hash ()));
-	EXPECT_EQ (2, ledger.store.fastcoin_outpoint.for_claim_block (transaction, claim->hash ()).size ());
-	EXPECT_FALSE (policy.vote (transaction, *claim));
-	EXPECT_FALSE (policy.vote_final (transaction, *claim));
-
-	// Descendant sends and receives use the ordinary Nano ledger path while the
-	// claim remains uncemented. Rolling back its root removes the dependent chain.
-	auto const transfer = nano::amount{ fixture.minted.number () / 2 };
-	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub,
-		nano::amount{ fixture.minted.number () - transfer.number () }, recipient.pub, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
-	EXPECT_EQ (nano::block_status::progress, ledger.process (transaction, send));
-	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, recipient.pub,
-		transfer, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
-	EXPECT_EQ (nano::block_status::progress, ledger.process (transaction, receive));
-	EXPECT_EQ (transfer, ledger.any.account_balance (transaction, recipient.pub));
-
-	std::deque<std::shared_ptr<nano::block>> rolled_back;
-	EXPECT_FALSE (ledger.rollback (transaction, claim->hash (), rolled_back));
-	EXPECT_FALSE (ledger.any.account_exists (transaction, owner.pub));
-	EXPECT_FALSE (ledger.any.account_exists (transaction, recipient.pub));
-	EXPECT_TRUE (ledger.store.fastcoin_outpoint.for_claim_block (transaction, claim->hash ()).empty ());
-	EXPECT_EQ (nano::amount{ 0 }, ledger.store.fastcoin_outpoint.total_issued (transaction));
-}
-
 TEST (fastcoin_state_claim, known_nano_source_link_takes_precedence_over_bitcoin_lookup)
 {
 	claim_ledger_fixture fixture;
@@ -271,7 +231,7 @@ TEST (fastcoin_state_claim, known_nano_source_link_takes_precedence_over_bitcoin
 	EXPECT_EQ (ledger.store.fastcoin_outpoint.total_issued (transaction), fixture.minted);
 }
 
-TEST (fastcoin_state_claim, local_bitcoin_view_gates_votes_until_final_vote_is_recorded)
+TEST (fastcoin_state_claim, only_admission_depends_on_the_bitcoin_view)
 {
 	claim_ledger_fixture fixture;
 	nano::keypair owner;
@@ -281,12 +241,22 @@ TEST (fastcoin_state_claim, local_bitcoin_view_gates_votes_until_final_vote_is_r
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	nano::voting_policy policy{ ledger };
 	auto transaction = ledger.tx_begin_write ();
+	using status = nano::fastcoin::claim_verification_status;
+	fixture.verifier->set_status (status::valid_immature);
+	ASSERT_EQ (ledger.process (transaction, claim), nano::block_status::gap_bitcoin);
+	EXPECT_FALSE (ledger.any.block_exists_or_pruned (transaction, claim->hash ()));
+	EXPECT_FALSE (ledger.store.fastcoin_outpoint.has_claim (transaction, claim->hash ()));
+	EXPECT_EQ (0, ledger.weight (owner.pub));
+	fixture.verifier->set_status (status::valid);
 	ASSERT_EQ (ledger.process (transaction, claim), nano::block_status::progress);
-	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid_immature);
-	EXPECT_FALSE (policy.vote (transaction, *claim));
-	EXPECT_FALSE (policy.vote_final (transaction, *claim));
-	EXPECT_FALSE (ledger.store.final_vote.get (transaction, claim->qualified_root ()));
-	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid);
+	EXPECT_EQ (fixture.minted.number (), ledger.weight (owner.pub));
+	fixture.verifier->set_status (status::invalid);
+	ASSERT_FALSE (ledger.rollback (transaction, claim->hash ()));
+	EXPECT_EQ (ledger.process (transaction, claim), nano::block_status::unreceivable);
+	fixture.verifier->set_status (status::valid);
+	ASSERT_EQ (ledger.process (transaction, claim), nano::block_status::progress);
+	fixture.verifier->set_status (status::invalid);
+	EXPECT_EQ (fixture.minted.number (), ledger.weight (owner.pub));
 	ASSERT_TRUE (policy.vote (transaction, *claim));
 	auto final_vote = policy.vote_final (transaction, *claim);
 	ASSERT_TRUE (final_vote);
@@ -366,219 +336,6 @@ TEST (fastcoin_state_claim, issuance_representative_change_and_rollback_preserve
 	ledger.verify_consistency (transaction);
 }
 
-TEST (fastcoin_state_claim, immature_dependency_excludes_whole_account_and_transferred_descendants_only)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner, other, recipient, representative;
-	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-	auto transaction = ledger.tx_begin_write ();
-	auto make_claim = [&] (nano::keypair const & key, nano::block_hash const & previous, nano::amount balance, uint64_t txid) {
-		return std::make_shared<nano::state_block> (key.pub, previous, representative.pub, balance,
-			nano::link{ nano::block_hash{ txid } }, key.prv, key.pub, fixture.work_pool.generate (previous.is_zero () ? nano::root{ key.pub } : nano::root{ previous }).value ());
-	};
-	auto first = make_claim (owner, nano::block_hash{ 0 }, fixture.minted, 950);
-	auto independent = make_claim (other, nano::block_hash{ 0 }, fixture.minted, 951);
-	ASSERT_EQ (ledger.process (transaction, first), nano::block_status::progress);
-	ASSERT_EQ (ledger.process (transaction, independent), nano::block_status::progress);
-	auto second = make_claim (owner, first->hash (), nano::amount{ fixture.minted.number () * 2 }, 952);
-	fixture.verifier->set_status (second->link_field ().value (), nano::fastcoin::claim_verification_status::valid_immature);
-	ASSERT_EQ (ledger.process (transaction, second), nano::block_status::progress);
-	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight_exact (transaction, representative.pub), fixture.minted.number () * 3);
-
-	auto send = std::make_shared<nano::state_block> (owner.pub, second->hash (), representative.pub,
-		fixture.minted, recipient.pub, owner.prv, owner.pub, fixture.work_pool.generate (second->hash ()).value ());
-	auto const verification_calls = fixture.verifier->verification_calls;
-	ASSERT_EQ (ledger.process (transaction, send), nano::block_status::progress);
-	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, representative.pub,
-		fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
-	ASSERT_EQ (ledger.process (transaction, receive), nano::block_status::progress);
-	EXPECT_EQ (fixture.verifier->verification_calls, verification_calls);
-	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.rep_weights.get_weight_committed (), fixture.minted.number () * 3);
-	ledger.verify_consistency (transaction);
-
-	std::array<nano::account, 1> reps{ representative.pub };
-	std::array<nano::uint128_t, 1> weights{};
-	ledger.weights (reps, weights);
-	EXPECT_EQ (weights[0], fixture.minted.number ());
-	EXPECT_EQ (ledger.weights (reps).at (representative.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.rep_weights_snapshot ().at (representative.pub), fixture.minted.number ());
-
-	fixture.verifier->set_status (second->link_field ().value (), nano::fastcoin::claim_verification_status::valid);
-	ledger.refresh_voting_weights (transaction);
-	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number () * 3);
-	fixture.verifier->set_status (second->link_field ().value (), nano::fastcoin::claim_verification_status::not_yet_synced);
-	ledger.refresh_voting_weights (transaction);
-	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number ());
-	// Rollback removes the immature credit and both transferred descendants, restoring the mature balance.
-	ASSERT_FALSE (ledger.rollback (transaction, second->hash ()));
-	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number () * 2);
-	ledger.verify_consistency (transaction);
-}
-
-TEST (fastcoin_state_claim, changed_verdict_refreshes_only_its_unconfirmed_descendants)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner, independent, recipient, second_recipient;
-	auto const half = nano::amount{ fixture.minted.number () / 2 };
-	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 970 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
-	auto independent_claim = std::make_shared<nano::state_block> (independent.pub, nano::block_hash{}, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 971 } }, independent.prv, independent.pub, fixture.work_pool.generate (independent.pub).value ());
-	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub,
-		nano::amount{}, recipient.pub, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
-	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{}, recipient.pub,
-		fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
-	auto second_send = std::make_shared<nano::state_block> (recipient.pub, receive->hash (), recipient.pub,
-		half, second_recipient.pub, recipient.prv, recipient.pub, fixture.work_pool.generate (receive->hash ()).value ());
-	auto second_receive = std::make_shared<nano::state_block> (second_recipient.pub, nano::block_hash{}, second_recipient.pub,
-		half, nano::link{ second_send->hash () }, second_recipient.prv, second_recipient.pub, fixture.work_pool.generate (second_recipient.pub).value ());
-	{
-		nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-		auto transaction = ledger.tx_begin_write ();
-		for (auto const & block : { claim, independent_claim, send, receive, second_send, second_receive })
-		{
-			ASSERT_EQ (ledger.process (transaction, block), nano::block_status::progress);
-		}
-	}
-
-	// Rebuild the dependency index from persisted account heads, including the zero-balance sender.
-	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-	auto transaction = ledger.tx_begin_write ();
-	std::array const changed{ claim->hash () };
-	auto const claim_link = claim->hashables.link;
-	EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight (recipient.pub), half.number ());
-	EXPECT_EQ (ledger.weight (second_recipient.pub), half.number ());
-
-	using status = nano::fastcoin::claim_verification_status;
-	auto refresh_claim = [&] (status verdict) {
-		fixture.verifier->set_status (claim_link, verdict);
-		fixture.verifier->verification_calls = 0;
-		ledger.refresh_claim_voting_weights (transaction, changed);
-	};
-	refresh_claim (status::not_yet_synced);
-	EXPECT_EQ (fixture.verifier->verification_calls, 1);
-	EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight (recipient.pub), 0);
-	EXPECT_EQ (ledger.weight (second_recipient.pub), 0);
-
-	refresh_claim (status::valid);
-	EXPECT_EQ (fixture.verifier->verification_calls, 1);
-	EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight (recipient.pub), half.number ());
-	EXPECT_EQ (ledger.weight (second_recipient.pub), half.number ());
-
-	ASSERT_FALSE (ledger.rollback (transaction, second_send->hash ()));
-	EXPECT_FALSE (ledger.any.block_exists (transaction, second_receive->hash ()));
-	refresh_claim (status::valid_immature);
-	EXPECT_EQ (fixture.verifier->verification_calls, 1);
-	EXPECT_EQ (ledger.weight (recipient.pub), 0);
-	EXPECT_EQ (ledger.weight (second_recipient.pub), 0);
-	refresh_claim (status::valid);
-	ASSERT_EQ (ledger.cement (transaction, claim->hash ()).size (), 1);
-	refresh_claim (status::invalid);
-	EXPECT_EQ (fixture.verifier->verification_calls, 0);
-	EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight (recipient.pub), fixture.minted.number ());
-	EXPECT_EQ (ledger.weight (second_recipient.pub), 0);
-	ledger.verify_consistency (transaction);
-}
-
-TEST (fastcoin_state_claim, changed_verdict_stops_at_an_ineligible_descendant)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner;
-	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-	auto transaction = ledger.tx_begin_write ();
-	using status = nano::fastcoin::claim_verification_status;
-	fixture.verifier->set_status (status::valid_immature);
-	std::array<std::shared_ptr<nano::state_block>, 3> claims;
-	nano::block_hash previous{};
-	for (std::size_t index = 0; index < claims.size (); ++index)
-	{
-		auto const root = previous.is_zero () ? nano::root{ owner.pub } : nano::root{ previous };
-		auto const balance = nano::amount{ fixture.minted.number () * (index + 1) };
-		auto const link = nano::link{ nano::block_hash{ 980 + index } };
-		claims[index] = std::make_shared<nano::state_block> (owner.pub, previous, owner.pub,
-			balance, link, owner.prv, owner.pub, fixture.work_pool.generate (root).value ());
-		ASSERT_EQ (ledger.process (transaction, claims[index]), nano::block_status::progress);
-		previous = claims[index]->hash ();
-	}
-
-	auto restore_claim = [&] (auto const & claim) {
-		fixture.verifier->set_status (claim->hashables.link, status::valid);
-		fixture.verifier->verification_calls = 0;
-		std::array const changed{ claim->hash () };
-		ledger.refresh_claim_voting_weights (transaction, changed);
-	};
-	restore_claim (claims.front ());
-	EXPECT_EQ (fixture.verifier->verification_calls, 2);
-	EXPECT_EQ (ledger.weight (owner.pub), 0);
-	restore_claim (claims.back ());
-	EXPECT_EQ (fixture.verifier->verification_calls, 1);
-	EXPECT_EQ (ledger.weight (owner.pub), 0);
-	restore_claim (claims[1]);
-	EXPECT_EQ (fixture.verifier->verification_calls, 2);
-	EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number () * claims.size ());
-}
-
-TEST (fastcoin_state_claim, representative_minimum_uses_eligible_weight)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner, other, representative;
-	auto const minimum = fixture.minted.number () * 2;
-	fixture.options.min_rep_weight = minimum;
-	auto first = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 958 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
-	auto second = std::make_shared<nano::state_block> (other.pub, nano::block_hash{ 0 }, representative.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 959 } }, other.prv, other.pub, fixture.work_pool.generate (other.pub).value ());
-	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-	auto transaction = ledger.tx_begin_write ();
-	ASSERT_EQ (ledger.process (transaction, first), nano::block_status::progress);
-	fixture.verifier->set_status (second->link_field ().value (), nano::fastcoin::claim_verification_status::valid_immature);
-	ASSERT_EQ (ledger.process (transaction, second), nano::block_status::progress);
-	EXPECT_EQ (ledger.weight_exact (transaction, representative.pub), minimum);
-	EXPECT_EQ (ledger.weight (representative.pub), 0);
-	ledger.refresh_voting_weights (transaction);
-	EXPECT_EQ (ledger.weight (representative.pub), 0);
-	fixture.verifier->set_status (second->link_field ().value (), nano::fastcoin::claim_verification_status::valid);
-	ledger.refresh_voting_weights (transaction);
-	EXPECT_EQ (ledger.weight (representative.pub), minimum);
-}
-
-TEST (fastcoin_state_claim, eligible_weights_rebuild_on_restart_and_cemented_claim_survives_proof_loss)
-{
-	claim_ledger_fixture fixture;
-	nano::keypair owner;
-	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 953 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
-	{
-		nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-		auto transaction = ledger.tx_begin_write ();
-		fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid_immature);
-		ASSERT_EQ (ledger.process (transaction, claim), nano::block_status::progress);
-		EXPECT_EQ (ledger.weight (owner.pub), 0);
-	}
-	{
-		nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-		EXPECT_EQ (ledger.weight (owner.pub), 0);
-		auto transaction = ledger.tx_begin_write ();
-		fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid);
-		ledger.refresh_voting_weights (transaction);
-		EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-		ASSERT_EQ (ledger.cement (transaction, claim->hash ()).size (), 1);
-		fixture.verifier->set_status (nano::fastcoin::claim_verification_status::invalid);
-		ledger.refresh_voting_weights (transaction);
-		EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	}
-	{
-		nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
-		EXPECT_EQ (ledger.weight (owner.pub), fixture.minted.number ());
-	}
-}
-
 TEST (fastcoin_state_claim, pruning_preserves_issuance_pending_receive_and_replay_protection_after_restart)
 {
 	auto path = deferred_test_store_path ();
@@ -645,7 +402,7 @@ TEST (fastcoin_state_claim, pruning_preserves_issuance_pending_receive_and_repla
 	}
 }
 
-TEST (fastcoin_state_claim, maturity_checks_use_persisted_claim_when_previous_balance_is_pruned)
+TEST (fastcoin_state_claim, admitted_claim_cements_without_bitcoin_when_previous_balance_is_pruned)
 {
 	claim_ledger_fixture fixture;
 	fixture.options.enable_pruning = true;
@@ -665,9 +422,6 @@ TEST (fastcoin_state_claim, maturity_checks_use_persisted_claim_when_previous_ba
 	ASSERT_EQ (ledger.pruning_action (transaction, first->hash (), 128), 1);
 	ASSERT_FALSE (ledger.any.block_balance (transaction, first->hash ()));
 	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid_immature);
-	EXPECT_FALSE (policy.vote_final (transaction, *second));
-	EXPECT_TRUE (ledger.cement (transaction, second->hash ()).empty ());
-	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid);
 	EXPECT_TRUE (policy.vote_final (transaction, *second));
 	ASSERT_EQ (ledger.cement (transaction, second->hash ()).size (), 1);
 	EXPECT_EQ (ledger.any.account_balance (transaction, owner.pub), total);

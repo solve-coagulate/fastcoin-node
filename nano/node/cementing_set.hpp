@@ -62,8 +62,6 @@ public:
 
 	// Adds a block to the set of blocks to be confirmed
 	bool add (nano::block_hash const & hash, std::shared_ptr<nano::election> const & election = nullptr);
-	/** Retry bounded deferred confirmations after local verifier progress. */
-	void retry_deferred ();
 
 	// Added blocks will remain in this set until after ledger has them marked as confirmed.
 	bool contains (nano::block_hash const & hash) const;

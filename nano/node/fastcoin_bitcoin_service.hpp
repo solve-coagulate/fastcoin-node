@@ -41,10 +41,7 @@ public:
 	/** Refresh the local verifier's health and selected Bitcoin tip. */
 	void synchronize_once ();
 	nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override;
-	void track_immature_claim (nano::account const &, nano::link const &, nano::block_hash const &) const override;
-	void forget_immature_claim (nano::block_hash const &) const override;
 	void set_deferred_claim_trigger (std::function<void (nano::block_hash const &)>);
-	void set_claim_change_trigger (std::function<void (std::vector<nano::block_hash> const &, claim_verification_status)>);
 	void set_claim_revalidation_trigger (std::function<void ()>);
 	bool is_synchronized () const;
 
@@ -82,10 +79,7 @@ private:
 	mutable std::map<claim_key, cached_claim> claim_cache;
 	// Only untracked verdicts may be evicted; an end position denotes a tracked key.
 	mutable std::list<claim_key> claim_order;
-	mutable std::map<nano::block_hash, claim_key> immature_claims;
-	mutable std::multimap<claim_key, nano::block_hash> immature_by_deposit;
 	std::function<void (nano::block_hash const &)> deferred_claim_trigger;
-	std::function<void (std::vector<nano::block_hash> const &, claim_verification_status)> claim_change_trigger;
 	std::function<void ()> claim_revalidation_trigger;
 };
 }
