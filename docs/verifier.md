@@ -21,7 +21,7 @@ sh tools/run_fastcoin_electrum_verifier.sh --network testnet4 --port 8761 \
   --data-dir build/fastcoin-test/electrum
 ```
 
-The `fastcoin-test` node profile connects to `127.0.0.1:8761` by default. The `fastcoin` mainnet profile uses `127.0.0.1:8760` and a verifier started with `--network mainnet`, using its own data directory. The verifier automatically selects six confirmations on Testnet4 and 1,008 on mainnet. Check `http://127.0.0.1:8761/v1/status` for Testnet4 sync status. Keep the verifier on loopback and use separate data directories for different networks or instances.
+The `fastcoin-test` node profile connects to `127.0.0.1:8761` by default. The `fastcoin` mainnet profile uses `127.0.0.1:8760` and a verifier started with `--network mainnet`, using its own data directory. The verifier defaults to six confirmations on Testnet4 and 1,008 on mainnet; pass `--maturity` to match the node's configured `fastcoin_bitcoin_required_confirmations`. Check `http://127.0.0.1:8761/v1/status` for Testnet4 sync status. Keep the verifier on loopback and use separate data directories for different networks or instances.
 
 
 ## Node claim lookups and local regression test

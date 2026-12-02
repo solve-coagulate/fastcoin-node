@@ -884,8 +884,8 @@ std::string nano::node_config::fastcoin_profile_error () const
 	auto const profile = network_params.network.network ();
 	if (profile == nano::network_type::fastcoin_main_network)
 	{
-		if (!id.is_zero () || fastcoin_bitcoin_network != "mainnet" || fastcoin_bitcoin_required_confirmations != 1'008)
-			return "Fastcoin mainnet requires the zero network ID, Bitcoin mainnet and 1008 confirmations";
+		if (!id.is_zero () || fastcoin_bitcoin_network != "mainnet")
+			return "Fastcoin mainnet requires the zero network ID and Bitcoin mainnet";
 	}
 	else
 	{
@@ -893,8 +893,8 @@ std::string nano::node_config::fastcoin_profile_error () const
 			return "Fastcoin test/development networks require a nonzero network ID";
 		if (profile == nano::network_type::fastcoin_test_network)
 		{
-			if (fastcoin_bitcoin_network != "testnet4" || fastcoin_bitcoin_required_confirmations != 6)
-				return "Fastcoin testnet requires Bitcoin testnet4 and six confirmations";
+			if (fastcoin_bitcoin_network != "testnet4")
+				return "Fastcoin testnet requires Bitcoin testnet4";
 		}
 		else if (fastcoin_bitcoin_network != "regtest" && fastcoin_bitcoin_network != "testnet4")
 			return "Fastcoin-dev requires Bitcoin regtest or testnet4";

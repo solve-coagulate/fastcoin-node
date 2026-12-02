@@ -271,10 +271,9 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 		}();
 		auto expected_network_id = nano::uint256_union{ config.network_identifier () };
 		auto expected_bitcoin_network = nano::uint256_union{ bitcoin_network_code };
-		auto expected_confirmations = nano::uint256_union{ config.fastcoin_bitcoin_required_confirmations };
-		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 3>{ { { nano::store::meta_key::fastcoin_network_id, expected_network_id },
-		{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network },
-		{ nano::store::meta_key::fastcoin_required_confirmations, expected_confirmations } } };
+		// Confirmation depth is local claim-admission policy, not ledger identity.
+		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 2>{ { { nano::store::meta_key::fastcoin_network_id, expected_network_id },
+		{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network } } };
 
 		bool ledger_empty;
 		bool any_identity_value = false;
@@ -295,7 +294,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 		{
 			if (!identity_matches)
 			{
-				throw std::runtime_error ("Fastcoin ledger identity mismatch: configured Fastcoin network ID, Bitcoin network, or required confirmations differ from the values stored in this ledger");
+				throw std::runtime_error ("Fastcoin ledger identity mismatch: configured Fastcoin network ID or Bitcoin network differ from the values stored in this ledger");
 			}
 		}
 		else if (any_identity_value)

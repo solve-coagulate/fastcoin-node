@@ -105,8 +105,8 @@ TEST (fastcoin_profiles, canonical_mainnet_and_testnet_parameters)
 	}
 	{
 		auto invalid = main;
-		invalid.fastcoin_bitcoin_required_confirmations = 6;
-		EXPECT_FALSE (invalid.fastcoin_profile_error ().empty ());
+		invalid.fastcoin_bitcoin_required_confirmations = 72;
+		EXPECT_TRUE (invalid.fastcoin_profile_error ().empty ());
 	}
 
 	nano::network_params test_params{ nano::network_type::fastcoin_test_network };
@@ -126,8 +126,8 @@ TEST (fastcoin_profiles, canonical_mainnet_and_testnet_parameters)
 	}
 	{
 		auto invalid = test;
-		invalid.fastcoin_bitcoin_required_confirmations = 1008;
-		EXPECT_FALSE (invalid.fastcoin_profile_error ().empty ());
+		invalid.fastcoin_bitcoin_required_confirmations = 72;
+		EXPECT_TRUE (invalid.fastcoin_profile_error ().empty ());
 	}
 
 	for (auto const profile : { nano::network_type::fastcoin_main_network, nano::network_type::fastcoin_test_network })

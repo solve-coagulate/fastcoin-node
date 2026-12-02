@@ -112,13 +112,11 @@ TEST (fastcoin_network, ledger_identity_is_bound_and_immutable)
 		auto transaction = node.store.tx_begin_read ();
 		auto network_id = node.store.meta.get_value (transaction, nano::store::meta_key::fastcoin_network_id);
 		auto bitcoin_network = node.store.meta.get_value (transaction, nano::store::meta_key::fastcoin_bitcoin_network);
-		auto confirmations = node.store.meta.get_value (transaction, nano::store::meta_key::fastcoin_required_confirmations);
 		ASSERT_TRUE (network_id);
 		ASSERT_TRUE (bitcoin_network);
-		ASSERT_TRUE (confirmations);
 		EXPECT_EQ (*network_id, nano::uint256_union{ config.network_identifier () });
 		EXPECT_EQ (*bitcoin_network, nano::uint256_union{ 1 });
-		EXPECT_EQ (*confirmations, nano::uint256_union{ 6 });
+		EXPECT_FALSE (node.store.meta.get_value (transaction, nano::store::meta_key::fastcoin_required_confirmations));
 	}
 
 	// The same immutable parameters reopen the newly bound empty ledger.
@@ -146,7 +144,10 @@ TEST (fastcoin_network, ledger_identity_is_bound_and_immutable)
 	expect_identity_mismatch (different_bitcoin_network);
 	auto different_maturity = config;
 	different_maturity.fastcoin_bitcoin_required_confirmations = 7;
-	expect_identity_mismatch (different_maturity);
+	{
+		nano::node node{ path, different_maturity, system.work, nano::node_flags{} };
+	}
+
 }
 
 TEST (fastcoin_network, populated_unbound_ledger_is_rejected)

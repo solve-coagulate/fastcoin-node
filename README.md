@@ -14,7 +14,7 @@ The Fastcoin profile selects the **Fastcoin peer network**. Its Bitcoin setting 
 | --- | --- | --- | --- |
 | `fastcoin-test` | Shared testnet and wallet trials with test coins | Bitcoin Testnet4, 6 confirmations | 28075 / 28076 / 28077 / 28078 |
 | `fastcoin-dev` | Developer fixtures, unit and integration tests, and private development networks | Verification is off by default. Configure regtest or Testnet4 and choose a threshold. The example below uses 6 confirmations. | 44100 / 45100 / 46100 / 47100 |
-| `fastcoin` | Fastcoin mainnet, including operating a node that tracks mainnet | Bitcoin mainnet, 1,008 confirmations | 18075 / 18076 / 18077 / 18078 |
+| `fastcoin` | Fastcoin mainnet, including operating a node that tracks mainnet | Bitcoin mainnet; confirmation depth is a per-node setting (default 1,008) | 18075 / 18076 / 18077 / 18078 |
 
 Mainnet and community Testnet enable Bitcoin claim verification by default using their own loopback verifier. The node stays online if the verifier is unavailable or syncing, and defers new Bitcoin claims until it can verify them. Dev requires explicit opt-in.
 
@@ -129,7 +129,7 @@ build/node/nano_node --daemon --network fastcoin \
   --config node.enable_upnp=false
 ```
 
-Mainnet RPC uses port `18076` on loopback. The mainnet profile requires Bitcoin mainnet, 1,008 confirmations, and the reserved all-zero Fastcoin network ID. Running the node and verifier does not require depositing Bitcoin.
+Mainnet RPC uses port `18076` on loopback. The mainnet profile requires Bitcoin mainnet and the reserved all-zero Fastcoin network ID. `fastcoin_bitcoin_required_confirmations` is a per-node claim-admission setting; ledgers bind only their Fastcoin network ID and Bitcoin chain. Operators should coordinate the value they want nodes to enforce. Running the node and verifier does not require depositing Bitcoin.
 
 ## Configure peers and ports
 
