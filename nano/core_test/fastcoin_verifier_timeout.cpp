@@ -5,10 +5,10 @@
 #include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/nodeconfig.hpp>
-#include <nano/secure/ledger.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
-#include <nano/test_common/testutil.hpp>
+#include <nano/secure/ledger.hpp>
 #include <nano/test_common/system.hpp>
+#include <nano/test_common/testutil.hpp>
 
 #include <gtest/gtest.h>
 
@@ -32,7 +32,10 @@ class stalled_verifier
 {
 	struct connection
 	{
-		explicit connection (asio::io_context & io) : socket{ io } {}
+		explicit connection (asio::io_context & io) :
+			socket{ io }
+		{
+		}
 		tcp::socket socket;
 		beast::flat_buffer buffer;
 		http::request<http::string_body> request;
@@ -50,12 +53,22 @@ public:
 	~stalled_verifier ()
 	{
 		io.stop ();
-		if (worker.joinable ()) worker.join ();
+		if (worker.joinable ())
+			worker.join ();
 	}
 
-	std::uint16_t port () const { return acceptor.local_endpoint ().port (); }
-	bool deposit_pending () const { return stalled_deposit.load (); }
-	std::size_t total_deposit_requests () const { return deposit_request_count.load (); }
+	std::uint16_t port () const
+	{
+		return acceptor.local_endpoint ().port ();
+	}
+	bool deposit_pending () const
+	{
+		return stalled_deposit.load ();
+	}
+	std::size_t total_deposit_requests () const
+	{
+		return deposit_request_count.load ();
+	}
 	std::size_t unique_deposit_requests () const
 	{
 		std::lock_guard guard{ requests_mutex };
@@ -67,47 +80,50 @@ private:
 	{
 		auto item = std::make_shared<connection> (io);
 		acceptor.async_accept (item->socket, [this, item] (boost::system::error_code const & ec) {
-			if (ec) return;
+			if (ec)
+				return;
 			// Keep stalled deposit connections open after their request is read so
 			// the client must hit its read deadline.
 			connections.push_back (item);
 			http::async_read (item->socket, item->buffer, item->request,
-				[this, item] (boost::system::error_code const & read_ec, std::size_t) {
-					if (read_ec) return;
-					std::string const target{ item->request.target () };
-					auto const is_event = target.rfind ("/v1/events", 0) == 0;
-					if (target.rfind ("/v1/deposit/", 0) == 0)
+			[this, item] (boost::system::error_code const & read_ec, std::size_t) {
+				if (read_ec)
+					return;
+				std::string const target{ item->request.target () };
+				auto const is_event = target.rfind ("/v1/events", 0) == 0;
+				if (target.rfind ("/v1/deposit/", 0) == 0)
+				{
+					++deposit_request_count;
+					std::lock_guard guard{ requests_mutex };
+					deposit_requests.insert (target);
+				}
+				if (target.rfind ("/v1/deposit/", 0) == 0 && deposit_response.empty ())
+					stalled_deposit = true;
+				if (item->request.target () == "/v1/status" || is_event || !deposit_response.empty ())
+				{
+					auto response = std::make_shared<http::response<http::string_body>> (http::status::ok, 11);
+					if (item->request.target () == "/v1/status")
 					{
-						++deposit_request_count;
-						std::lock_guard guard{ requests_mutex };
-						deposit_requests.insert (target);
+						response->body () = R"({"bitcoin_network":"regtest","bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","maturity_confirmations":1008,"bitcoin_view_available":true,"verified_header_height":2000,"server_header_height":2000,"view_revision":"abc:1","verified_tip_hash":"0000000000000000000000000000000000000000000000000000000000000001"})";
 					}
-					if (target.rfind ("/v1/deposit/", 0) == 0 && deposit_response.empty ()) stalled_deposit = true;
-					if (item->request.target () == "/v1/status" || is_event || !deposit_response.empty ())
+					else if (is_event)
 					{
-						auto response = std::make_shared<http::response<http::string_body>> (http::status::ok, 11);
-						if (item->request.target () == "/v1/status")
-						{
-							response->body () = R"({"bitcoin_network":"regtest","bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","maturity_confirmations":1008,"bitcoin_view_available":true,"verified_header_height":2000,"server_header_height":2000,"view_revision":"abc:1","verified_tip_hash":"0000000000000000000000000000000000000000000000000000000000000001"})";
-						}
-						else if (is_event)
-						{
-							std::this_thread::sleep_for (std::chrono::milliseconds{ 5 });
-							response->body () = R"({"event":"timeout","view_revision":"abc:1"})";
-						}
-						else
-						{
-							response->body () = std::string{ R"({"view_revision":"abc:1","txid":")" }
-								+ target.substr (12, 64) + R"(","account_public_key":")" + target.substr (77)
-								+ R"(",)"
-								+ (deposit_response.find (R"("bitcoin_network":)") == std::string::npos ? R"("bitcoin_network":"regtest",)" : "")
-								+ deposit_response.substr (1);
-						}
-						response->prepare_payload ();
-						http::async_write (item->socket, *response,
-							[item, response] (boost::system::error_code const &, std::size_t) {});
+						std::this_thread::sleep_for (std::chrono::milliseconds{ 5 });
+						response->body () = R"({"event":"timeout","view_revision":"abc:1"})";
 					}
-				});
+					else
+					{
+						response->body () = std::string{ R"({"view_revision":"abc:1","txid":")" }
+						+ target.substr (12, 64) + R"(","account_public_key":")" + target.substr (77)
+						+ R"(",)"
+						+ (deposit_response.find (R"("bitcoin_network":)") == std::string::npos ? R"("bitcoin_network":"regtest",)" : "")
+						+ deposit_response.substr (1);
+					}
+					response->prepare_payload ();
+					http::async_write (item->socket, *response,
+					[item, response] (boost::system::error_code const &, std::size_t) {});
+				}
+			});
 			accept_next ();
 		});
 	}
@@ -166,7 +182,7 @@ TEST (fastcoin_verifier_timeout, claim_verdict_is_bound_to_configured_maturity)
 
 	using status = nano::fastcoin::claim_verification_status;
 	auto check = [&] (std::string const & fields, status expected, bool wrong_genesis = false,
-						 std::string const & outputs = R"([{"vout":0,"value_sats":1}])") {
+				 std::string const & outputs = R"([{"vout":0,"value_sats":1}])") {
 		SCOPED_TRACE (fields);
 		auto const genesis = wrong_genesis ? std::string (64, '0') : "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
 		stalled_verifier verifier{ "{\"bitcoin_genesis\":\"" + genesis + R"(","matching_outputs":)" + outputs + "," + fields + "}" };
@@ -210,7 +226,7 @@ TEST (fastcoin_verifier_timeout, stalled_claim_refresh_does_not_hold_ledger_writ
 
 	nano::keypair owner;
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		nano::fastcoin::amount_from_satoshis (1).value (), nano::link{ nano::block_hash{ 123 } }, owner.prv, owner.pub, 0);
+	nano::fastcoin::amount_from_satoshis (1).value (), nano::link{ nano::block_hash{ 123 } }, owner.prv, owner.pub, 0);
 	ASSERT_TRUE (node->work_generate_blocking (*claim));
 	auto const process_started = std::chrono::steady_clock::now ();
 	ASSERT_EQ (nano::block_status::gap_source, node->process_local (claim));
@@ -271,7 +287,6 @@ TEST (fastcoin_verifier_timeout, cache_capacity_evicts_old_verdicts)
 	service.synchronize_once ();
 	EXPECT_EQ (nano::fastcoin::claim_verification_status::valid, service.verify_state_claim (account, first).status);
 	EXPECT_EQ (1, verifier.unique_deposit_requests ());
-
 }
 
 TEST (fastcoin_verifier_timeout, mature_verdicts_stop_scheduled_refresh)

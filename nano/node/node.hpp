@@ -20,7 +20,7 @@ namespace nano
 {
 namespace fastcoin
 {
-class bitcoin_service;
+	class bitcoin_service;
 }
 
 class node final : public std::enable_shared_from_this<node>

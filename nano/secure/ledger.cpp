@@ -745,7 +745,7 @@ std::array<nano::block_hash, 2> nano::ledger::dependencies (secure::transaction 
 	auto result = block.dependencies ();
 	// Persisted outpoints identify Bitcoin claims; their external txid is not a Nano dependency.
 	if (!constants.has_ledger_genesis && !result[1].is_zero () && block.type () == nano::block_type::state
-		&& store.fastcoin_outpoint.has_claim (transaction, block.hash ()))
+	&& store.fastcoin_outpoint.has_claim (transaction, block.hash ()))
 	{
 		result[1].clear ();
 	}

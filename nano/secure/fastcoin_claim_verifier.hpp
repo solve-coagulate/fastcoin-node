@@ -38,6 +38,9 @@ class claim_verifier
 public:
 	virtual ~claim_verifier () = default;
 	/** Verify an ordinary state block's unresolved link as a Bitcoin txid. */
-	virtual state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const { return {}; }
+	virtual state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const
+	{
+		return {};
+	}
 };
 }

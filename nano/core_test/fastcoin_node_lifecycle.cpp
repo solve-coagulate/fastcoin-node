@@ -3,9 +3,9 @@
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/files.hpp>
 #include <nano/node/backlog_scan.hpp>
+#include <nano/node/cementing_set.hpp>
 #include <nano/node/election.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
-#include <nano/node/cementing_set.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/nodeconfig.hpp>
@@ -60,16 +60,17 @@ TEST (fastcoin_node_lifecycle, immature_claim_waits_and_bitcoin_is_irrelevant_af
 	auto const path = nano::unique_path (nano::network_type::fastcoin_dev_network);
 	auto const minted = nano::fastcoin::amount_from_satoshis (1).value ();
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub, minted,
-		nano::link{ txid }, owner.prv, owner.pub, 0);
+	nano::link{ txid }, owner.prv, owner.pub, 0);
 	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub, nano::amount{ 0 },
-		nano::link{ recipient.pub }, owner.prv, owner.pub, 0);
+	nano::link{ recipient.pub }, owner.prv, owner.pub, 0);
 	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, recipient.pub, minted,
-		nano::link{ send->hash () }, recipient.prv, recipient.pub, 0);
+	nano::link{ send->hash () }, recipient.prv, recipient.pub, 0);
 	{
 		auto node = std::make_shared<nano::node> (path, config, system.work, nano::node_flags{});
 		node->start ();
 		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->is_synchronized ());
-		for (auto const & block : { claim, send, receive }) ASSERT_TRUE (node->work_generate_blocking (*block));
+		for (auto const & block : { claim, send, receive })
+			ASSERT_TRUE (node->work_generate_blocking (*block));
 		ASSERT_EQ (nano::block_status::gap_source, node->process_local (claim));
 		ASSERT_TIMELY (10s, node->fastcoin_bitcoin_service_impl->verify_state_claim (owner.pub, claim->hashables.link).status == nano::fastcoin::claim_verification_status::valid_immature);
 		EXPECT_EQ (nano::block_status::gap_bitcoin, node->process_local (claim));

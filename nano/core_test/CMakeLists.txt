@@ -13,9 +13,9 @@ add_executable(
   block.cpp
   fastcoin_claim_ledger.cpp
   fastcoin_node_lifecycle.cpp
-	fastcoin_network.cpp
+  fastcoin_network.cpp
   fastcoin_profiles.cpp
-	fastcoin_verifier_timeout.cpp
+  fastcoin_verifier_timeout.cpp
   fastcoin_amount.cpp
   fastcoin_outpoint_store.cpp
   block_store.cpp

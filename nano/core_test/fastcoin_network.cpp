@@ -1,11 +1,11 @@
-#include <nano/lib/networks.hpp>
-#include <nano/lib/files.hpp>
 #include <nano/lib/blocks.hpp>
+#include <nano/lib/files.hpp>
+#include <nano/lib/networks.hpp>
 #include <nano/lib/tomlconfig.hpp>
 #include <nano/lib/work.hpp>
 #include <nano/node/cli.hpp>
-#include <nano/node/node.hpp>
 #include <nano/node/json_handler.hpp>
+#include <nano/node/node.hpp>
 #include <nano/node/node_rpc_config.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/secure/account_info.hpp>
@@ -13,8 +13,8 @@
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
 #include <nano/secure/network_params.hpp>
-#include <nano/store/ledger_store.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger_store.hpp>
 #include <nano/test_common/make_store.hpp>
 #include <nano/test_common/system.hpp>
 #include <nano/test_common/testutil.hpp>
@@ -25,7 +25,6 @@
 #include <boost/property_tree/json_parser.hpp>
 
 #include <atomic>
-
 #include <chrono>
 #include <limits>
 #include <sstream>
@@ -200,7 +199,7 @@ TEST (fastcoin_network, legacy_ledger_requires_all_bitcoin_claims_to_be_cemented
 	nano::keypair owner;
 	nano::work_pool work{ params.network, 1 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, owner.pub, nano::amount{ 1 },
-		nano::link{ nano::block_hash{ 7 } }, owner.prv, owner.pub, work.generate (owner.pub).value ());
+	nano::link{ nano::block_hash{ 7 } }, owner.prv, owner.pub, work.generate (owner.pub).value ());
 	{
 		auto store = nano::test::make_store (path);
 		nano::ledger ledger{ *store, params, stats, logger, options };

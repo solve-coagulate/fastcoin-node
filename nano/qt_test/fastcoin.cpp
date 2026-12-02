@@ -74,7 +74,8 @@ TEST (qt_wallet, fastcoin_deposits_and_claims)
 	auto const find_button = [] (QWidget & widget, QString const & text) -> QPushButton * {
 		for (auto * button : widget.findChildren<QPushButton *> ())
 		{
-			if (button->text () == text) return button;
+			if (button->text () == text)
+				return button;
 		}
 		return nullptr;
 	};

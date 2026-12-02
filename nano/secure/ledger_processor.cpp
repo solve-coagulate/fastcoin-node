@@ -419,10 +419,14 @@ void nano::ledger_processor::state_block_impl (nano::state_block & block_a)
 									if (result == nano::block_status::progress)
 									{
 										fastcoin_claim.outputs = std::move (unconsumed_outputs);
-										if (fastcoin_claim.outputs.empty ()) result = nano::block_status::unreceivable;
-										else if (amount.number () != unconsumed_total) result = nano::block_status::balance_mismatch;
-										else if (unconsumed_total > std::numeric_limits<nano::uint128_t>::max () - ledger.store.fastcoin_outpoint.total_issued (transaction).number ()) result = nano::block_status::balance_mismatch;
-										else is_fastcoin_claim = true;
+										if (fastcoin_claim.outputs.empty ())
+											result = nano::block_status::unreceivable;
+										else if (amount.number () != unconsumed_total)
+											result = nano::block_status::balance_mismatch;
+										else if (unconsumed_total > std::numeric_limits<nano::uint128_t>::max () - ledger.store.fastcoin_outpoint.total_issued (transaction).number ())
+											result = nano::block_status::balance_mismatch;
+										else
+											is_fastcoin_claim = true;
 									}
 								}
 								else

@@ -15,10 +15,10 @@
 #include <nano/node/nodeconfig.hpp>
 #include <nano/node/transport/traffic_type.hpp>
 #include <nano/node/wallet.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
-#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger/pending.hpp>
 #include <nano/store/typed_iterator_templ.hpp>
@@ -1206,7 +1206,8 @@ nano::block_status wallet::action_complete (std::shared_ptr<nano::block> const &
 {
 	// Unschedule any work caching for this account
 	wallets.delayed_work->erase (account_a);
-	if (!block_a) return nano::block_status::invalid;
+	if (!block_a)
+		return nano::block_status::invalid;
 	auto const required_difficulty = wallets.network_params.work.threshold (block_a->work_version (), details_a);
 	if (wallets.network_params.work.difficulty (*block_a) < required_difficulty)
 	{
@@ -1215,13 +1216,15 @@ nano::block_status wallet::action_complete (std::shared_ptr<nano::block> const &
 		account_a);
 
 		debug_assert (required_difficulty <= wallets.node.max_work_generate_difficulty (block_a->work_version ()));
-		if (!wallets.node.work_generate_blocking (*block_a, required_difficulty)) return nano::block_status::insufficient_work;
+		if (!wallets.node.work_generate_blocking (*block_a, required_difficulty))
+			return nano::block_status::insufficient_work;
 	}
 	auto const result = wallets.node.process_local (block_a).value_or (nano::block_status::invalid);
 	if (result == nano::block_status::progress)
 	{
 		debug_assert (block_a->sideband ().details == details_a);
-		if (generate_work_a) work_ensure (account_a, block_a->hash ());
+		if (generate_work_a)
+			work_ensure (account_a, block_a->hash ());
 	}
 	return result;
 }
@@ -1345,18 +1348,27 @@ void wallet::claim_bitcoin_async (nano::account const & account, nano::link cons
 				callback (status::key_unavailable);
 				return;
 			}
-			if (info) details.epoch = info->epoch ();
+			if (info)
+				details.epoch = info->epoch ();
 			block = std::make_shared<nano::state_block> (account, info ? info->head : nano::block_hash{}, representative,
-				balance, txid, key.value (), account, owner.store.work_get (wallet_tx, account).value_or (0));
+			balance, txid, key.value (), account, owner.store.work_get (wallet_tx, account).value_or (0));
 		}
 		switch (owner.action_complete (block, account, true, details))
 		{
-			case nano::block_status::progress: callback (status::submitted); break;
-			case nano::block_status::old: callback (status::already_claimed); break;
+			case nano::block_status::progress:
+				callback (status::submitted);
+				break;
+			case nano::block_status::old:
+				callback (status::already_claimed);
+				break;
 			case nano::block_status::gap_source:
 			case nano::block_status::gap_bitcoin:
-			case nano::block_status::gap_previous: callback (status::deferred); break;
-			default: callback (status::rejected); break;
+			case nano::block_status::gap_previous:
+				callback (status::deferred);
+				break;
+			default:
+				callback (status::rejected);
+				break;
 		}
 	});
 }

@@ -876,7 +876,8 @@ nano::account nano::node_config::random_representative () const
 
 std::string nano::node_config::fastcoin_profile_error () const
 {
-	if (!network_params.network.is_fastcoin_network ()) return {};
+	if (!network_params.network.is_fastcoin_network ())
+		return {};
 	nano::uint256_union id;
 	if (fastcoin_bitcoin_network_id.size () != 64 || id.decode_hex (fastcoin_bitcoin_network_id))
 		return "fastcoin_bitcoin_network_id must be exactly 32 bytes of hexadecimal";
@@ -888,7 +889,8 @@ std::string nano::node_config::fastcoin_profile_error () const
 	}
 	else
 	{
-		if (id.is_zero ()) return "Fastcoin test/development networks require a nonzero network ID";
+		if (id.is_zero ())
+			return "Fastcoin test/development networks require a nonzero network ID";
 		if (profile == nano::network_type::fastcoin_test_network)
 		{
 			if (fastcoin_bitcoin_network != "testnet4" || fastcoin_bitcoin_required_confirmations != 6)

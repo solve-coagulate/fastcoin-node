@@ -61,7 +61,8 @@ void nano::rep_weights::move_impl (store::write_transaction const & txn, nano::a
 	// Both reps and the totals change under one lock, so readers see the whole update.
 	std::lock_guard guard{ mutex };
 	put_cache (source_rep, new_weight_source);
-	if (source_rep != dest_rep) put_cache (dest_rep, new_weight_dest);
+	if (source_rep != dest_rep)
+		put_cache (dest_rep, new_weight_dest);
 	weight_committed += amount_dest;
 	weight_committed -= amount_source;
 	if (!issued)

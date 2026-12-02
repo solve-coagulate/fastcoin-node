@@ -27,7 +27,7 @@ class ledger_set_any;
 class ledger_set_cemented;
 namespace fastcoin
 {
-class claim_verifier;
+	class claim_verifier;
 }
 
 class ledger_cache

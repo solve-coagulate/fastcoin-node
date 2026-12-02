@@ -39,10 +39,10 @@
 #include <nano/rpc/rpc_request_processor.hpp>
 #include <nano/rpc_test/common.hpp>
 #include <nano/rpc_test/rpc_context.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
-#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/network_params.hpp>
 #include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/confirmation_height.hpp>
@@ -211,7 +211,7 @@ TEST (rpc, process_fastcoin_deferred_returns_queued_hash)
 	auto const rpc_ctx = add_rpc (system, node);
 	nano::keypair owner;
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		nano::amount{ 1 }, nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
+	nano::amount{ 1 }, nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
 	boost::property_tree::ptree request;
 	request.put ("action", "process");
 	request.put ("json_block", true);
@@ -2630,17 +2630,17 @@ TEST (rpc, fastcoin_available_supply)
 
 	nano::keypair owner, recipient;
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, owner.pub, nano::amount{ nano::nano_ratio },
-		nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
+	nano::link{ nano::block_hash{ 42 } }, owner.prv, owner.pub, *node->work_generate_blocking (owner.pub));
 	ASSERT_EQ (nano::block_status::progress, node->process (claim));
 	EXPECT_EQ ("1000000000000000000000000000000", available ());
 
 	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub, nano::amount{ nano::nano_ratio - 7 },
-		recipient.pub, owner.prv, owner.pub, *node->work_generate_blocking (claim->hash ()));
+	recipient.pub, owner.prv, owner.pub, *node->work_generate_blocking (claim->hash ()));
 	ASSERT_EQ (nano::block_status::progress, node->process (send));
 	EXPECT_EQ ("1000000000000000000000000000000", available ());
 
 	auto burn = std::make_shared<nano::state_block> (owner.pub, send->hash (), owner.pub, nano::amount{ nano::nano_ratio - 18 },
-		nano::link{}, owner.prv, owner.pub, *node->work_generate_blocking (send->hash ()));
+	nano::link{}, owner.prv, owner.pub, *node->work_generate_blocking (send->hash ()));
 	ASSERT_EQ (nano::block_status::progress, node->process (burn));
 	EXPECT_EQ ("999999999999999999999999999989", available ());
 

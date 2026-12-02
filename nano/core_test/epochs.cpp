@@ -1,5 +1,5 @@
-#include <nano/lib/epoch.hpp>
 #include <nano/lib/blocks.hpp>
+#include <nano/lib/epoch.hpp>
 #include <nano/secure/common.hpp>
 #include <nano/secure/network_params.hpp>
 

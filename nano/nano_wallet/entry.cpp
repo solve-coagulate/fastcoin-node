@@ -8,12 +8,12 @@
 #include <nano/lib/rpcconfig.hpp>
 #include <nano/lib/tomlconfig.hpp>
 #include <nano/lib/utility.hpp>
+#include <nano/lib/version.hpp>
 #include <nano/lib/walletconfig.hpp>
 #include <nano/lib/work.hpp>
 #include <nano/nano_wallet/appearance.hpp>
 #include <nano/nano_wallet/icon.hpp>
 #include <nano/nano_wallet/splash_screen.hpp>
-#include <nano/lib/version.hpp>
 #include <nano/node/cli.hpp>
 #include <nano/node/daemonconfig.hpp>
 #include <nano/node/ipc/ipc_server.hpp>
@@ -34,7 +34,6 @@
 
 #include <QIcon>
 #include <QPainter>
-
 #include <chrono>
 #include <future>
 
@@ -54,7 +53,7 @@ QPixmap fastcoin_brand_image (bool splash)
 	font.setPixelSize (splash ? 34 : 80);
 	painter.setFont (font);
 	painter.drawText (image.rect ().adjusted (0, 0, 0, splash ? -30 : 0), Qt::AlignCenter,
-		splash ? QString ("Fastcoin Wallet %1").arg (nano::fastcoin_version) : QString ("F"));
+	splash ? QString ("Fastcoin Wallet %1").arg (nano::fastcoin_version) : QString ("F"));
 	painter.end ();
 	return image;
 }

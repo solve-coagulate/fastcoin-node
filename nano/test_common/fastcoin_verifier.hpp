@@ -59,11 +59,18 @@ public:
 	~fastcoin_verifier ()
 	{
 		io.stop ();
-		if (worker.joinable ()) worker.join ();
+		if (worker.joinable ())
+			worker.join ();
 	}
 
-	std::uint16_t port () const { return acceptor.local_endpoint ().port (); }
-	std::size_t requests () const { return deposit_requests.load (); }
+	std::uint16_t port () const
+	{
+		return acceptor.local_endpoint ().port ();
+	}
+	std::size_t requests () const
+	{
+		return deposit_requests.load ();
+	}
 
 	void set_state (state value)
 	{
@@ -82,7 +89,10 @@ public:
 private:
 	struct connection
 	{
-		explicit connection (asio::io_context & io) : socket{ io } {}
+		explicit connection (asio::io_context & io) :
+			socket{ io }
+		{
+		}
 		tcp::socket socket;
 		beast::flat_buffer buffer;
 		http::request<http::string_body> request;
@@ -92,9 +102,11 @@ private:
 	{
 		auto item = std::make_shared<connection> (io);
 		acceptor.async_accept (item->socket, [this, item] (boost::system::error_code const & ec) {
-			if (ec) return;
+			if (ec)
+				return;
 			http::async_read (item->socket, item->buffer, item->request, [this, item] (boost::system::error_code const & read_ec, std::size_t) {
-				if (read_ec) return;
+				if (read_ec)
+					return;
 				respond (item);
 			});
 			accept_next ();
@@ -105,7 +117,8 @@ private:
 	{
 		auto response = std::make_shared<http::response<http::string_body>> (http::status::ok, 11);
 		std::string const target{ item->request.target () };
-		if (target.rfind ("/v1/events", 0) == 0) std::this_thread::sleep_for (std::chrono::milliseconds{ 5 });
+		if (target.rfind ("/v1/events", 0) == 0)
+			std::this_thread::sleep_for (std::chrono::milliseconds{ 5 });
 		{
 			std::lock_guard guard{ mutex };
 			auto const view = R"("view_revision":"abc:)" + std::to_string (revision) + '"';
@@ -118,7 +131,7 @@ private:
 			{
 				// The height is deliberately fixed: each revision replaces the tip at the same height.
 				response->body () = R"({"bitcoin_network":"regtest","bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","maturity_confirmations":6,"bitcoin_view_available":true,"verified_header_height":100,"verified_tip_hash":")"
-					+ nano::uint256_union{ revision }.to_string () + R"(",)" + view + '}';
+				+ nano::uint256_union{ revision }.to_string () + R"(",)" + view + '}';
 			}
 			else if (target.rfind ("/v1/events", 0) == 0)
 			{
@@ -132,14 +145,15 @@ private:
 				auto const confirmations = mature ? "6" : "0";
 				auto & body = response->body ();
 				body = R"({"status":"ready","bitcoin_network":"regtest","bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","maturity_confirmations":6,"history_offset":0,"history_output_offset":0,"has_more":false,"address":")"
-					+ address + R"(","deposits":[)";
+				+ address + R"(","deposits":[)";
 				for (auto const & item : deposits)
 				{
-					if (&item != &deposits.front ()) body += ',';
+					if (&item != &deposits.front ())
+						body += ',';
 					body += R"({"txid":")" + item.txid.to_string () + R"(","vout":)" + std::to_string (item.vout)
-						+ R"(,"output_value_satoshis":)" + std::to_string (item.satoshis)
-						+ R"(,"status":")" + status + R"(","confirmations":)" + confirmations
-						+ R"(,"verified_inclusion":)" + flag + R"(,"mature":)" + flag + '}';
+					+ R"(,"output_value_satoshis":)" + std::to_string (item.satoshis)
+					+ R"(,"status":")" + status + R"(","confirmations":)" + confirmations
+					+ R"(,"verified_inclusion":)" + flag + R"(,"mature":)" + flag + '}';
 				}
 				body += "]}";
 			}
@@ -154,12 +168,14 @@ private:
 				bool const matching = output != deposits.end () && account == account_text;
 				bool const mature = matching && deposit_state == state::mature;
 				bool const missing = matching && deposit_state == state::local;
-				auto const status = !matching ? "unknown" : missing ? "local" : mature ? "confirmed" : "mempool";
+				auto const status = !matching ? "unknown" : missing ? "local"
+				: mature                                            ? "confirmed"
+																	: "mempool";
 				response->body () = '{' + view + R"(,"bitcoin_network":"regtest","bitcoin_genesis":"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206","maturity_confirmations":6,"txid":")"
-					+ txid + R"(","account_public_key":")" + account + R"(","status":")" + status
-					+ R"(","verified_inclusion":)" + (mature ? "true" : "false") + R"(,"mature":)" + (mature ? "true" : "false")
-					+ R"(,"confirmations":)" + (mature ? "6" : "0") + R"(,"matching_outputs":)"
-					+ (matching && !missing ? R"([{"vout":)" + std::to_string (output->vout) + R"(,"value_sats":)" + std::to_string (output->satoshis) + "}]" : "[]") + '}';
+				+ txid + R"(","account_public_key":")" + account + R"(","status":")" + status
+				+ R"(","verified_inclusion":)" + (mature ? "true" : "false") + R"(,"mature":)" + (mature ? "true" : "false")
+				+ R"(,"confirmations":)" + (mature ? "6" : "0") + R"(,"matching_outputs":)"
+				+ (matching && !missing ? R"([{"vout":)" + std::to_string (output->vout) + R"(,"value_sats":)" + std::to_string (output->satoshis) + "}]" : "[]") + '}';
 			}
 			else
 			{

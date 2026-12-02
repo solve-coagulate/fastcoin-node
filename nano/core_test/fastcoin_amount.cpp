@@ -28,6 +28,6 @@ TEST (fastcoin_amount, rejects_zero_and_values_above_bitcoin_supply)
 
 	auto const maximum = nano::fastcoin::amount_from_satoshis (nano::fastcoin::max_bitcoin_satoshis);
 	ASSERT_EQ (nano::uint128_t{ nano::fastcoin::max_bitcoin_satoshis } * (nano::uint128_t{ 10'000'000'000'000'000'000ULL } * 1'000),
-		maximum->number ());
+	maximum->number ());
 	ASSERT_LT (maximum->number (), std::numeric_limits<nano::uint128_t>::max ());
 }

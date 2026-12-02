@@ -171,7 +171,8 @@ bool fastcoin_outpoint_view::has_claim (nano::store::transaction const & txn, na
 {
 	auto const & prefix = claim.bytes;
 	auto iterator = backend.begin (txn, nano::store::table::fastcoin_claim_index, nano::store::db_val{ prefix.size (), prefix.data () });
-	if (iterator == backend.end (txn, nano::store::table::fastcoin_claim_index)) return false;
+	if (iterator == backend.end (txn, nano::store::table::fastcoin_claim_index))
+		return false;
 	auto const key = (*iterator).first;
 	return key.size () == index_key_size && std::equal (prefix.begin (), prefix.end (), key.begin ());
 }
@@ -191,14 +192,15 @@ std::vector<fastcoin_outpoint_info> fastcoin_outpoint_view::claims (nano::store:
 }
 
 std::vector<std::pair<fastcoin_outpoint_key, fastcoin_outpoint_info>> fastcoin_outpoint_view::for_claim_block (
-	nano::store::transaction const & txn, nano::block_hash const & claim_block) const
+nano::store::transaction const & txn, nano::block_hash const & claim_block) const
 {
 	std::vector<std::pair<fastcoin_outpoint_key, fastcoin_outpoint_info>> result;
 	std::array<uint8_t, 32> prefix = claim_block.bytes;
 	for (auto iterator = backend.begin (txn, nano::store::table::fastcoin_claim_index, nano::store::db_val{ prefix.size (), prefix.data () }), end = backend.end (txn, nano::store::table::fastcoin_claim_index); iterator != end; ++iterator)
 	{
 		auto const entry = *iterator;
-		if (entry.first.size () != index_key_size || !std::equal (prefix.begin (), prefix.end (), entry.first.begin ())) break;
+		if (entry.first.size () != index_key_size || !std::equal (prefix.begin (), prefix.end (), entry.first.begin ()))
+			break;
 		nano::bufferstream stream{ reinterpret_cast<uint8_t const *> (entry.first.data () + prefix.size ()), key_size };
 		fastcoin_outpoint_key key;
 		auto error = false;
@@ -223,7 +225,8 @@ std::vector<std::pair<fastcoin_outpoint_key, fastcoin_outpoint_info>> fastcoin_o
 nano::amount fastcoin_outpoint_view::total_issued (nano::store::transaction const & txn) const
 {
 	auto value = meta.get_value (txn, nano::store::meta_key::fastcoin_issued_supply);
-	if (value) return read_supply (*value);
+	if (value)
+		return read_supply (*value);
 	release_assert (backend.empty (txn, nano::store::table::fastcoin_outpoints), "Fastcoin issued supply counter missing for populated outpoint database");
 	return {};
 }

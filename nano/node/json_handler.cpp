@@ -21,8 +21,8 @@
 #include <nano/node/election.hpp>
 #include <nano/node/endpoint.hpp>
 #include <nano/node/epoch_upgrader.hpp>
-#include <nano/node/json_handler.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/json_handler.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/network_reachout.hpp>
 #include <nano/node/node.hpp>
@@ -407,7 +407,7 @@ uint64_t nano::json_handler::difficulty_optional_impl (nano::work_version const 
 uint64_t nano::json_handler::difficulty_ledger (nano::block const & block_a)
 {
 	if (node.network_params.work.subtype_thresholds
-		&& block_a.type () != nano::block_type::state)
+	&& block_a.type () != nano::block_type::state)
 	{
 		return node.network_params.work.threshold_entry (block_a.work_version (), block_a.type ());
 	}
@@ -438,7 +438,7 @@ uint64_t nano::json_handler::difficulty_ledger (nano::block const & block_a)
 		auto block_link = node.ledger.any.block_get (transaction, link.value ().as_block_hash ());
 		auto account = block_a.account_field ().value (); // Link is non-zero therefore it's a state block and has an account field;
 		if (node.network_params.work.subtype_thresholds
-			&& (block_a.previous ().is_zero () || (block_previous && block_a.balance_field ().value () > block_previous->balance ())))
+		&& (block_a.previous ().is_zero () || (block_previous && block_a.balance_field ().value () > block_previous->balance ())))
 		{
 			details.is_receive = true;
 			details_found = true;

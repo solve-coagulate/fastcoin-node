@@ -2,10 +2,10 @@
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/files.hpp>
 #include <nano/lib/vote.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
-#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/voting_policy.hpp>
 #include <nano/store/ledger/final_vote.hpp>
 #include <nano/test_common/ledger_context.hpp>
@@ -22,7 +22,6 @@ namespace
 class switchable_claim_verifier final : public nano::fastcoin::claim_verifier
 {
 public:
-
 	nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
 	{
 		nano::fastcoin::state_claim_verification_result result;

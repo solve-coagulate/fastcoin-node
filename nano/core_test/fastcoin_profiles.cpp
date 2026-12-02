@@ -1,19 +1,19 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/lib/blocks.hpp>
 #include <nano/lib/block_sideband.hpp>
 #include <nano/lib/block_type.hpp>
-#include <nano/lib/work_version.hpp>
+#include <nano/lib/blocks.hpp>
 #include <nano/lib/files.hpp>
 #include <nano/lib/logging.hpp>
 #include <nano/lib/stats.hpp>
 #include <nano/lib/tomlconfig.hpp>
+#include <nano/lib/work_version.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/ipc/ipc_config.hpp>
 #include <nano/node/json_handler.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/node_rpc_config.hpp>
 #include <nano/node/nodeconfig.hpp>
-#include <nano/node/ipc/ipc_config.hpp>
 #include <nano/node/websocketconfig.hpp>
 #include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
@@ -223,7 +223,8 @@ TEST (fastcoin_profiles, epoch_zero_claim_receive_and_send_enforce_distinct_work
 		for (uint64_t nonce = 0; nonce < 1024; ++nonce)
 		{
 			block.block_work_set (nonce);
-			if ((params.work.difficulty (block) >= params.work.epoch_2) == sufficient) return true;
+			if ((params.work.difficulty (block) >= params.work.epoch_2) == sufficient)
+				return true;
 		}
 		return false;
 	};

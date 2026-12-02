@@ -31,8 +31,8 @@
 #include <nano/node/election_status.hpp>
 #include <nano/node/endpoint.hpp>
 #include <nano/node/epoch_upgrader.hpp>
-#include <nano/node/fork_cache.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fork_cache.hpp>
 #include <nano/node/ledger_notifications.hpp>
 #include <nano/node/local_block_broadcaster.hpp>
 #include <nano/node/local_vote_history.hpp>
@@ -138,8 +138,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	.enable_pruning = flags_a.enable_pruning,
 	.enable_topo_index = !flags_a.disable_topo_index,
 	.enable_extended_ledger_index = config.extended_ledger_index && !flags_a.inactive_node,
-	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier :
-		std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_bitcoin_service_impl) }) },
+	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier : std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_bitcoin_service_impl) }) },
 	ledger{ *ledger_impl },
 	observers_impl{ std::make_unique<nano::node_observers> () },
 	observers{ *observers_impl },
@@ -259,21 +258,23 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	logger.debug (nano::log::type::node, "Constructing node...");
 	if (network_params.network.is_fastcoin_network ())
 	{
-		if (auto const error = config.fastcoin_profile_error (); !error.empty ()) throw std::runtime_error (error);
+		if (auto const error = config.fastcoin_profile_error (); !error.empty ())
+			throw std::runtime_error (error);
 		auto bitcoin_network_code = [&] () -> uint64_t {
-			if (config.fastcoin_bitcoin_network == "regtest") return 1;
-			if (config.fastcoin_bitcoin_network == "testnet4") return 2;
-			if (config.fastcoin_bitcoin_network == "mainnet") return 3;
+			if (config.fastcoin_bitcoin_network == "regtest")
+				return 1;
+			if (config.fastcoin_bitcoin_network == "testnet4")
+				return 2;
+			if (config.fastcoin_bitcoin_network == "mainnet")
+				return 3;
 			throw std::runtime_error ("Fastcoin ledger identity cannot be established: unsupported Bitcoin network '" + config.fastcoin_bitcoin_network + "'");
-		} ();
+		}();
 		auto expected_network_id = nano::uint256_union{ config.network_identifier () };
 		auto expected_bitcoin_network = nano::uint256_union{ bitcoin_network_code };
 		auto expected_confirmations = nano::uint256_union{ config.fastcoin_bitcoin_required_confirmations };
-		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 3>{ {
-			{ nano::store::meta_key::fastcoin_network_id, expected_network_id },
-			{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network },
-			{ nano::store::meta_key::fastcoin_required_confirmations, expected_confirmations }
-		} };
+		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 3>{ { { nano::store::meta_key::fastcoin_network_id, expected_network_id },
+		{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network },
+		{ nano::store::meta_key::fastcoin_required_confirmations, expected_confirmations } } };
 
 		bool ledger_empty;
 		bool any_identity_value = false;
@@ -351,15 +352,17 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
 		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this] {
-			if (!fastcoin_bitcoin_service_impl->is_synchronized ()) return;
+			if (!fastcoin_bitcoin_service_impl->is_synchronized ())
+				return;
 			// Repopulate evicted verdict keys from Nano's bounded unchecked queue on view changes.
 			auto transaction = ledger.tx_begin_read ();
 			unchecked.for_each ([this, &transaction] (nano::unchecked_key const &, nano::unchecked_info const & info) {
-				if (info.block->type () != nano::block_type::state) return;
+				if (info.block->type () != nano::block_type::state)
+					return;
 				auto const & state = static_cast<nano::state_block const &> (*info.block);
 				auto previous = state.previous ().is_zero () ? std::optional<nano::amount>{ nano::amount{ 0 } } : ledger.any.block_balance (transaction, state.previous ());
 				if (previous && state.hashables.balance > *previous && !state.hashables.link.is_zero ()
-					&& !ledger.any.block_exists_or_pruned (transaction, state.hashables.link.as_block_hash ()))
+				&& !ledger.any.block_exists_or_pruned (transaction, state.hashables.link.as_block_hash ()))
 				{
 					fastcoin_bitcoin_service_impl->verify_state_claim (state.hashables.account, state.hashables.link);
 				}

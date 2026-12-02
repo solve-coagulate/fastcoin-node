@@ -1,32 +1,32 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/lib/blocks.hpp>
-#include <nano/lib/block_type.hpp>
 #include <nano/lib/block_sideband.hpp>
+#include <nano/lib/block_type.hpp>
+#include <nano/lib/blocks.hpp>
 #include <nano/lib/logging.hpp>
 #include <nano/lib/stats.hpp>
 #include <nano/lib/work.hpp>
-#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
-#include <nano/secure/voting_policy.hpp>
 #include <nano/secure/network_params.hpp>
-#include <nano/store/ledger/fastcoin_outpoint.hpp>
+#include <nano/secure/voting_policy.hpp>
 #include <nano/store/ledger/block.hpp>
-#include <nano/store/ledger/pruned.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger/final_vote.hpp>
+#include <nano/store/ledger/pruned.hpp>
 #include <nano/store/ledger/topology.hpp>
 #include <nano/test_common/make_store.hpp>
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <limits>
 #include <memory>
-#include <filesystem>
-#include <vector>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -36,13 +36,19 @@ class fixture_claim_verifier final : public nano::fastcoin::claim_verifier
 {
 public:
 	explicit fixture_claim_verifier (nano::amount amount,
-		nano::fastcoin::claim_verification_status status = nano::fastcoin::claim_verification_status::valid) :
+	nano::fastcoin::claim_verification_status status = nano::fastcoin::claim_verification_status::valid) :
 		amount{ amount },
 		status{ status }
 	{
 	}
-	void set_status (nano::fastcoin::claim_verification_status next) { status = next; }
-	void set_status (nano::link const & link, nano::fastcoin::claim_verification_status next) { statuses[link] = next; }
+	void set_status (nano::fastcoin::claim_verification_status next)
+	{
+		status = next;
+	}
+	void set_status (nano::link const & link, nano::fastcoin::claim_verification_status next)
+	{
+		statuses[link] = next;
+	}
 	bool repeat_output_index{ false };
 	mutable unsigned verification_calls{ 0 };
 
@@ -95,10 +101,8 @@ struct claim_ledger_fixture
 std::filesystem::path deferred_test_store_path ()
 {
 	static uint64_t sequence{};
-	return std::filesystem::path{ "build/fastcoin-claim-deferred-test-" +
-		std::to_string (nano::seconds_since_epoch ()) + "-" + std::to_string (sequence++) };
+	return std::filesystem::path{ "build/fastcoin-claim-deferred-test-" + std::to_string (nano::seconds_since_epoch ()) + "-" + std::to_string (sequence++) };
 }
-
 
 }
 
@@ -108,7 +112,7 @@ TEST (fastcoin_state_claim, ordinary_state_shape_issues_once_and_rollback_restor
 	nano::keypair owner;
 	nano::block_hash txid{ 932 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	EXPECT_FALSE (ledger.store.block.exists (transaction, fixture.params.ledger.genesis->hash ())) << "Fastcoin must not seed a network-genesis block";
@@ -130,7 +134,7 @@ TEST (fastcoin_state_claim, ordinary_state_shape_issues_once_and_rollback_restor
 	EXPECT_EQ (ledger.store.fastcoin_outpoint.total_issued (transaction), fixture.minted);
 	nano::keypair replay_owner;
 	auto replay = std::make_shared<nano::state_block> (replay_owner.pub, nano::block_hash{ 0 }, replay_owner.pub,
-		fixture.minted, nano::link{ txid }, replay_owner.prv, replay_owner.pub, fixture.work_pool.generate (replay_owner.pub).value ());
+	fixture.minted, nano::link{ txid }, replay_owner.prv, replay_owner.pub, fixture.work_pool.generate (replay_owner.pub).value ());
 	EXPECT_EQ (ledger.process (transaction, replay), nano::block_status::unreceivable);
 	EXPECT_FALSE (ledger.rollback (transaction, claim->hash ()));
 	EXPECT_FALSE (ledger.store.fastcoin_outpoint.exists (transaction, outpoint));
@@ -145,7 +149,7 @@ TEST (fastcoin_state_claim, claim_on_existing_account_adds_issued_weight_without
 	nano::block_hash first_txid{ 930 };
 	nano::block_hash second_txid{ 931 };
 	auto first_claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ first_txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ first_txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, first_claim));
@@ -153,7 +157,7 @@ TEST (fastcoin_state_claim, claim_on_existing_account_adds_issued_weight_without
 
 	auto const doubled = nano::amount{ fixture.minted.number () * 2 };
 	auto second_claim = std::make_shared<nano::state_block> (owner.pub, first_claim->hash (), owner.pub,
-		doubled, nano::link{ second_txid }, owner.prv, owner.pub, fixture.work_pool.generate (first_claim->hash ()).value ());
+	doubled, nano::link{ second_txid }, owner.prv, owner.pub, fixture.work_pool.generate (first_claim->hash ()).value ());
 	ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, second_claim));
 	ledger.verify_consistency (transaction);
 
@@ -168,7 +172,7 @@ TEST (fastcoin_state_claim, duplicate_verifier_output_indices_leave_claim_retrya
 	claim_ledger_fixture fixture;
 	nano::keypair owner;
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 955 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ nano::block_hash{ 955 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	fixture.verifier->repeat_output_index = true;
@@ -188,9 +192,9 @@ TEST (fastcoin_state_claim, rebuilding_topology_keeps_only_ledger_dependencies)
 	fixture.options.enable_topo_index = false;
 	nano::keypair owner;
 	auto first = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 956 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ nano::block_hash{ 956 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	auto second = std::make_shared<nano::state_block> (owner.pub, first->hash (), owner.pub,
-		nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 957 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
+	nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 957 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	{
 		auto transaction = ledger.tx_begin_write ();
@@ -210,22 +214,22 @@ TEST (fastcoin_state_claim, known_nano_source_link_takes_precedence_over_bitcoin
 	nano::keypair recipient;
 	nano::block_hash txid{ 942 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, claim));
 
 	auto const transfer = nano::amount{ fixture.minted.number () / 2 };
 	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub,
-		nano::amount{ fixture.minted.number () - transfer.number () }, recipient.pub,
-		owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
+	nano::amount{ fixture.minted.number () - transfer.number () }, recipient.pub,
+	owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
 	ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, send));
 
 	// The receive link is now a known Nano send hash. A failed Bitcoin lookup
 	// must not reinterpret it as an invalid deposit txid.
 	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::invalid);
 	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, recipient.pub,
-		transfer, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
+	transfer, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
 	EXPECT_EQ (nano::block_status::progress, ledger.process (transaction, receive));
 	EXPECT_EQ (ledger.any.account_balance (transaction, recipient.pub), transfer);
 	EXPECT_EQ (ledger.store.fastcoin_outpoint.total_issued (transaction), fixture.minted);
@@ -237,7 +241,7 @@ TEST (fastcoin_state_claim, only_admission_depends_on_the_bitcoin_view)
 	nano::keypair owner;
 	nano::block_hash txid{ 943 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	nano::voting_policy policy{ ledger };
 	auto transaction = ledger.tx_begin_write ();
@@ -277,7 +281,7 @@ TEST (fastcoin_state_claim, bitcoin_txid_is_not_a_nano_cementing_dependency)
 	nano::keypair owner;
 	nano::block_hash txid{ 944 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	ASSERT_EQ (ledger.process (transaction, claim), nano::block_status::progress);
@@ -285,7 +289,7 @@ TEST (fastcoin_state_claim, bitcoin_txid_is_not_a_nano_cementing_dependency)
 	EXPECT_TRUE (ledger.dependencies (transaction, *claim)[1].is_zero ());
 
 	auto second = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub,
-		nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 945 } }, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
+	nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 945 } }, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
 	ASSERT_EQ (ledger.process (transaction, second), nano::block_status::progress);
 	EXPECT_EQ (ledger.dependencies (transaction, *second)[0], claim->hash ());
 	EXPECT_TRUE (ledger.dependencies (transaction, *second)[1].is_zero ());
@@ -293,10 +297,10 @@ TEST (fastcoin_state_claim, bitcoin_txid_is_not_a_nano_cementing_dependency)
 
 	nano::keypair recipient;
 	auto send = std::make_shared<nano::state_block> (owner.pub, second->hash (), owner.pub,
-		fixture.minted, recipient.pub, owner.prv, owner.pub, fixture.work_pool.generate (second->hash ()).value ());
+	fixture.minted, recipient.pub, owner.prv, owner.pub, fixture.work_pool.generate (second->hash ()).value ());
 	ASSERT_EQ (ledger.process (transaction, send), nano::block_status::progress);
 	auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, recipient.pub,
-		fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
+	fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
 	ASSERT_EQ (ledger.process (transaction, receive), nano::block_status::progress);
 	EXPECT_EQ (ledger.dependencies (transaction, *receive)[1], send->hash ());
 
@@ -315,10 +319,10 @@ TEST (fastcoin_state_claim, issuance_representative_change_and_rollback_preserve
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	auto transaction = ledger.tx_begin_write ();
 	auto first = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 946 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ nano::block_hash{ 946 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	ASSERT_EQ (ledger.process (transaction, first), nano::block_status::progress);
 	auto second = std::make_shared<nano::state_block> (owner.pub, first->hash (), representative.pub,
-		nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 947 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
+	nano::amount{ fixture.minted.number () * 2 }, nano::link{ nano::block_hash{ 947 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
 	ASSERT_EQ (ledger.process (transaction, second), nano::block_status::progress);
 	EXPECT_EQ (ledger.weight (owner.pub), 0);
 	EXPECT_EQ (ledger.weight (representative.pub), fixture.minted.number () * 2);
@@ -345,11 +349,11 @@ TEST (fastcoin_state_claim, pruning_preserves_issuance_pending_receive_and_repla
 	nano::keypair owner;
 	nano::keypair recipient;
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 954 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ nano::block_hash{ 954 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	auto send = std::make_shared<nano::state_block> (owner.pub, claim->hash (), owner.pub,
-		nano::amount{ 0 }, nano::link{ recipient.pub }, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
+	nano::amount{ 0 }, nano::link{ recipient.pub }, owner.prv, owner.pub, fixture.work_pool.generate (claim->hash ()).value ());
 	auto change = std::make_shared<nano::state_block> (owner.pub, send->hash (), recipient.pub,
-		nano::amount{ 0 }, nano::link{ 0 }, owner.prv, owner.pub, fixture.work_pool.generate (send->hash ()).value ());
+	nano::amount{ 0 }, nano::link{ 0 }, owner.prv, owner.pub, fixture.work_pool.generate (send->hash ()).value ());
 	{
 		nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 		ASSERT_TRUE (ledger.flags.pruning);
@@ -377,7 +381,7 @@ TEST (fastcoin_state_claim, pruning_preserves_issuance_pending_receive_and_repla
 		auto transaction = ledger.tx_begin_write ();
 		// The persisted pending entry still permits receipt of a pruned Nano send.
 		auto receive = std::make_shared<nano::state_block> (recipient.pub, nano::block_hash{ 0 }, recipient.pub,
-			fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
+		fixture.minted, nano::link{ send->hash () }, recipient.prv, recipient.pub, fixture.work_pool.generate (recipient.pub).value ());
 		ASSERT_EQ (ledger.process (transaction, receive), nano::block_status::progress);
 		ASSERT_EQ (ledger.cement (transaction, receive->hash ()).size (), 1);
 		EXPECT_EQ (ledger.any.account_balance (transaction, recipient.pub), fixture.minted);
@@ -385,7 +389,7 @@ TEST (fastcoin_state_claim, pruning_preserves_issuance_pending_receive_and_repla
 		EXPECT_EQ (fixture.store->fastcoin_outpoint.total_issued (transaction), fixture.minted);
 		// A new signed block cannot issue the pruned claim's Bitcoin outputs again.
 		auto replay = std::make_shared<nano::state_block> (owner.pub, change->hash (), recipient.pub,
-			fixture.minted, claim->hashables.link, owner.prv, owner.pub, fixture.work_pool.generate (change->hash ()).value ());
+		fixture.minted, claim->hashables.link, owner.prv, owner.pub, fixture.work_pool.generate (change->hash ()).value ());
 		EXPECT_EQ (ledger.process (transaction, replay), nano::block_status::unreceivable);
 		EXPECT_EQ (ledger.process (transaction, claim), nano::block_status::old);
 		EXPECT_EQ (fixture.store->fastcoin_outpoint.for_claim_block (transaction, claim->hash ()).size (), 2);
@@ -409,10 +413,10 @@ TEST (fastcoin_state_claim, admitted_claim_cements_without_bitcoin_when_previous
 	fixture.options.enable_topo_index = false;
 	nano::keypair owner;
 	auto first = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
-		fixture.minted, nano::link{ nano::block_hash{ 955 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	fixture.minted, nano::link{ nano::block_hash{ 955 } }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
 	auto const total = nano::amount{ fixture.minted.number () * 2 };
 	auto second = std::make_shared<nano::state_block> (owner.pub, first->hash (), owner.pub,
-		total, nano::link{ nano::block_hash{ 956 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
+	total, nano::link{ nano::block_hash{ 956 } }, owner.prv, owner.pub, fixture.work_pool.generate (first->hash ()).value ());
 	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
 	nano::voting_policy policy{ ledger };
 	auto transaction = ledger.tx_begin_write ();

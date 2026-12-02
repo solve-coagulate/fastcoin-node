@@ -2,10 +2,10 @@
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
 #pragma once
 
+#include <nano/lib/numbers.hpp>
+
 #include <cstdint>
 #include <optional>
-
-#include <nano/lib/numbers.hpp>
 
 namespace nano::fastcoin
 {

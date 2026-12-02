@@ -2870,7 +2870,8 @@ public:
 	nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
 	{
 		nano::fastcoin::state_claim_verification_result result;
-		result.status = !valid.load () ? nano::fastcoin::claim_verification_status::invalid : mature.load () ? nano::fastcoin::claim_verification_status::valid : nano::fastcoin::claim_verification_status::valid_immature;
+		result.status = !valid.load () ? nano::fastcoin::claim_verification_status::invalid : mature.load () ? nano::fastcoin::claim_verification_status::valid
+																											 : nano::fastcoin::claim_verification_status::valid_immature;
 		result.bitcoin_genesis[0] = 1;
 		std::copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
 		if (result.status == nano::fastcoin::claim_verification_status::valid || result.status == nano::fastcoin::claim_verification_status::valid_immature)
@@ -2907,7 +2908,7 @@ TEST (node, fastcoin_first_claim_local_representative_votes_and_cements)
 	ASSERT_TRUE (minted);
 	nano::block_hash txid{ 702 };
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub, *minted,
-		nano::link{ txid }, owner.prv, owner.pub, 0);
+	nano::link{ txid }, owner.prv, owner.pub, 0);
 	ASSERT_TRUE (node->work_generate_blocking (*claim));
 
 	ASSERT_EQ (nano::block_type::state, claim->type ());
@@ -2958,7 +2959,7 @@ TEST (node, fastcoin_peer_discovers_representative_from_shared_cemented_claim)
 	ASSERT_TRUE (system.wallet (0)->insert_adhoc (representative.prv));
 	auto const minted = nano::fastcoin::amount_from_satoshis (1).value ();
 	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative.pub, minted,
-		nano::link{ nano::block_hash{ 947 } }, owner.prv, owner.pub, 0);
+	nano::link{ nano::block_hash{ 947 } }, owner.prv, owner.pub, 0);
 	ASSERT_TRUE (node_a->work_generate_blocking (*claim));
 	ASSERT_EQ (nano::block_status::progress, node_a->process_local (claim));
 
@@ -3029,9 +3030,9 @@ TEST (node, fastcoin_disconnected_nodes_can_cement_conflicting_first_claims)
 	ASSERT_TRUE (minted);
 	nano::block_hash txid{ 703 };
 	auto claim_a = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative_a.pub, *minted,
-		nano::link{ txid }, owner.prv, owner.pub, 0);
+	nano::link{ txid }, owner.prv, owner.pub, 0);
 	auto claim_b = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative_b.pub, *minted,
-		nano::link{ txid }, owner.prv, owner.pub, 0);
+	nano::link{ txid }, owner.prv, owner.pub, 0);
 	ASSERT_NE (claim_a->hash (), claim_b->hash ());
 	ASSERT_TRUE (node_a->work_generate_blocking (*claim_a));
 	ASSERT_TRUE (node_b->work_generate_blocking (*claim_b));

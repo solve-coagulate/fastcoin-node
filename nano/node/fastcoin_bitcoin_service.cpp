@@ -1,11 +1,10 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/node/fastcoin_bitcoin_service.hpp>
-
 #include <nano/boost/beast/core.hpp>
 #include <nano/boost/beast/http.hpp>
 #include <nano/lib/assert.hpp>
 #include <nano/lib/logging.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
 
@@ -28,9 +27,11 @@ using tcp = asio::ip::tcp;
 
 std::optional<nano::bitcoin::hash_bytes> decode_display_hash (std::string const & hex)
 {
-	if (hex.size () != 64) return std::nullopt;
+	if (hex.size () != 64)
+		return std::nullopt;
 	nano::uint256_union decoded;
-	if (decoded.decode_hex (hex)) return std::nullopt;
+	if (decoded.decode_hex (hex))
+		return std::nullopt;
 	nano::bitcoin::hash_bytes result{};
 	std::reverse_copy (decoded.bytes.begin (), decoded.bytes.end (), result.begin ());
 	return result;
@@ -48,9 +49,9 @@ std::string read_revision (json_tree const & response)
 {
 	auto revision = response.get<std::string> ("view_revision");
 	if (revision.empty () || revision.size () > 100
-		|| !std::all_of (revision.begin (), revision.end (), [] (char character) {
-			return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || character == '-' || character == ':';
-		}))
+	|| !std::all_of (revision.begin (), revision.end (), [] (char character) {
+		   return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || character == '-' || character == ':';
+	   }))
 	{
 		throw std::runtime_error{ "invalid local Bitcoin verifier view revision" };
 	}
@@ -77,14 +78,15 @@ nano::bitcoin::hash_bytes nano::fastcoin::bitcoin_genesis (std::string const & n
 	// Bitcoin display-order genesis identifiers. Convert to Bitcoin's internal
 	// byte order, which is also the order used by Fastcoin's outpoint keys.
 	auto const display = network == "regtest"
-		? "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
-		: network == "testnet4"
-		? "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"
-		: network == "mainnet"
-		? "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
-		: "";
+	? "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
+	: network == "testnet4"
+	? "00000000da84f2bafbbc53dee25a72ae507ff4914b867c565be350b0da8bf043"
+	: network == "mainnet"
+	? "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+	: "";
 	auto result = decode_display_hash (display);
-	if (!result) throw std::invalid_argument{ "unsupported Bitcoin network for Fastcoin verifier" };
+	if (!result)
+		throw std::invalid_argument{ "unsupported Bitcoin network for Fastcoin verifier" };
 	return *result;
 }
 
@@ -136,35 +138,35 @@ std::string nano::fastcoin::bitcoin_service::request_json (std::string const & p
 		}
 	});
 	resolver.async_resolve (config.fastcoin_bitcoin_verifier_host, config.fastcoin_bitcoin_verifier_port,
-		[&] (boost::system::error_code const & ec, tcp::resolver::results_type results) {
-			if (ec)
+	[&] (boost::system::error_code const & ec, tcp::resolver::results_type results) {
+		if (ec)
+		{
+			finish (ec);
+			return;
+		}
+		stream.async_connect (results, [&] (boost::system::error_code const & connect_ec, tcp::endpoint const &) {
+			if (connect_ec)
 			{
-				finish (ec);
+				finish (connect_ec);
 				return;
 			}
-			stream.async_connect (results, [&] (boost::system::error_code const & connect_ec, tcp::endpoint const &) {
-				if (connect_ec)
+			http::async_write (stream, request, [&] (boost::system::error_code const & write_ec, std::size_t) {
+				if (write_ec)
 				{
-					finish (connect_ec);
+					finish (write_ec);
 					return;
 				}
-				http::async_write (stream, request, [&] (boost::system::error_code const & write_ec, std::size_t) {
-					if (write_ec)
+				http::async_read (stream, buffer, parser, [&] (boost::system::error_code const & read_ec, std::size_t) {
+					if (read_ec)
 					{
-						finish (write_ec);
+						finish (read_ec);
 						return;
 					}
-					http::async_read (stream, buffer, parser, [&] (boost::system::error_code const & read_ec, std::size_t) {
-						if (read_ec)
-						{
-							finish (read_ec);
-							return;
-						}
-						finish ({});
-					});
+					finish ({});
 				});
 			});
 		});
+	});
 	io.run ();
 	deadline.cancel ();
 	if (timed_out)
@@ -185,7 +187,8 @@ std::string nano::fastcoin::bitcoin_service::request_json (std::string const & p
 
 void nano::fastcoin::bitcoin_service::start ()
 {
-	if (worker.joinable ()) return;
+	if (worker.joinable ())
+		return;
 	stop_requested = false;
 	worker = std::thread{ [this] { run (); } };
 }
@@ -194,7 +197,8 @@ void nano::fastcoin::bitcoin_service::stop ()
 {
 	stop_requested = true;
 	condition.notify_all ();
-	if (worker.joinable ()) worker.join ();
+	if (worker.joinable ())
+		worker.join ();
 }
 
 void nano::fastcoin::bitcoin_service::run ()
@@ -225,7 +229,7 @@ void nano::fastcoin::bitcoin_service::run ()
 				work_due = !scheduled_claims.empty () && scheduled_claims.begin ()->first <= clock::now ();
 			}
 			auto const event = parse_json (request_json (
-				std::string{ "/v1/events?wait=" } + (work_due ? "0" : "1") + "&since=" + revision, 2'000));
+			std::string{ "/v1/events?wait=" } + (work_due ? "0" : "1") + "&since=" + revision, 2'000));
 			if (read_revision (event) != revision)
 			{
 				set_view ({}, {});
@@ -253,8 +257,8 @@ void nano::fastcoin::bitcoin_service::synchronize_once ()
 	{
 		auto const status = parse_json (request_json ("/v1/status"));
 		if (status.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-			|| decode_display_hash (status.get<std::string> ("bitcoin_genesis")) != bitcoin_genesis (config.fastcoin_bitcoin_network)
-			|| read_unsigned<std::uint32_t> (status, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
+		|| decode_display_hash (status.get<std::string> ("bitcoin_genesis")) != bitcoin_genesis (config.fastcoin_bitcoin_network)
+		|| read_unsigned<std::uint32_t> (status, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
 		{
 			throw std::runtime_error{ "local Bitcoin verifier network, genesis, or maturity setting does not match this node" };
 		}
@@ -278,16 +282,16 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 {
 	constexpr std::size_t limit{ 16 };
 	auto const response = parse_json (request_json ("/v1/account/" + account.to_string () + "/deposits?limit=" + std::to_string (limit)
-		+ "&history_offset=" + std::to_string (cursor.history) + "&history_output_offset=" + std::to_string (cursor.output)));
+	+ "&history_offset=" + std::to_string (cursor.history) + "&history_output_offset=" + std::to_string (cursor.output)));
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
 	auto const state = response.get<std::string> ("status");
 	auto const & deposits = response.get_child ("deposits");
 	if (decode_display_hash (response.get<std::string> ("bitcoin_genesis")) != genesis
-		|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-		|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations
-		|| read_unsigned<std::uint32_t> (response, "history_offset") != cursor.history
-		|| read_unsigned<std::uint32_t> (response, "history_output_offset") != cursor.output
-		|| (state != "ready" && state != "syncing") || deposits.size () > limit || !deposits.data ().empty ())
+	|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
+	|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations
+	|| read_unsigned<std::uint32_t> (response, "history_offset") != cursor.history
+	|| read_unsigned<std::uint32_t> (response, "history_output_offset") != cursor.output
+	|| (state != "ready" && state != "syncing") || deposits.size () > limit || !deposits.data ().empty ())
 	{
 		throw std::runtime_error{ "invalid Bitcoin deposit page" };
 	}
@@ -303,13 +307,13 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		auto const output = read_unsigned<std::uint32_t> (item, "vout");
 		auto const satoshis = read_unsigned<std::uint64_t> (item, "output_value_satoshis");
 		if (!name.empty () || txid_text.size () != 64 || txid.decode_hex (txid_text) || txid.is_zero ()
-			|| !satoshis || !amount_from_satoshis (satoshis) || !seen.emplace (txid, output).second)
+		|| !satoshis || !amount_from_satoshis (satoshis) || !seen.emplace (txid, output).second)
 		{
 			throw std::runtime_error{ "invalid Bitcoin deposit output" };
 		}
 		auto const confirmations = read_unsigned<std::uint32_t> (item, "confirmations");
 		auto const mature = result.ready && item.get<bool> ("mature") && item.get<bool> ("verified_inclusion")
-			&& item.get<std::string> ("status") == "confirmed" && confirmations >= config.fastcoin_bitcoin_required_confirmations;
+		&& item.get<std::string> ("status") == "confirmed" && confirmations >= config.fastcoin_bitcoin_required_confirmations;
 		result.deposits.push_back ({ txid, output, satoshis, confirmations, mature });
 	}
 	if (response.get<bool> ("has_more"))
@@ -317,7 +321,7 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		deposit_cursor next{ read_unsigned<std::uint32_t> (response, "next_history_offset"),
 			read_unsigned<std::uint32_t> (response, "next_history_output_offset") };
 		if (std::pair{ next.history, next.output } <= std::pair{ cursor.history, cursor.output }
-			|| next.history > 1'000'000 || next.output > 100'000)
+		|| next.history > 1'000'000 || next.output > 100'000)
 		{
 			throw std::runtime_error{ "invalid Bitcoin deposit page cursor" };
 		}
@@ -327,7 +331,7 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 }
 
 nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service::fetch_state_claim (
-	nano::account const & account, nano::link const & link, std::string const & revision)
+nano::account const & account, nano::link const & link, std::string const & revision)
 {
 	state_claim_verification_result result{ claim_verification_status::not_yet_synced };
 	try
@@ -341,10 +345,10 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 		result.bitcoin_genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
 		std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
 		if (decode_display_hash (response.get<std::string> ("bitcoin_genesis")) != result.bitcoin_genesis
-			|| decode_display_hash (response.get<std::string> ("txid")) != result.txid
-			|| decode_display_hash (response.get<std::string> ("account_public_key")) != decode_display_hash (account.to_string ())
-			|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-			|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
+		|| decode_display_hash (response.get<std::string> ("txid")) != result.txid
+		|| decode_display_hash (response.get<std::string> ("account_public_key")) != decode_display_hash (account.to_string ())
+		|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
+		|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
 		{
 			return result;
 		}
@@ -353,8 +357,8 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 		if (state == "local" || state == "nonmatching")
 		{
 			if (read_unsigned<std::uint32_t> (response, "confirmations") == 0
-				&& !response.get<bool> ("verified_inclusion") && !response.get<bool> ("mature")
-				&& response.get_child ("matching_outputs").empty ())
+			&& !response.get<bool> ("verified_inclusion") && !response.get<bool> ("mature")
+			&& response.get_child ("matching_outputs").empty ())
 			{
 				result.status = claim_verification_status::invalid;
 			}
@@ -370,7 +374,7 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 		auto const mature = response.get<bool> ("mature");
 		bool const confirmed = state == "confirmed";
 		if (confirmed != inclusion || confirmed != (confirmations != 0)
-			|| mature != (confirmations >= config.fastcoin_bitcoin_required_confirmations))
+		|| mature != (confirmations >= config.fastcoin_bitcoin_required_confirmations))
 		{
 			return result;
 		}
@@ -386,7 +390,8 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 			}
 			outputs.push_back ({ vout, *raw });
 		}
-		if (outputs.empty ()) return result;
+		if (outputs.empty ())
+			return result;
 		result.outputs = std::move (outputs);
 		result.status = mature ? claim_verification_status::valid : claim_verification_status::valid_immature;
 	}
@@ -403,14 +408,15 @@ void nano::fastcoin::bitcoin_service::trim_claim_cache (std::size_t spare) const
 	while (claim_cache.size () + spare > capacity)
 	{
 		auto const & entry = claim_cache.at (claim_order.front ());
-		if (entry.scheduled != scheduled_claims.end ()) scheduled_claims.erase (entry.scheduled);
+		if (entry.scheduled != scheduled_claims.end ())
+			scheduled_claims.erase (entry.scheduled);
 		claim_cache.erase (claim_order.front ());
 		claim_order.pop_front ();
 	}
 }
 
 nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service::verify_state_claim (
-	nano::account const & account, nano::link const & link) const
+nano::account const & account, nano::link const & link) const
 {
 	std::lock_guard guard{ mutex };
 	claim_key const key{ account, link };
@@ -448,13 +454,15 @@ void nano::fastcoin::bitcoin_service::set_view (std::string revision, std::strin
 	std::function<void ()> revalidate;
 	{
 		std::lock_guard guard{ mutex };
-		if (view_revision == revision && view_tip == tip) return;
+		if (view_revision == revision && view_tip == tip)
+			return;
 		view_revision = std::move (revision);
 		view_tip = std::move (tip);
 		++view_epoch;
 		revalidate = claim_revalidation_trigger;
 	}
-	if (revalidate) revalidate ();
+	if (revalidate)
+		revalidate ();
 }
 
 bool nano::fastcoin::bitcoin_service::refresh_claim ()
@@ -478,7 +486,8 @@ bool nano::fastcoin::bitcoin_service::refresh_claim ()
 	{
 		std::lock_guard guard{ mutex };
 		auto it = claim_cache.find (key);
-		if (view_epoch != epoch || it == claim_cache.end ()) return true;
+		if (view_epoch != epoch || it == claim_cache.end ())
+			return true;
 		auto & entry = it->second;
 		auto const before = entry.view_epoch == view_epoch ? entry.result.status : claim_verification_status::not_yet_synced;
 		entry.result = std::move (result);
@@ -490,9 +499,11 @@ bool nano::fastcoin::bitcoin_service::refresh_claim ()
 			auto const delay = std::chrono::milliseconds{ 500 * std::min<std::uint32_t> (30, config.fastcoin_bitcoin_sync_interval_seconds) };
 			entry.scheduled = scheduled_claims.emplace (clock::now () + delay, key);
 		}
-		if (before != after) retry = deferred_claim_trigger;
+		if (before != after)
+			retry = deferred_claim_trigger;
 	}
-	if (retry) retry (key.second.as_block_hash ());
+	if (retry)
+		retry (key.second.as_block_hash ());
 	return true;
 }
 

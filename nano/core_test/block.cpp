@@ -7,8 +7,8 @@
 #include <nano/messages/messages.hpp>
 #include <nano/node/endpoint.hpp>
 #include <nano/secure/network_params.hpp>
-#include <nano/test_common/testutil.hpp>
 #include <nano/test_common/random.hpp>
+#include <nano/test_common/testutil.hpp>
 
 #include <gtest/gtest.h>
 

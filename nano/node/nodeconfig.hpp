@@ -24,7 +24,7 @@ namespace nano
 class tomlconfig;
 namespace fastcoin
 {
-class claim_verifier;
+	class claim_verifier;
 }
 
 class node_config
