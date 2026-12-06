@@ -413,4 +413,22 @@ void ledger_store::upgrade_v26_to_v27 ()
 
 	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v26 to v27 completed");
 }
+
+// Add the Fastcoin claim tables while preserving existing Nano ledger data.
+void ledger_store::upgrade_v27_to_v32 ()
+{
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v27 to v32...");
+
+	backend.open (schema_current, nano::store::open_mode::read_write);
+	backend.create_table (nano::store::table::fastcoin_outpoints);
+	backend.create_table (nano::store::table::fastcoin_claim_index);
+	{
+		auto transaction = backend.tx_begin_write ();
+		release_assert (backend.get_version (transaction) == 27, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
+		backend.set_version (transaction, version_current);
+	}
+	backend.close ();
+
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v27 to v32 completed");
+}
 }

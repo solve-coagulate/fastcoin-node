@@ -46,8 +46,8 @@ nano::store::column_schema const ledger_store::schema_current{
 	{ nano::store::table::account_delegator_by_weight, "account_delegator_by_weight", nano::store::table_kind::optional },
 	{ nano::store::table::account_receivable_by_amount, "account_receivable_by_amount", nano::store::table_kind::optional },
 	{ nano::store::table::receive_block_by_send_block, "receive_block_by_send_block", nano::store::table_kind::optional },
-	{ nano::store::table::fastcoin_outpoints, "fastcoin_outpoints" },
-	{ nano::store::table::fastcoin_claim_index, "fastcoin_claim_index" }
+	{ nano::store::table::fastcoin_outpoints, "fastcoin_outpoints", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_claim_index, "fastcoin_claim_index", nano::store::table_kind::optional }
 };
 }
 
@@ -178,6 +178,11 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	}
 
 	backend.open (schema_current, mode);
+	if (mode == nano::store::open_mode::read_write)
+	{
+		backend.create_table (nano::store::table::fastcoin_outpoints);
+		backend.create_table (nano::store::table::fastcoin_claim_index);
+	}
 
 	release_assert (backend.get_meta ().version == version_current, "ledger database version after initialization is not current");
 }
@@ -229,6 +234,9 @@ void ledger_store::perform_upgrades (nano::store::backend_meta db_meta)
 			[[fallthrough]];
 		case 26:
 			upgrade_v26_to_v27 ();
+			[[fallthrough]];
+		case 27:
+			upgrade_v27_to_v32 ();
 			break;
 		default:
 			release_assert (false, "invalid ledger database version for upgrade", std::to_string (db_meta.version));

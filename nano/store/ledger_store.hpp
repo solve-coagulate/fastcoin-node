@@ -44,6 +44,7 @@ public: // Upgrades
 	void upgrade_v24_to_v25 ();
 	void upgrade_v25_to_v26 ();
 	void upgrade_v26_to_v27 ();
+	void upgrade_v27_to_v32 ();
 
 public:
 	nano::store::write_queue write_queue; // TODO: Shouldn't be public
@@ -101,7 +102,7 @@ public:
 
 public:
 	static nano::store::backend_version_t constexpr version_current{ 32 };
-	static nano::store::backend_version_t constexpr version_minimum{ version_current };
+	static nano::store::backend_version_t constexpr version_minimum{ 21 };
 
 public:
 	static nano::store::column_schema const schema_current;
