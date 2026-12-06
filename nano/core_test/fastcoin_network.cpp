@@ -147,7 +147,6 @@ TEST (fastcoin_network, ledger_identity_is_bound_and_immutable)
 	{
 		nano::node node{ path, different_maturity, system.work, nano::node_flags{} };
 	}
-
 }
 
 TEST (fastcoin_network, populated_unbound_ledger_is_rejected)

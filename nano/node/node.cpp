@@ -102,6 +102,90 @@
 #include <stdexcept>
 #include <utility>
 
+namespace
+{
+void validate_fastcoin_ledger_identity (nano::network_params const & network_params, nano::node_config const & config, nano::store::ledger_store & store, nano::ledger & ledger)
+{
+	if (!network_params.network.is_fastcoin_network ())
+		return;
+
+	if (auto const error = config.fastcoin_profile_error (); !error.empty ())
+		throw std::runtime_error (error);
+	auto bitcoin_network_code = [&] () -> uint64_t {
+		if (config.fastcoin_bitcoin_network == "regtest")
+			return 1;
+		if (config.fastcoin_bitcoin_network == "testnet4")
+			return 2;
+		if (config.fastcoin_bitcoin_network == "mainnet")
+			return 3;
+		throw std::runtime_error ("Fastcoin ledger identity cannot be established: unsupported Bitcoin network '" + config.fastcoin_bitcoin_network + "'");
+	}();
+	auto expected_network_id = nano::uint256_union{ config.network_identifier () };
+	auto expected_bitcoin_network = nano::uint256_union{ bitcoin_network_code };
+	// Confirmation depth is local claim-admission policy, not ledger identity.
+	auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 2>{ { { nano::store::meta_key::fastcoin_network_id, expected_network_id },
+	{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network } } };
+
+	bool ledger_empty;
+	bool any_identity_value = false;
+	bool complete_identity = true;
+	bool identity_matches = true;
+	{
+		auto transaction = store.tx_begin_read ();
+		ledger_empty = store.empty (transaction);
+		for (auto const & [key, expected] : expected_identity)
+		{
+			auto stored = store.meta.get_value (transaction, key);
+			any_identity_value |= stored.has_value ();
+			complete_identity &= stored.has_value ();
+			identity_matches &= stored && *stored == expected;
+		}
+	}
+	if (complete_identity)
+	{
+		if (!identity_matches)
+			throw std::runtime_error ("Fastcoin ledger identity mismatch: configured Fastcoin network ID or Bitcoin network differ from the values stored in this ledger");
+	}
+	else if (any_identity_value)
+		throw std::runtime_error ("Fastcoin ledger identity metadata is incomplete; refusing to open this ledger");
+	else if (!ledger_empty)
+		throw std::runtime_error ("Fastcoin ledger has no bound network identity; refusing to adopt a populated legacy ledger. Use a fresh ledger directory or an explicit migration");
+	else if (store.get_mode () == nano::store::open_mode::read_only)
+		throw std::runtime_error ("Fastcoin ledger is empty but unbound and opened read-only; open it writable once to initialize its network identity");
+	else
+	{
+		auto transaction = store.tx_begin_write ();
+		for (auto const & [key, expected] : expected_identity)
+			store.meta.put_value (transaction, key, expected);
+	}
+
+	// Old ledgers could contain an immature claim and dependent balances.
+	// Only old cemented claims have already crossed a Bitcoin maturity gate.
+	nano::uint256_union const admission_policy{ 1 };
+	bool mark_admission_policy;
+	{
+		auto transaction = ledger.tx_begin_read ();
+		auto stored = store.meta.get_value (transaction, nano::store::meta_key::fastcoin_admission_policy);
+		if (stored && *stored != admission_policy)
+			throw std::runtime_error ("Unsupported Fastcoin claim admission policy in this ledger");
+		mark_admission_policy = !stored;
+		if (mark_admission_policy)
+		{
+			for (auto const & claim : store.fastcoin_outpoint.claims (transaction))
+			{
+				if (!ledger.cemented.block_exists_or_pruned (transaction, claim.claim_block))
+					throw std::runtime_error ("Old Fastcoin ledger contains uncemented Bitcoin claims. Resolve them with the preceding version or use a fresh ledger directory");
+			}
+		}
+	}
+	if (mark_admission_policy && store.get_mode () != nano::store::open_mode::read_only)
+	{
+		auto transaction = store.tx_begin_write ();
+		store.meta.put_value (transaction, nano::store::meta_key::fastcoin_admission_policy, admission_policy);
+	}
+}
+}
+
 nano::node::node (uint16_t peering_port_a, std::filesystem::path const & application_path_a, nano::work_pool & work_a, nano::node_flags flags_a, unsigned seq) :
 	node (
 	application_path_a, [&] { nano::node_config c; c.peering_port = peering_port_a; return c; }(), work_a, flags_a, seq)
@@ -140,7 +224,10 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	.enable_extended_ledger_index = config.extended_ledger_index && !flags_a.inactive_node,
 	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier : std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_bitcoin_service_impl) }) },
 	ledger{ *ledger_impl },
-	observers_impl{ std::make_unique<nano::node_observers> () },
+	observers_impl{ [&] {
+		validate_fastcoin_ledger_identity (network_params, config, store, ledger);
+		return std::make_unique<nano::node_observers> ();
+	}() },
 	observers{ *observers_impl },
 	workers_impl{ std::make_unique<nano::thread_pool> (config.background_threads, nano::thread_role::name::worker, /* start immediately */ true) },
 	workers{ *workers_impl },
@@ -256,97 +343,6 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	node_seq{ seq }
 {
 	logger.debug (nano::log::type::node, "Constructing node...");
-	if (network_params.network.is_fastcoin_network ())
-	{
-		if (auto const error = config.fastcoin_profile_error (); !error.empty ())
-			throw std::runtime_error (error);
-		auto bitcoin_network_code = [&] () -> uint64_t {
-			if (config.fastcoin_bitcoin_network == "regtest")
-				return 1;
-			if (config.fastcoin_bitcoin_network == "testnet4")
-				return 2;
-			if (config.fastcoin_bitcoin_network == "mainnet")
-				return 3;
-			throw std::runtime_error ("Fastcoin ledger identity cannot be established: unsupported Bitcoin network '" + config.fastcoin_bitcoin_network + "'");
-		}();
-		auto expected_network_id = nano::uint256_union{ config.network_identifier () };
-		auto expected_bitcoin_network = nano::uint256_union{ bitcoin_network_code };
-		// Confirmation depth is local claim-admission policy, not ledger identity.
-		auto expected_identity = std::array<std::pair<nano::store::meta_key, nano::uint256_union>, 2>{ { { nano::store::meta_key::fastcoin_network_id, expected_network_id },
-		{ nano::store::meta_key::fastcoin_bitcoin_network, expected_bitcoin_network } } };
-
-		bool ledger_empty;
-		bool any_identity_value = false;
-		bool complete_identity = true;
-		bool identity_matches = true;
-		{
-			auto transaction = store.tx_begin_read ();
-			ledger_empty = store.empty (transaction);
-			for (auto const & [key, expected] : expected_identity)
-			{
-				auto stored = store.meta.get_value (transaction, key);
-				any_identity_value |= stored.has_value ();
-				complete_identity &= stored.has_value ();
-				identity_matches &= stored && *stored == expected;
-			}
-		}
-		if (complete_identity)
-		{
-			if (!identity_matches)
-			{
-				throw std::runtime_error ("Fastcoin ledger identity mismatch: configured Fastcoin network ID or Bitcoin network differ from the values stored in this ledger");
-			}
-		}
-		else if (any_identity_value)
-		{
-			throw std::runtime_error ("Fastcoin ledger identity metadata is incomplete; refusing to open this ledger");
-		}
-		else if (!ledger_empty)
-		{
-			throw std::runtime_error ("Fastcoin ledger has no bound network identity; refusing to adopt a populated legacy ledger. Use a fresh ledger directory or an explicit migration");
-		}
-		else if (store.get_mode () == nano::store::open_mode::read_only)
-		{
-			throw std::runtime_error ("Fastcoin ledger is empty but unbound and opened read-only; open it writable once to initialize its network identity");
-		}
-		else
-		{
-			auto transaction = store.tx_begin_write ();
-			for (auto const & [key, expected] : expected_identity)
-			{
-				store.meta.put_value (transaction, key, expected);
-			}
-		}
-
-		// Old ledgers could contain an immature claim and dependent balances.
-		// Only old cemented claims have already crossed a Bitcoin maturity gate.
-		nano::uint256_union const admission_policy{ 1 };
-		bool mark_admission_policy;
-		{
-			auto transaction = ledger.tx_begin_read ();
-			auto stored = store.meta.get_value (transaction, nano::store::meta_key::fastcoin_admission_policy);
-			if (stored && *stored != admission_policy)
-			{
-				throw std::runtime_error ("Unsupported Fastcoin claim admission policy in this ledger");
-			}
-			mark_admission_policy = !stored;
-			if (mark_admission_policy)
-			{
-				for (auto const & claim : store.fastcoin_outpoint.claims (transaction))
-				{
-					if (!ledger.cemented.block_exists_or_pruned (transaction, claim.claim_block))
-					{
-						throw std::runtime_error ("Old Fastcoin ledger contains uncemented Bitcoin claims. Resolve them with the preceding version or use a fresh ledger directory");
-					}
-				}
-			}
-		}
-		if (mark_admission_policy && store.get_mode () != nano::store::open_mode::read_only)
-		{
-			auto transaction = store.tx_begin_write ();
-			store.meta.put_value (transaction, nano::store::meta_key::fastcoin_admission_policy, admission_policy);
-		}
-	}
 	if (fastcoin_bitcoin_service_impl)
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
