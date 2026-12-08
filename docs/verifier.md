@@ -34,9 +34,27 @@ and can be admitted with an empty wallet watch list. Address history and
 persistent watches are used for wallet discovery through `/v1/watch` and
 `/v1/account/{account_public_key}/deposits`.
 
-With the pinned Electrum environment, Bitcoin Core 29.0, electrs 0.10.10, and a
-headless node build, run the integration test from the repository root. The test
-uses loopback connections and writes its data and logs under `build/`.
+The claim verifier does not require Bitcoin Core or a full Bitcoin node. For
+each known transaction ID, it fetches and parses the raw transaction, checks
+that its calculated txid matches, and verifies the transaction's Merkle proof
+against its locally validated Electrum header chain. For exchange burns, it
+accepts an output with a positive satoshi value and the exact script
+`6a20<32 raw account-public-key bytes>`. This is `OP_RETURN` followed by a
+minimal 32-byte push; a Bech32 address or alternate script encoding does not
+match. The account can also use the existing positive-value P2WSH burn output.
+Finding transactions by txid and broadcasting them are the exchange's
+responsibility; claim verification does not depend on wallet discovery.
+
+The integration harness uses Bitcoin Core 29.0 as its local regtest Bitcoin
+backend to create, sign, broadcast, and mine transactions; electrs 0.10.10
+provides the Electrum server. This is test infrastructure; production claim
+verification uses the Electrum SPV verifier described above and does not
+require Bitcoin Core. With the pinned Electrum environment and a headless node
+build, run the integration test from the repository root. It exercises both
+P2WSH and positive-value OP_RETURN claims without registering a wallet watch
+for claim verification, including maturity, ledger credit, peer replay, and
+restart. The test uses loopback connections and writes its data and logs under
+`build/`.
 
 ```sh
 build/dependencies/electrum-venv/bin/python systest/fastcoin_claim_regtest.py build/node/nano_node

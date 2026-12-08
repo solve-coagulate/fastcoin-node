@@ -173,5 +173,48 @@ class ClaimLookupTest(unittest.TestCase):
         self.assertIn("verbose transaction lookup", body["error"])
 
 
+class MatchingOutputsTest(unittest.TestCase):
+    @staticmethod
+    def _transaction(outputs):
+        # Minimal legacy transaction serialization with a dummy input. The
+        # matcher only needs Electrum's parsed output scripts and satoshi values.
+        raw = bytearray.fromhex("0200000001" + "11" * 32 + "0000000000ffffffff")
+        raw.append(len(outputs))
+        for script, value in outputs:
+            raw.extend(value.to_bytes(8, "little"))
+            raw.append(len(script))
+            raw.extend(script)
+        raw.extend(b"\x00\x00\x00\x00")  # locktime
+        return verifier.Transaction(raw.hex())
+
+    def test_matches_positive_value_p2wsh_and_exact_op_return_for_account(self):
+        account_key = bytes(range(32))
+        p2wsh = b"\x00\x20" + account_key
+        op_return = b"\x6a\x20" + account_key
+        tx = self._transaction([(p2wsh, 1200), (op_return, 3400)])
+
+        self.assertEqual(
+            [
+                {"vout": 0, "value_sats": 1200},
+                {"vout": 1, "value_sats": 3400},
+            ],
+            list(verifier.Verifier._matching_outputs(tx, p2wsh)),
+        )
+
+    def test_rejects_zero_value_wrong_key_and_non_exact_op_return_scripts(self):
+        account_key = bytes(range(32))
+        other_key = bytes(reversed(range(32)))
+        p2wsh = b"\x00\x20" + account_key
+        op_return = b"\x6a\x20" + account_key
+        tx = self._transaction([
+            (b"\x6a\x20" + other_key, 100),
+            (op_return, 0),
+            (b"\x6a\x4c\x20" + account_key, 200),  # nonminimal push
+            (op_return + b"\x00", 300),  # trailing opcode
+        ])
+
+        self.assertEqual([], list(verifier.Verifier._matching_outputs(tx, p2wsh)))
+
+
 if __name__ == "__main__":
     unittest.main()

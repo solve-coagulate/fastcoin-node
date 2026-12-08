@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Exercise a Fastcoin claim using Bitcoin Core, electrs, and pinned Electrum."""
+"""Exercise P2WSH and OP_RETURN Fastcoin claims using a local regtest chain."""
 
 import argparse
 from contextlib import ExitStack
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 from secrets import token_hex
 import signal
 import socket
+import struct
 import subprocess
 import sys
 from tempfile import mkdtemp
@@ -120,6 +122,61 @@ def checked(response, field):
     return response[field]
 
 
+def compact_size(value):
+    if value < 0xfd:
+        return bytes([value])
+    if value <= 0xffff:
+        return b"\xfd" + value.to_bytes(2, "little")
+    if value <= 0xffffffff:
+        return b"\xfe" + value.to_bytes(4, "little")
+    return b"\xff" + value.to_bytes(8, "little")
+
+
+def raw_transaction(previous_txid, previous_vout, outputs):
+    raw = bytearray(struct.pack("<i", 2))
+    raw.extend(compact_size(1))
+    raw.extend(bytes.fromhex(previous_txid)[::-1])
+    raw.extend(struct.pack("<I", previous_vout))
+    raw.extend(b"\x00\xff\xff\xff\xff")  # empty scriptSig, final sequence
+    raw.extend(compact_size(len(outputs)))
+    for value_sats, script in outputs:
+        raw.extend(struct.pack("<Q", value_sats))
+        raw.extend(compact_size(len(script)))
+        raw.extend(script)
+    raw.extend(struct.pack("<I", 0))  # locktime
+    return raw.hex()
+
+
+def create_op_return_burn(cli, miner, account_public_key):
+    burn_sats = 75_000
+    fee_sats = 1_000
+    funding_address = cli("getnewaddress")
+    funding_txid = cli("sendtoaddress", funding_address, "0.0011")
+    cli("generatetoaddress", 1, miner)
+    funding_utxo = next(
+        item for item in json.loads(cli("listunspent"))
+        if item["txid"] == funding_txid and item.get("address") == funding_address
+    )
+    input_sats = int(Decimal(str(funding_utxo["amount"])) * 100_000_000)
+    change_sats = input_sats - burn_sats - fee_sats
+    if change_sats <= 0:
+        raise AssertionError("OP_RETURN test funding does not cover the burn and fee")
+
+    op_return = b"\x6a\x20" + bytes.fromhex(account_public_key)
+    change_script = bitcoin.address_to_script(cli("getnewaddress"), net=constants.BitcoinRegtest)
+    unsigned = raw_transaction(funding_txid, funding_utxo["vout"], [
+        (burn_sats, op_return),
+        (change_sats, change_script),
+    ])
+    signed = json.loads(cli("signrawtransactionwithwallet", unsigned))
+    if not signed.get("complete"):
+        raise AssertionError(f"Bitcoin Core did not fully sign the OP_RETURN test transaction: {signed}")
+    max_burn_btc = str(Decimal(burn_sats) / Decimal(100_000_000))
+    txid = cli("sendrawtransaction", signed["hex"], "0.10", max_burn_btc)
+    block_hash = json.loads(cli("generatetoaddress", 1, miner))[0]
+    return txid, block_hash, burn_sats
+
+
 def run(args, run_dir):
     network_id = token_hex(32)
     with ExitStack() as stack:
@@ -196,12 +253,59 @@ def run(args, run_dir):
         checked(rpc("block_confirm", hash=claim_hash), "started")
         wait_for("representative cementing", lambda: rpc("block_info", hash=claim_hash).get("confirmed") == "true", services)
 
+        op_return_txid, op_return_block, op_return_sats = create_op_return_burn(
+            cli, miner, account["public"]
+        )
+        op_return_amount = str((100_000 + op_return_sats) * 10**22)
+        op_return_claim = rpc(
+            "block_create", type="state", key=account["private"], previous=claim_hash,
+            representative=account["account"], balance=op_return_amount,
+            link=op_return_txid, json_block=True,
+        )
+        op_return_block_data = checked(op_return_claim, "block")
+        op_return_claim_hash = op_return_claim["hash"]
+        op_return_path = f'/v1/deposit/{op_return_txid}/{account["public"]}'
+
+        def confirmed_op_return_depth(depth):
+            verdict = http_json(url + op_return_path)
+            if verdict["confirmations"] != depth:
+                return False
+            assert verdict["verified_inclusion"] is True, verdict
+            assert verdict["mature"] == (depth >= MATURITY), verdict
+            assert verdict["total_sats"] == op_return_sats, verdict
+            assert verdict["matching_outputs"] == [
+                {"vout": 0, "value_sats": op_return_sats}
+            ], verdict
+            assert verdict["inclusion_block_hash"] == op_return_block, verdict
+            return status(url)
+
+        wait_for("verified immature OP_RETURN burn", lambda: confirmed_op_return_depth(1), services)
+        queued = rpc("process", json_block=True, block=op_return_block_data)
+        assert queued.get("hash") == op_return_claim_hash and queued.get("status") == "fastcoin_deferred", queued
+        assert "error" in rpc("block_info", hash=op_return_claim_hash)
+        cli("generatetoaddress", MATURITY - 1, miner)
+        wait_for("verified mature OP_RETURN burn", lambda: confirmed_op_return_depth(MATURITY), services)
+        wait_for(
+            "OP_RETURN claim credited",
+            lambda: rpc("block_info", hash=op_return_claim_hash).get("balance") == op_return_amount,
+            services,
+        )
+        checked(rpc("block_confirm", hash=op_return_claim_hash), "started")
+        wait_for(
+            "OP_RETURN claim cemented",
+            lambda: rpc("block_info", hash=op_return_claim_hash).get("confirmed") == "true",
+            services,
+        )
+
         fresh_verifier, fresh_url = start_verifier(stack, run_dir, "fresh-verifier", electrs_port)
         wait_for("fresh Bitcoin verifier", lambda: status(fresh_url), [core, electrs, fresh_verifier])
         peer, peer_rpc, _ = start_node(stack, run_dir, args.node, "peer", fresh_url, network_id)
         checked(peer_rpc("keepalive", address="::1", port=str(peering_port)), "started")
-        wait_for("fresh peer replay", lambda: peer_rpc("block_info", hash=claim_hash).get("balance") == amount,
-                 [node, peer, fresh_verifier, electrs, core])
+        wait_for(
+            "fresh peer replay of P2WSH and OP_RETURN claims",
+            lambda: peer_rpc("block_info", hash=op_return_claim_hash).get("balance") == op_return_amount,
+            [node, peer, fresh_verifier, electrs, core],
+        )
         assert status(fresh_url)
         wallet_path = f'/v1/account/{account["public"]}/deposits'
 
@@ -220,6 +324,7 @@ def run(args, run_dir):
         restarted, restarted_rpc, _ = start_node(stack, run_dir, args.node, "node", url, network_id)
         assert restarted.poll() is None
         assert checked(restarted_rpc("block_info", hash=claim_hash), "confirmed") == "true"
+        assert checked(restarted_rpc("block_info", hash=op_return_claim_hash), "confirmed") == "true"
 
 
 def main():
@@ -234,7 +339,7 @@ def main():
     run_dir = Path(mkdtemp(prefix="claim-regtest-", dir=build))
     print(f"Regtest data and logs in {run_dir}", flush=True)
     run(args, run_dir)
-    print("Watch-free claim admitted, cemented, replayed, and retained after restart")
+    print("P2WSH and OP_RETURN claims matured, credited, replayed, and retained after restart")
 
 
 if __name__ == "__main__":
