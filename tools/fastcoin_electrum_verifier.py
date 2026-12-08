@@ -467,9 +467,16 @@ class Verifier:
 
     @staticmethod
     def _matching_outputs(tx: Transaction, script: bytes):
+        # The account public key is the 32-byte witness program in the
+        # existing P2WSH burn output. An OP_RETURN with that same payload
+        # burns its value without adding an unspendable output to the UTXO set.
+        if len(script) == 34 and script[:2] == b"\x00\x20":
+            op_return_script = b"\x6a\x20" + script[2:]
+        else:
+            op_return_script = None
         for index, output in enumerate(tx.outputs()):
             value = int(output.value)
-            if output.scriptpubkey == script and value > 0:
+            if value > 0 and (output.scriptpubkey == script or output.scriptpubkey == op_return_script):
                 yield {"vout": index, "value_sats": value}
 
     def _deposit_verdict(self, txid: str, address: str, script: bytes,
