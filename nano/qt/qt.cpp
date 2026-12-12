@@ -2081,8 +2081,9 @@ void nano_qt::wallet::change_rendering_ratio (nano::uint128_t const & rendering_
 
 std::string nano_qt::wallet::format_balance (nano::uint128_t const & balance) const
 {
-	auto balance_str = nano::amount (balance).format_balance (rendering_ratio, 3, false);
-	auto unit = std::string (node.network_params.network.is_fastcoin_network () ? "FAST" : "nano");
+	auto const fastcoin = node.network_params.network.is_fastcoin_network ();
+	auto balance_str = nano::amount (balance).format_balance (rendering_ratio, fastcoin ? 8 : 3, false);
+	auto unit = std::string (fastcoin ? "FAST" : "nano");
 	if (rendering_ratio == nano::raw_ratio)
 	{
 		unit = std::string ("raw");
