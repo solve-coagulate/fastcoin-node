@@ -455,6 +455,44 @@ mod claim_verification_tests {
             Err(ClaimBlockError::AmountMismatch)
         );
     }
+
+    #[test]
+    fn claim_rejects_corrupted_merkle_branch_and_position() {
+        let account = [0x61; 32];
+        let tx = transaction_for(account);
+        let verifier = new_verifier(1);
+        let header = mine_regtest_child(&verifier, tx.compute_txid());
+        let mut evidence = make_evidence(&tx, &header);
+        evidence.merkle_proof.branch.push([0x7a; 32]);
+        assert!(matches!(
+            verifier.verify_claim(&evidence, &account),
+            ClaimStatus::Invalid(ClaimError::InvalidMerkleProof)
+        ));
+
+        let mut evidence = make_evidence(&tx, &header);
+        evidence.merkle_proof.position = 1;
+        assert!(matches!(
+            verifier.verify_claim(&evidence, &account),
+            ClaimStatus::Invalid(ClaimError::InvalidMerklePosition)
+        ));
+    }
+
+    #[test]
+    fn claim_accepts_supported_op_return_burn_script() {
+        let account = [0x62; 32];
+        let mut tx = transaction_for(account);
+        let mut script = vec![0x6a, 0x20];
+        script.extend_from_slice(&account);
+        tx.output[0].script_pubkey = ScriptBuf::from_bytes(script);
+        let verifier = new_verifier(1);
+        let header = mine_regtest_child(&verifier, tx.compute_txid());
+        let evidence = make_evidence(&tx, &header);
+
+        assert!(matches!(
+            verifier.verify_claim(&evidence, &account),
+            ClaimStatus::Valid { outputs } if outputs.len() == 1 && outputs[0].satoshis == 1234
+        ));
+    }
 }
 
 #[derive(Debug, Error)]

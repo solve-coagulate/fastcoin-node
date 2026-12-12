@@ -601,6 +601,149 @@ fn active_tip_key() -> [u8; 5] {
     [ACTIVE_TIP_KEY_KIND, 0, 0, 0, 0]
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Fixture {
+        env: Arc<LmdbEnvironment>,
+        store: LmdbBitcoinSpvStore,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let env = Arc::new(LmdbEnvironment::new_null());
+            let store = LmdbBitcoinSpvStore::new(&env).unwrap();
+            Self { env, store }
+        }
+    }
+
+    #[test]
+    fn header_records_and_active_tip_round_trip_and_delete() {
+        let fixture = Fixture::new();
+        let hash = [0x11; 32];
+        let record = [0x22; 80];
+        let tip = BitcoinActiveTip {
+            height: 17,
+            block_hash: hash,
+            chain_work: [0x33; 32],
+        };
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_header_record(&mut write, &hash, &record)
+            .unwrap();
+        fixture
+            .store
+            .put_active_hash(&mut write, tip.height, &hash)
+            .unwrap();
+        fixture.store.put_active_tip(&mut write, tip).unwrap();
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        assert_eq!(
+            fixture.store.get_header_record(&read, &hash).unwrap(),
+            Some(record.as_slice())
+        );
+        assert_eq!(
+            fixture.store.get_active_hash(&read, tip.height).unwrap(),
+            Some(hash)
+        );
+        assert_eq!(fixture.store.get_active_tip(&read).unwrap(), Some(tip));
+        let records = fixture
+            .store
+            .iter_header_records(&read)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records, vec![(hash, record.to_vec())]);
+        drop(read);
+
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .delete_header_record(&mut write, &hash)
+            .unwrap();
+        fixture
+            .store
+            .delete_active_hash(&mut write, tip.height)
+            .unwrap();
+        write.commit();
+        let read = fixture.env.begin_read();
+        assert_eq!(fixture.store.get_header_record(&read, &hash).unwrap(), None);
+        assert_eq!(
+            fixture.store.get_active_hash(&read, tip.height).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn outpoint_claim_mapping_is_idempotent_and_block_deletion_clears_indexes() {
+        let fixture = Fixture::new();
+        let outpoint = BitcoinOutpointKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [2; 32],
+            output_index: 3,
+        };
+        let first_claim = [4; 32];
+        let competing_claim = [5; 32];
+        let mut write = fixture.env.begin_write();
+        assert_eq!(
+            fixture
+                .store
+                .insert_claim_for_outpoint(&mut write, outpoint, &first_claim)
+                .unwrap(),
+            ClaimOutpointInsert::Inserted
+        );
+        assert_eq!(
+            fixture
+                .store
+                .insert_claim_for_outpoint(&mut write, outpoint, &competing_claim)
+                .unwrap(),
+            ClaimOutpointInsert::AlreadyClaimedBy(first_claim)
+        );
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        assert_eq!(
+            fixture
+                .store
+                .get_claim_for_outpoint(&read, outpoint)
+                .unwrap(),
+            Some(first_claim)
+        );
+        assert!(
+            fixture
+                .store
+                .has_claims_for_block(&read, &first_claim)
+                .unwrap()
+        );
+        drop(read);
+
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .delete_claims_for_block(&mut write, &first_claim)
+            .unwrap();
+        write.commit();
+        let read = fixture.env.begin_read();
+        assert_eq!(
+            fixture
+                .store
+                .get_claim_for_outpoint(&read, outpoint)
+                .unwrap(),
+            None
+        );
+        assert!(
+            !fixture
+                .store
+                .has_claims_for_block(&read, &first_claim)
+                .unwrap()
+        );
+    }
+}
+
 fn encode_tip(tip: BitcoinActiveTip) -> [u8; TIP_VALUE_BYTES] {
     let mut value = [0; TIP_VALUE_BYTES];
     value[..4].copy_from_slice(&tip.height.to_be_bytes());

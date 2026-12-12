@@ -10,12 +10,19 @@ use rsnano_store_lmdb::BitcoinOutpointKey;
 use rsnano_types::{Amount, Block, BlockHash, Link, NetworkType, PrivateKey, TestBlockBuilder};
 use std::collections::HashMap;
 
-use crate::{AnySet, BlockSource, Ledger};
+use crate::{AnySet, BlockSource, Ledger, LedgerSet};
 
 const NOW: u64 = 2_000_000_000;
 const SATOSHIS: u64 = 1234;
 
 fn claim_fixture(key: &PrivateKey) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv::VerifiedClaim) {
+    claim_fixture_for_amount(key, SATOSHIS)
+}
+
+fn claim_fixture_for_amount(
+    key: &PrivateKey,
+    satoshis: u64,
+) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv::VerifiedClaim) {
     let verifier = BitcoinSpvVerifier::new(BitcoinSpvConfig {
         network: BitcoinNetwork::Regtest,
         minimum_confirmations: 1,
@@ -35,7 +42,7 @@ fn claim_fixture(key: &PrivateKey) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv:
             witness: Witness::new(),
         }],
         output: vec![TxOut {
-            value: BitcoinAmount::from_sat(SATOSHIS),
+            value: BitcoinAmount::from_sat(satoshis),
             script_pubkey: ScriptBuf::from_bytes(script),
         }],
     };
@@ -74,7 +81,7 @@ fn claim_fixture(key: &PrivateKey) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv:
             &evidence,
             key.public_key().as_bytes(),
             txid,
-            u128::from(SATOSHIS) * SATOSHI_RAW,
+            u128::from(satoshis) * SATOSHI_RAW,
         )
         .unwrap();
     (verifier, claim)
@@ -90,6 +97,23 @@ fn claim_block(
         .previous(BlockHash::ZERO)
         .representative(u64::from(representative))
         .balance(Amount::raw(u128::from(SATOSHIS) * SATOSHI_RAW))
+        .link(Link::from_bytes(claim.link_bytes()))
+        .is_receive()
+        .build()
+}
+
+fn subsequent_claim_block(
+    key: &PrivateKey,
+    claim: &fastcoin_bitcoin_spv::VerifiedClaim,
+    previous: BlockHash,
+    balance: u128,
+    representative: u8,
+) -> Block {
+    TestBlockBuilder::state()
+        .key(key)
+        .previous(previous)
+        .representative(u64::from(representative))
+        .balance(Amount::raw(balance))
         .link(Link::from_bytes(claim.link_bytes()))
         .is_receive()
         .build()
@@ -201,5 +225,49 @@ fn rollback_claim_removes_outpoint_reservation_without_pending_send() {
                 BlockHash::from_bytes(claim.link_bytes())
             ))
             .is_none()
+    );
+}
+
+#[test]
+fn claim_to_existing_account_increases_balance_and_claimed_supply() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+    let key = PrivateKey::from(8104);
+    let (_first_verifier, first_claim) = claim_fixture_for_amount(&key, SATOSHIS);
+    let (second_verifier, second_claim) = claim_fixture_for_amount(&key, 500);
+    let first = claim_block(&key, &first_claim, 1);
+    let total_satoshis = SATOSHIS + 500;
+    let second = subsequent_claim_block(
+        &key,
+        &second_claim,
+        first.hash(),
+        u128::from(total_satoshis) * SATOSHI_RAW,
+        1,
+    );
+    let first_claims = HashMap::from([(first.hash(), first_claim)]);
+    let first_results = ledger
+        .process_batch_with_claims([(&first, BlockSource::Local)], &first_claims)
+        .unwrap();
+    assert!(first_results[0].status.is_ok());
+    let second_claims = HashMap::from([(second.hash(), second_claim.clone())]);
+    let second_results = ledger
+        .process_batch_with_claims([(&second, BlockSource::Local)], &second_claims)
+        .unwrap();
+    assert!(second_results[0].status.is_ok());
+    assert_eq!(
+        ledger.any().get_account(&key.account()).unwrap().balance,
+        Amount::raw(u128::from(total_satoshis) * SATOSHI_RAW)
+    );
+    let txn = ledger.store.begin_read();
+    assert_eq!(
+        ledger.bitcoin_claimed_supply(&txn).unwrap(),
+        Amount::raw(u128::from(total_satoshis) * SATOSHI_RAW)
+    );
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_for_outpoint(&txn, outpoint_key(&second_verifier, &second_claim))
+            .unwrap(),
+        Some(*second.hash().as_bytes())
     );
 }
