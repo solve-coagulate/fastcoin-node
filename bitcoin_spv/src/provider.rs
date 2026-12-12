@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bitcoin::{BlockHash, ScriptBuf, Txid, consensus::serialize, hashes::Hash};
 use electrum_client::{Client, ConfigBuilder, ElectrumApi, Param};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -63,9 +63,23 @@ pub trait BitcoinEvidenceProvider: Send + Sync {
 ///
 /// The server is used only to retrieve candidate transactions, Merkle proofs,
 /// and headers. Its chain and maturity opinions are not used as verification.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ElectrumProvider {
     endpoint: String,
+    client: Arc<Mutex<Option<(Arc<Client>, BlockHash)>>>,
+}
+
+impl std::fmt::Debug for ElectrumProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ElectrumProvider")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "connected",
+                &self.client.lock().is_ok_and(|client| client.is_some()),
+            )
+            .finish()
+    }
 }
 
 impl ElectrumProvider {
@@ -81,7 +95,10 @@ impl ElectrumProvider {
                     .to_owned(),
             ));
         }
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            client: Arc::new(Mutex::new(None)),
+        })
     }
 
     async fn with_client<T, F>(
@@ -91,32 +108,43 @@ impl ElectrumProvider {
     ) -> Result<T, BitcoinProviderError>
     where
         T: Send + 'static,
-        F: FnOnce(Client) -> Result<T, BitcoinProviderError> + Send + 'static,
+        F: FnOnce(Arc<Client>) -> Result<T, BitcoinProviderError> + Send + 'static,
     {
         let endpoint = self.endpoint.clone();
+        let shared_client = self.client.clone();
         tokio::task::spawn_blocking(move || {
-            let client = Client::from_config(
-                &endpoint,
-                ConfigBuilder::new()
-                    .timeout(Some(ELECTRUM_REQUEST_TIMEOUT))
-                    .retry(0)
-                    .build(),
-            )
-            .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
-            let features = client
-                .server_features()
+            let mut cached = shared_client
+                .lock()
                 .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
-            // Electrum sends hashes in display byte order; Bitcoin's hash
-            // newtypes store their consensus/internal byte order.
-            let mut genesis_bytes = features.genesis_hash;
-            genesis_bytes.reverse();
-            let claimed_genesis = BlockHash::from_byte_array(genesis_bytes);
-            if claimed_genesis != genesis_hash(network) {
+            if cached.is_none() {
+                let client = Arc::new(
+                    Client::from_config(
+                        &endpoint,
+                        ConfigBuilder::new()
+                            .timeout(Some(ELECTRUM_REQUEST_TIMEOUT))
+                            .retry(0)
+                            .build(),
+                    )
+                    .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?,
+                );
+                let features = client
+                    .server_features()
+                    .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
+                // Electrum sends hashes in display byte order; Bitcoin's hash
+                // newtypes store their consensus/internal byte order.
+                let mut genesis_bytes = features.genesis_hash;
+                genesis_bytes.reverse();
+                *cached = Some((client, BlockHash::from_byte_array(genesis_bytes)));
+            }
+            let (client, claimed_genesis) = cached.as_ref().unwrap();
+            if *claimed_genesis != genesis_hash(network) {
                 return Err(BitcoinProviderError::Malformed(format!(
                     "Electrum endpoint reports Bitcoin genesis {claimed_genesis}, expected {}",
                     genesis_hash(network)
                 )));
             }
+            let client = client.clone();
+            drop(cached);
             operation(client)
         })
         .await
@@ -558,6 +586,84 @@ mod electrum_mock_tests {
                 "server.version",
                 "server.features",
                 "blockchain.block.headers"
+            ]
+        );
+    }
+
+    #[test]
+    fn reuses_electrum_connection_and_validates_genesis_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut methods = Vec::new();
+            while methods.len() < 4 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap().to_owned();
+                let result = match method.as_str() {
+                    "server.version" => json!(["fastcoin-test-mock", "1.6"]),
+                    "server.features" => json!({
+                        "server_version": "fastcoin-test-mock",
+                        "genesis_hash": genesis_hash(BitcoinNetwork::Regtest).to_string(),
+                        "protocol_min": "1.4",
+                        "protocol_max": "1.6",
+                        "hash_function": "sha256",
+                        "pruning": null
+                    }),
+                    "blockchain.headers.subscribe" => json!({
+                        "height": 123,
+                        "hex": hex(&test_header())
+                    }),
+                    other => panic!("unexpected Electrum method {other}"),
+                };
+                methods.push(method);
+                writeln!(
+                    writer,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": result
+                    })
+                )
+                .unwrap();
+                writer.flush().unwrap();
+            }
+            methods
+        });
+
+        let provider = ElectrumProvider::new(endpoint).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(provider.best_height(BitcoinNetwork::Regtest))
+                .unwrap(),
+            123
+        );
+        assert_eq!(
+            runtime
+                .block_on(provider.best_height(BitcoinNetwork::Regtest))
+                .unwrap(),
+            123
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "server.version",
+                "server.features",
+                "blockchain.headers.subscribe",
+                "blockchain.headers.subscribe"
             ]
         );
     }
