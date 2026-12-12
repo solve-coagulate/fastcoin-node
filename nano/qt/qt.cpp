@@ -100,7 +100,7 @@ private:
 			return;
 		loading = true;
 		offset = requested_offset;
-		status.setText ("Searching configured SPV providers for Bitcoin deposits…");
+		status.setText ("Checking locally claimed deposits and configured SPV providers…");
 		update_actions ();
 		owner->node.workers.post ([wallet = wallet, account = account, requested_offset, ui = QPointer{ this }] {
 			if (auto owner = wallet.lock ())
@@ -141,8 +141,10 @@ private:
 		}
 		outputs.setCurrentRow (rows.empty () ? -1 : 0);
 		loading = false;
-		if (!page.providers_available)
-			status.setText ("No configured SPV provider could return deposit history.");
+		if (!page.providers_available && rows.empty ())
+			status.setText ("No local claims found. Configure an SPV provider to discover Bitcoin deposits.");
+		else if (!page.providers_available)
+			status.setText ("Showing locally claimed Bitcoin deposits. Configure an SPV provider to discover new deposits.");
 		else if (rows.empty ())
 			status.setText (next_offset ? "No deposits on this page; older provider history is available." : "No Bitcoin deposits found for this account.");
 		else

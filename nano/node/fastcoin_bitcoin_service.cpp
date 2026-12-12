@@ -8,6 +8,8 @@
 #include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
+#include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/block.hpp>
 #include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger_store.hpp>
 
@@ -966,10 +968,33 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 	constexpr uint32_t page_size{ 16 };
 	constexpr std::size_t max_history_entries{ 100'000 };
 	wallet_deposit_page page;
-	if (offset > 1'000'000 || config.fastcoin_bitcoin_spv_servers.empty ())
+	if (offset > 1'000'000)
 		return page;
 
+	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
 	std::map<nano::link, int64_t> candidates;
+	{
+		auto transaction = store.tx_begin_read ();
+		if (auto const account_info = store.account.get (transaction, account))
+		{
+			auto hash = account_info->head;
+			while (!hash.is_zero ())
+			{
+				auto const block = store.block.get (transaction, hash);
+				if (!block)
+					break;
+				if (auto const state = dynamic_cast<nano::state_block *> (block.get ()); state && store.fastcoin_outpoint.has_claim (transaction, hash) && !state->hashables.link.is_zero ())
+				{
+					nano::bitcoin::hash_bytes txid{};
+					std::reverse_copy (state->hashables.link.bytes.begin (), state->hashables.link.bytes.end (), txid.begin ());
+					auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid);
+					auto const height = evidence ? static_cast<int64_t> (evidence->inclusion_height) : int64_t{ 0 };
+					candidates[state->hashables.link] = std::max (candidates[state->hashables.link], height);
+				}
+				hash = block->previous ();
+			}
+		}
+	}
 	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 	{
 		try
@@ -1000,7 +1025,7 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 			logger.debug (nano::log::type::node, "Bitcoin deposit history lookup failed for SPV provider {}: {}", server, error.what ());
 		}
 	}
-	if (!page.providers_available || candidates.empty ())
+	if (candidates.empty ())
 		return page;
 
 	std::vector<std::pair<nano::link, int64_t>> ordered{ candidates.begin (), candidates.end () };
@@ -1013,14 +1038,13 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 	if (end < ordered.size ())
 		page.next_offset = static_cast<uint32_t> (end);
 
-	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
 	auto const tip = bitcoin_header_height ();
 	nano::fastcoin::stored_bitcoin_claim_verifier local_verifier{ store, config.fastcoin_bitcoin_network, config.fastcoin_bitcoin_required_confirmations };
 	for (std::size_t i = offset; i < end; ++i)
 	{
 		auto const & [txid, hinted_height] = ordered[i];
 		auto const hint = candidates.find (txid);
-		if (hint != candidates.end () && hint->second > 0)
+		if (hint != candidates.end () && hint->second > 0 && !config.fastcoin_bitcoin_spv_servers.empty ())
 		{
 			try
 			{
@@ -1032,9 +1056,18 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 			}
 		}
 
+		nano::bitcoin::hash_bytes expected_txid{};
+		std::reverse_copy (txid.bytes.begin (), txid.bytes.end (), expected_txid.begin ());
 		std::optional<std::vector<uint8_t>> raw;
+		{
+			auto transaction = store.tx_begin_read ();
+			if (auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, expected_txid))
+				raw = evidence->raw_transaction;
+		}
 		for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 		{
+			if (raw)
+				break;
 			try
 			{
 				auto const response = electrum_call (server, "blockchain.transaction.get", "[\"" + txid.to_string () + "\"]", config.fastcoin_bitcoin_spv_timeout_ms);
@@ -1052,8 +1085,6 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (*raw, parsed_txid, outputs))
 			continue;
-		nano::bitcoin::hash_bytes expected_txid{};
-		std::reverse_copy (txid.bytes.begin (), txid.bytes.end (), expected_txid.begin ());
 		if (parsed_txid != expected_txid)
 			continue;
 

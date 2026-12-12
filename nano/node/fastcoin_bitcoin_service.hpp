@@ -71,7 +71,7 @@ namespace fastcoin
 		void set_claim_revalidation_trigger (std::function<void ()>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
-		/** Discover deposits from provider script histories; locally verify confirmations before reporting them. */
+		/** List locally claimed deposits and discover provider history; locally verify Bitcoin proofs and confirmations. */
 		wallet_deposit_page wallet_deposits (nano::account const &, uint32_t offset = 0);
 
 	private:
