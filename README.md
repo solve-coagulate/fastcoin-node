@@ -6,7 +6,7 @@ Fastcoin is a peer-to-peer currency built on Nano-style account chains and repre
 
 ## Bitcoin claim evidence
 
-Fastcoin nodes can obtain Bitcoin headers, transactions, and Merkle proofs from optional Electrum SPV providers or from Fastcoin peers. Providers supply untrusted data; each node checks the header chain, proof of work, transaction ID, Merkle inclusion, maturity, burn outputs, and consumed outpoints locally. A node can run without a direct Bitcoin provider and receive relevant evidence from peers. Wallet deposit scanning is not part of the node.
+Fastcoin nodes can obtain Bitcoin headers, transactions, and Merkle proofs from optional Electrum SPV providers or from Fastcoin peers. Providers supply untrusted data; each node checks the header chain, proof of work, transaction ID, Merkle inclusion, maturity, burn outputs, and consumed outpoints locally. A node with SPV providers periodically scans a bounded batch of accounts already present in its signed ledger and retains matching Bitcoin transactions, including zero-confirmation candidates. A node can run without a direct Bitcoin provider and receive relevant evidence from peers.
 
 Configure one or more Electrum TCP endpoints in `config-node.toml` when direct data access is useful:
 
@@ -160,7 +160,7 @@ build/qt-wallet/nano_wallet --network fastcoin-test \
 
 The desktop wallet defaults to `fastcoin-test` without a network argument. Give it its own data directory. Configure direct SPV providers in the node TOML if the wallet node should fetch Bitcoin data itself; otherwise it can use peer evidence. If the GUI and a standalone node need the same local P2P listener port, pass a different `node.peering_port` to the GUI via `--config`.
 
-The wallet shows and copies the selected account’s Bitcoin burn address. Its Bitcoin deposits panel always lists claims already recorded for the selected account in the local Fastcoin ledger. When one or more Electrum SPV providers are configured, it also searches both supported burn scripts (`OP_0` and `OP_RETURN`), shows unconfirmed transactions, and enables a claim only after the node verifies the Bitcoin proof and required confirmations locally. Providers supply candidate address history; they do not decide claim validity. Without a provider, Fastcoin peers can supply evidence for known claims, but the wallet cannot discover new deposits by scanning Bitcoin address history.
+The wallet shows and copies the selected account’s Bitcoin burn address. Its Bitcoin deposits panel lists local claims and retained candidates, and can discover provider history on refresh. Nodes with Electrum SPV providers scan both supported burn scripts (`OP_0` and `OP_RETURN`) for accounts in their signed ledger, including while the wallet panel is closed. Matching zero-confirmation transactions are stored as candidates and are removed when successful provider scans no longer report them. A candidate is not a claim or verified evidence; the node promotes it to locally validated Merkle evidence after it reaches the configured confirmation threshold. Providers supply candidate address history and transaction bytes; they do not decide claim validity. Without a provider, a peer-only node does not discover deposits by scanning Bitcoin address history.
 
 For a local unsigned macOS app bundle, build `nano_wallet`, `nano_node`, and `nano_rpc` in the GUI build, then run `cmake --install build/qt-wallet --prefix "$PWD/build/qt-install"`. The app includes the Qt runtime.
 

@@ -15,6 +15,7 @@ add_library(
   ledger/fastcoin_outpoint.cpp
   ledger/fastcoin_bitcoin_evidence.hpp
   ledger/fastcoin_bitcoin_evidence.cpp
+  ledger/fastcoin_bitcoin_candidate.cpp
   ledger/fastcoin_bitcoin_header.hpp
   ledger/fastcoin_bitcoin_header.cpp
   ledger/extended/account_block_by_height.hpp

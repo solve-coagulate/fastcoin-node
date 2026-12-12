@@ -64,14 +64,14 @@ namespace fastcoin
 
 		void start ();
 		void stop ();
-		/** Refresh headers and pending claim evidence from configured untrusted SPV providers. */
+		/** Refresh headers, pending claim evidence, and bounded Bitcoin candidates for signed ledger accounts. */
 		void synchronize_once ();
 		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override;
 		void set_deferred_claim_trigger (std::function<void (nano::block_hash const &)>);
 		void set_claim_revalidation_trigger (std::function<void ()>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
-		/** List locally claimed deposits and discover provider history; locally verify Bitcoin proofs and confirmations. */
+		/** List local claims and retained candidates, with provider history discovery and local proof checks. */
 		wallet_deposit_page wallet_deposits (nano::account const &, uint32_t offset = 0);
 
 	private:
@@ -86,6 +86,7 @@ namespace fastcoin
 		void persist_claim_evidence (
 		nano::link const &, uint32_t height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction = std::nullopt);
 		void synchronize_headers (std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_bytes const & source_tip_hash);
+		void scan_signed_account_candidates ();
 
 		nano::node_config const & config;
 		nano::logger & logger;
@@ -116,6 +117,9 @@ namespace fastcoin
 		mutable std::list<claim_key> claim_order;
 		std::function<void (nano::block_hash const &)> deferred_claim_trigger;
 		std::function<void ()> claim_revalidation_trigger;
+		nano::account account_scan_cursor{};
+		bool account_scan_cursor_set{};
+		std::map<nano::account, nano::link> bitcoin_transaction_scan_cursors;
 	};
 }
 }
