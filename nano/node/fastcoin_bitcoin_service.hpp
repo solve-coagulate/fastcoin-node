@@ -38,7 +38,7 @@ namespace fastcoin
 		uint64_t satoshis{};
 		uint32_t output_count{};
 		uint32_t confirmations{};
-	bool provider_reports_confirmed{};
+		bool provider_reports_confirmed{};
 		bool proof_verified{};
 		bool mature{};
 		uint32_t claimed_output_count{};
