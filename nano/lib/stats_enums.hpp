@@ -726,6 +726,8 @@ enum class detail
 	account_info_by_hash,
 	blocks_random,
 	topo_index,
+	bitcoin_evidence,
+	bitcoin_headers,
 
 	// bootstrap strategy
 	database,

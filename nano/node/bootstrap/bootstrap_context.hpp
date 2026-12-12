@@ -14,6 +14,7 @@
 #include <nano/node/bootstrap/peer_pool.hpp>
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/throttle.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/node/fwd.hpp>
 
 #include <boost/multi_index/hashed_index.hpp>
@@ -27,6 +28,7 @@
 #include <span>
 #include <thread>
 #include <type_traits>
+#include <string>
 #include <vector>
 
 namespace mi = boost::multi_index;
@@ -139,6 +141,8 @@ public:
 
 private:
 	bool process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::account_info_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::frontiers_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::topo_index_payload const & response, async_tag const & tag);
@@ -161,11 +165,16 @@ public: // Dependencies
 	nano::bootstrap_config const & config;
 	nano::network_constants const & network_constants;
 	nano::ledger & ledger;
+	nano::unchecked_map & unchecked;
 	nano::ledger_notifications & ledger_notifications;
 	nano::block_processor & block_processor;
 	nano::network & network;
 	nano::stats & stats;
 	nano::logger & logger;
+	nano::bitcoin::hash_bytes bitcoin_genesis;
+	std::string bitcoin_network;
+	uint32_t bitcoin_required_confirmations{};
+	bool fastcoin_bitcoin_enabled;
 
 public: // Strategies
 	std::unique_ptr<nano::bootstrap::priority_strategy> priority_strat_impl;

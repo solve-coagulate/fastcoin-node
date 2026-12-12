@@ -78,8 +78,8 @@ TEST (fastcoin_profiles, separate_networks_and_service_defaults)
 	nano::node_config main{ main_params };
 	nano::network_params test_params{ nano::network_type::fastcoin_test_network };
 	nano::node_config test{ test_params };
-	EXPECT_EQ (main.fastcoin_bitcoin_verifier_port, "8760");
-	EXPECT_EQ (test.fastcoin_bitcoin_verifier_port, "8761");
+	EXPECT_TRUE (main.fastcoin_bitcoin_spv_servers.empty ());
+	EXPECT_TRUE (test.fastcoin_bitcoin_spv_servers.empty ());
 	EXPECT_NE (main.ipc_config->transport_domain.path, test.ipc_config->transport_domain.path);
 	EXPECT_NE (nano::working_path (nano::network_type::fastcoin_main_network), nano::working_path (nano::network_type::fastcoin_test_network));
 	EXPECT_NE (main.network_identifier (), test.network_identifier ());
@@ -112,6 +112,7 @@ TEST (fastcoin_profiles, canonical_mainnet_and_testnet_parameters)
 	nano::network_params test_params{ nano::network_type::fastcoin_test_network };
 	nano::node_config test{ test_params };
 	EXPECT_FALSE (test.network_identifier ().is_zero ());
+	EXPECT_EQ (test.network_identifier ().to_string (), "0000000000000000000000000000000000000000000000000000000000000001");
 	EXPECT_EQ (test.fastcoin_bitcoin_network, "testnet4");
 	EXPECT_EQ (test.fastcoin_bitcoin_required_confirmations, 6);
 	{

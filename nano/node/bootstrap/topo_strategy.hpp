@@ -11,10 +11,13 @@
 #include <nano/node/bootstrap/topo_skip_policy.hpp>
 #include <nano/secure/fwd.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 
 namespace nano::bootstrap
 {
@@ -44,6 +47,8 @@ public:
 	// Response/conclusion hooks
 	bool process (nano::messages::asc_pull_ack::topo_index_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
 	void timeout (async_tag const & tag);
 	void failure (async_tag const & tag);
 
@@ -55,10 +60,13 @@ private:
 	// Driver loops (one thread each) and their single-iteration bodies
 	void run_scan ();
 	void run_fetch ();
+	void run_bitcoin_header_sync ();
+	void run_bitcoin_evidence_promotion ();
 	void run_submit ();
 	void scan_one ();
 	void fetch_one ();
 	void submit_one ();
+	void promote_pending_bitcoin_evidence ();
 
 	// Route a retired page to its head class's pre-check pool (spearhead vs repair)
 	void post_precheck (topo_scan::page page);
@@ -76,7 +84,15 @@ private:
 
 	std::thread scan_thread;
 	std::thread fetch_thread;
+	std::thread bitcoin_header_sync_thread;
+	std::thread bitcoin_evidence_promotion_thread;
 	std::thread submit_thread;
+
+	// Claim-link hashes that should be looked up as Bitcoin evidence rather than Nano blocks
+	std::deque<nano::block_hash> peer_evidence_requests;
+	std::unordered_set<nano::block_hash> peer_evidence_requested;
+	std::atomic<bool> bitcoin_header_sync_requested{ false };
+	std::atomic<bool> bitcoin_evidence_promotion_requested{ false };
 
 	// Pre-check ledger reads run here, off the message thread
 	nano::thread_pool spearhead_workers;

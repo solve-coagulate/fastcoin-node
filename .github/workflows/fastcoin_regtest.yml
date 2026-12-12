@@ -28,7 +28,7 @@ jobs:
           cmake -S . -B build/node -G Ninja -DCMAKE_BUILD_TYPE=Release -DNANO_GUI=OFF -DNANO_TEST=OFF
           cmake --build build/node --target nano_node --parallel 4
 
-      - name: Set up the pinned Electrum verifier
+      - name: Set up Electrum Python helpers for the regtest harness
         run: |
           git clone --no-checkout https://github.com/spesmilo/electrum.git upstream/electrum
           git -C upstream/electrum checkout --detach 39cab571526b8304864c18e0e7d7fe034054a0ab
@@ -50,7 +50,6 @@ jobs:
       - name: Verify claim maturity, cementing, and replay
         run: |
           export PATH="$PWD/build/dependencies/bitcoin-29.0/bin:$PWD/build/dependencies/electrs/bin:$PATH"
-          build/dependencies/electrum-venv/bin/python tools/test_fastcoin_electrum_verifier.py
           build/dependencies/electrum-venv/bin/python systest/fastcoin_claim_regtest.py build/node/nano_node
 
       - uses: actions/upload-artifact@v4

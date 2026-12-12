@@ -79,6 +79,33 @@ nano::messages::asc_pull_req build_message (query_descriptor const & query, nano
 			message.update_header ();
 			return message;
 		}
+
+		nano::messages::asc_pull_req operator() (bitcoin_evidence_query const & query) const
+		{
+			nano::messages::asc_pull_req message{ network_constants };
+			message.id = id;
+			message.type = nano::messages::asc_pull_type::blocks_random;
+			nano::messages::asc_pull_req::blocks_random_payload payload;
+			payload.hashes.push_back (query.txid);
+			message.payload = payload;
+			message.update_header ();
+			return message;
+		}
+
+		nano::messages::asc_pull_req operator() (bitcoin_headers_query const & query) const
+		{
+			nano::messages::asc_pull_req message{ network_constants };
+			message.id = id;
+			message.type = nano::messages::asc_pull_type::bitcoin_headers;
+			nano::messages::asc_pull_req::bitcoin_headers_payload payload;
+			payload.bitcoin_genesis = query.bitcoin_genesis;
+			payload.count = query.count;
+			for (auto const & point : query.locator)
+				payload.locator.push_back ({ point.height, point.hash });
+			message.payload = std::move (payload);
+			message.update_header ();
+			return message;
+		}
 	};
 	return std::visit (builder{ network_constants, id }, query);
 }
@@ -109,6 +136,14 @@ query_keys index_keys (query_descriptor const & query)
 			// Random fetch carries many hashes; tracked by id only
 			return { nano::account{ 0 }, nano::block_hash{ 0 } };
 		}
+		query_keys operator() (bitcoin_evidence_query const & query) const
+		{
+			return { nano::account{ 0 }, query.txid };
+		}
+		query_keys operator() (bitcoin_headers_query const &) const
+		{
+			return { nano::account{ 0 }, nano::block_hash{ 0 } };
+		}
 	};
 	return std::visit (extractor{}, query);
 }
@@ -136,6 +171,14 @@ query_type to_query_type (query_descriptor const & query)
 		query_type operator() (blocks_random_query const &) const
 		{
 			return query_type::blocks_random;
+		}
+		query_type operator() (bitcoin_evidence_query const &) const
+		{
+			return query_type::bitcoin_evidence;
+		}
+		query_type operator() (bitcoin_headers_query const &) const
+		{
+			return query_type::bitcoin_headers;
 		}
 	};
 	return std::visit (visitor{}, query);

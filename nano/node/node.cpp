@@ -32,6 +32,7 @@
 #include <nano/node/endpoint.hpp>
 #include <nano/node/epoch_upgrader.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/fork_cache.hpp>
 #include <nano/node/ledger_notifications.hpp>
 #include <nano/node/local_block_broadcaster.hpp>
@@ -209,7 +210,11 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	store_impl{ nano::make_store (logger, stats, application_path_a, network_params.ledger, flags.read_only, true, config) },
 	store{ *store_impl },
 	fastcoin_bitcoin_service_impl{ config.fastcoin_bitcoin_enabled
-		? std::make_shared<nano::fastcoin::bitcoin_service> (config, logger)
+		? std::make_shared<nano::fastcoin::bitcoin_service> (config, logger, store)
+		: nullptr },
+	fastcoin_claim_verifier_impl{ config.fastcoin_bitcoin_enabled
+		? std::make_shared<nano::fastcoin::stored_bitcoin_claim_verifier> (store, config.fastcoin_bitcoin_network,
+		config.fastcoin_bitcoin_required_confirmations, fastcoin_bitcoin_service_impl)
 		: nullptr },
 	wallets_backend_impl{ std::make_unique<nano::wallet::lmdb::wallets_backend_lmdb> (application_path_a / "wallets.ldb", config.lmdb_config) },
 	wallets_backend{ *wallets_backend_impl },
@@ -222,7 +227,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	.enable_pruning = flags_a.enable_pruning,
 	.enable_topo_index = !flags_a.disable_topo_index,
 	.enable_extended_ledger_index = config.extended_ledger_index && !flags_a.inactive_node,
-	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier : std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_bitcoin_service_impl) }) },
+	.fastcoin_claim_verifier = config.fastcoin_claim_verifier ? config.fastcoin_claim_verifier : std::static_pointer_cast<nano::fastcoin::claim_verifier const> (fastcoin_claim_verifier_impl) }) },
 	ledger{ *ledger_impl },
 	observers_impl{ [&] {
 		validate_fastcoin_ledger_identity (network_params, config, store, ledger);
@@ -315,7 +320,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	backlog_scan{ *backlog_scan_impl },
 	backlog_impl{ std::make_unique<nano::bounded_backlog> (config, *this, ledger, ledger_notifications, bucketing, backlog_scan, block_processor, cementing_set, stats, logger) },
 	backlog{ *backlog_impl },
-	bootstrap_server_impl{ std::make_unique<nano::bootstrap_server> (config.bootstrap_server, store, ledger, network_params.network, stats) },
+	bootstrap_server_impl{ std::make_unique<nano::bootstrap_server> (config.bootstrap_server, store, ledger, network_params.network, nano::fastcoin::bitcoin_genesis (config.fastcoin_bitcoin_network), stats) },
 	bootstrap_server{ *bootstrap_server_impl },
 	bootstrap_impl{ std::make_unique<nano::bootstrap_service> (config, *this, ledger, ledger_notifications, block_processor, network, stats, logger) },
 	bootstrap{ *bootstrap_impl },
@@ -598,6 +603,27 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 			wallet_workers.post ([this, hash = block->hash (), destination = block->destination ()] () {
 				wallets.receive_confirmed (hash, destination);
 			});
+		}
+
+		// Drop a peer copy after this Fastcoin claim is cemented and the local
+		// verifier has persisted its trusted Bitcoin proof.
+		if (fastcoin_claim_verifier_impl && block->type () == nano::block_type::state)
+		{
+			auto const link = block->link_field ().value_or (0);
+			nano::bitcoin::hash_bytes txid{};
+			std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
+			auto const genesis = nano::fastcoin::bitcoin_genesis (config.fastcoin_bitcoin_network);
+			bool complete{};
+			{
+				auto transaction = store.tx_begin_read ();
+				complete = store.fastcoin_outpoint.has_claim (transaction, block->hash ())
+				&& store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid).has_value ();
+			}
+			if (complete)
+			{
+				auto write_transaction = store.tx_begin_write ();
+				store.fastcoin_pending_bitcoin_evidence.del (write_transaction, genesis, txid);
+			}
 		}
 	});
 }
@@ -1049,6 +1075,8 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 	{
 		caps.set (nano::node_capabilities::topo_index);
 	}
+	caps.set (nano::node_capabilities::bitcoin_evidence);
+	caps.set (nano::node_capabilities::bitcoin_headers);
 	return caps;
 }
 

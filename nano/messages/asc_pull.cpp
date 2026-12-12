@@ -5,6 +5,9 @@
 #include <nano/messages/asc_pull.hpp>
 #include <nano/messages/message_visitor.hpp>
 
+#include <limits>
+#include <stdexcept>
+
 namespace nano::messages
 {
 /*
@@ -100,6 +103,13 @@ void asc_pull_req::deserialize_payload (nano::stream & stream)
 			payload = pld;
 			break;
 		}
+		case asc_pull_type::bitcoin_headers:
+		{
+			bitcoin_headers_payload pld{};
+			pld.deserialize (stream);
+			payload = pld;
+			break;
+		}
 		default:
 			throw std::runtime_error ("Unknown asc_pull_type");
 	}
@@ -153,6 +163,10 @@ bool asc_pull_req::verify_consistency () const
 		void operator() (topo_index_payload) const
 		{
 			debug_assert (type == asc_pull_type::topo_index);
+		}
+		void operator() (bitcoin_headers_payload) const
+		{
+			debug_assert (type == asc_pull_type::bitcoin_headers);
 		}
 	};
 	std::visit (consistency_visitor{ type }, payload);
@@ -296,6 +310,54 @@ void asc_pull_req::topo_index_payload::operator() (nano::object_stream & obs) co
 	obs.write ("count", count);
 }
 
+void asc_pull_req::bitcoin_headers_payload::serialize (nano::stream & stream) const
+{
+	if (locator.size () > max_locators || count == 0 || count > max_headers)
+		throw std::runtime_error{ "invalid Bitcoin header sync request bounds" };
+	nano::write (stream, bitcoin_genesis);
+	nano::write (stream, static_cast<uint8_t> (locator.size ()));
+	uint32_t previous_height = std::numeric_limits<uint32_t>::max ();
+	for (auto const & point : locator)
+	{
+		if (point.height >= previous_height)
+			throw std::runtime_error{ "Bitcoin header locator heights must be descending" };
+		nano::write_big_endian (stream, point.height);
+		nano::write (stream, point.hash);
+		previous_height = point.height;
+	}
+	nano::write_big_endian (stream, count);
+}
+
+void asc_pull_req::bitcoin_headers_payload::deserialize (nano::stream & stream)
+{
+	nano::read (stream, bitcoin_genesis);
+	uint8_t locator_count{};
+	nano::read (stream, locator_count);
+	if (locator_count > max_locators)
+		throw std::runtime_error{ "too many Bitcoin header locators" };
+	locator.clear ();
+	uint32_t previous_height = std::numeric_limits<uint32_t>::max ();
+	for (uint8_t i = 0; i < locator_count; ++i)
+	{
+		bitcoin_header_locator point;
+		nano::read_big_endian (stream, point.height);
+		nano::read (stream, point.hash);
+		if (point.height >= previous_height)
+			throw std::runtime_error{ "Bitcoin header locator heights must be descending" };
+		previous_height = point.height;
+		locator.push_back (point);
+	}
+	nano::read_big_endian (stream, count);
+	if (count == 0 || count > max_headers)
+		throw std::runtime_error{ "invalid Bitcoin header request count" };
+}
+
+void asc_pull_req::bitcoin_headers_payload::operator() (nano::object_stream & obs) const
+{
+	obs.write ("locator_count", locator.size ());
+	obs.write ("count", count);
+}
+
 /*
  * asc_pull_ack
  */
@@ -384,6 +446,20 @@ void asc_pull_ack::deserialize_payload (nano::stream & stream)
 			payload = pld;
 			break;
 		}
+		case asc_pull_type::blocks_random_evidence:
+		{
+			blocks_random_evidence_payload pld{};
+			pld.deserialize (stream);
+			payload = std::move (pld);
+			break;
+		}
+		case asc_pull_type::bitcoin_headers:
+		{
+			bitcoin_headers_payload pld{};
+			pld.deserialize (stream);
+			payload = std::move (pld);
+			break;
+		}
 		case asc_pull_type::topo_index:
 		{
 			topo_index_payload pld{};
@@ -429,6 +505,10 @@ bool asc_pull_ack::verify_consistency () const
 		{
 			debug_assert (type == asc_pull_type::blocks || type == asc_pull_type::blocks_random);
 		}
+		void operator() (blocks_random_evidence_payload) const
+		{
+			debug_assert (type == asc_pull_type::blocks_random_evidence);
+		}
 		void operator() (account_info_payload) const
 		{
 			debug_assert (type == asc_pull_type::account_info);
@@ -441,9 +521,77 @@ bool asc_pull_ack::verify_consistency () const
 		{
 			debug_assert (type == asc_pull_type::topo_index);
 		}
+		void operator() (bitcoin_headers_payload) const
+		{
+			debug_assert (type == asc_pull_type::bitcoin_headers);
+		}
 	};
 	std::visit (consistency_visitor{ type }, payload);
 	return true; // Just for convenience of calling from asserts
+}
+
+void nano::messages::asc_pull_ack::blocks_random_evidence_payload::serialize (nano::stream & stream) const
+{
+	if (blocks.size () > blocks_payload::max_blocks || evidence_records.size () > max_evidence_records)
+	{
+		throw std::runtime_error{ "too many items in blocks_random evidence response" };
+	}
+	std::size_t payload_size = 1; // Terminator
+	for (auto const & block : blocks)
+	{
+		if (!block)
+			throw std::runtime_error{ "null block in blocks_random evidence response" };
+		payload_size += nano::block::size (block->type ()) + sizeof (nano::block_type);
+		if (payload_size > std::numeric_limits<uint16_t>::max ())
+			throw std::runtime_error{ "blocks_random evidence response exceeds message size limit" };
+		nano::serialize_block (stream, *block);
+	}
+	for (auto const & record : evidence_records)
+	{
+		if (record.empty () || record.size () > max_evidence_record_size)
+			throw std::runtime_error{ "invalid evidence record size in blocks_random response" };
+		payload_size += 1 + sizeof (uint32_t) + record.size ();
+		if (payload_size > std::numeric_limits<uint16_t>::max ())
+			throw std::runtime_error{ "blocks_random evidence response exceeds message size limit" };
+		nano::write (stream, evidence_tag);
+		nano::write_big_endian (stream, static_cast<uint32_t> (record.size ()));
+		nano::write (stream, record);
+	}
+	nano::write (stream, nano::block_type::not_a_block);
+}
+
+void nano::messages::asc_pull_ack::blocks_random_evidence_payload::deserialize (nano::stream & stream)
+{
+	while (true)
+	{
+		uint8_t item_tag{};
+		nano::read (stream, item_tag);
+		if (item_tag == static_cast<uint8_t> (nano::block_type::not_a_block))
+			break;
+		if (item_tag == evidence_tag)
+		{
+			uint32_t size{};
+			nano::read_big_endian (stream, size);
+			if (size == 0 || size > max_evidence_record_size || evidence_records.size () >= max_evidence_records)
+				throw std::runtime_error{ "invalid evidence record size in blocks_random response" };
+			std::vector<uint8_t> record;
+			nano::read (stream, record, size);
+			evidence_records.push_back (std::move (record));
+			continue;
+		}
+
+		auto const block_type = static_cast<nano::block_type> (item_tag);
+		auto block = nano::deserialize_block (stream, block_type);
+		if (!block || blocks.size () >= blocks_payload::max_blocks)
+			throw std::runtime_error{ "invalid block item in blocks_random evidence response" };
+		blocks.push_back (std::move (block));
+	}
+}
+
+void nano::messages::asc_pull_ack::blocks_random_evidence_payload::operator() (nano::object_stream & obs) const
+{
+	obs.write_range ("blocks", blocks);
+	obs.write ("bitcoin_evidence_records", evidence_records.size ());
 }
 
 void asc_pull_ack::operator() (nano::object_stream & obs) const
@@ -611,5 +759,46 @@ void asc_pull_ack::topo_index_payload::operator() (nano::object_stream & obs) co
 		obs.write ("topo_height", entry.topo_height);
 		obs.write ("hash", entry.hash);
 	});
+}
+
+void asc_pull_ack::bitcoin_headers_payload::serialize (nano::stream & stream) const
+{
+	if (headers.size () > max_headers || (headers.empty () ? start_height > tip_height + uint64_t{ 1 } : start_height + headers.size () - 1 > tip_height))
+		throw std::runtime_error{ "invalid Bitcoin header response bounds" };
+	nano::write (stream, bitcoin_genesis);
+	nano::write_big_endian (stream, start_height);
+	nano::write (stream, base_hash);
+	nano::write_big_endian (stream, tip_height);
+	nano::write (stream, tip_hash);
+	nano::write_big_endian (stream, static_cast<uint16_t> (headers.size ()));
+	for (auto const & header : headers)
+		nano::write (stream, header);
+}
+
+void asc_pull_ack::bitcoin_headers_payload::deserialize (nano::stream & stream)
+{
+	nano::read (stream, bitcoin_genesis);
+	nano::read_big_endian (stream, start_height);
+	nano::read (stream, base_hash);
+	nano::read_big_endian (stream, tip_height);
+	nano::read (stream, tip_hash);
+	uint16_t count{};
+	nano::read_big_endian (stream, count);
+	if (count > max_headers || (count == 0 ? start_height > tip_height + uint64_t{ 1 } : start_height + count - 1 > tip_height))
+		throw std::runtime_error{ "invalid Bitcoin header response count" };
+	headers.clear ();
+	for (uint16_t i = 0; i < count; ++i)
+	{
+		std::array<uint8_t, 80> header{};
+		nano::read (stream, header);
+		headers.push_back (header);
+	}
+}
+
+void asc_pull_ack::bitcoin_headers_payload::operator() (nano::object_stream & obs) const
+{
+	obs.write ("start_height", start_height);
+	obs.write ("tip_height", tip_height);
+	obs.write ("header_count", headers.size ());
 }
 }

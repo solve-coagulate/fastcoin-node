@@ -13,6 +13,10 @@ add_library(
   ledger/confirmation_height.cpp
   ledger/fastcoin_outpoint.hpp
   ledger/fastcoin_outpoint.cpp
+  ledger/fastcoin_bitcoin_evidence.hpp
+  ledger/fastcoin_bitcoin_evidence.cpp
+  ledger/fastcoin_bitcoin_header.hpp
+  ledger/fastcoin_bitcoin_header.cpp
   ledger/extended/account_block_by_height.hpp
   ledger/extended/account_block_by_height.cpp
   ledger/extended/account_delegator_by_weight.hpp

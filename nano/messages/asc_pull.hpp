@@ -2,13 +2,16 @@
 
 #include <nano/lib/numbers.hpp>
 #include <nano/messages/message.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/secure/common.hpp>
 
 #include <cstdint>
+#include <array>
 #include <deque>
 #include <memory>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace nano::messages
 {
@@ -23,6 +26,8 @@ enum class asc_pull_type : uint8_t
 	frontiers = 0x3,
 	blocks_random = 0x4,
 	topo_index = 0x5,
+	blocks_random_evidence = 0x6, // Response only; requires the bitcoin_evidence node capability
+	bitcoin_headers = 0x7, // Requires the bitcoin_headers node capability
 };
 
 /**
@@ -131,7 +136,27 @@ public: // Payload definitions
 		void operator() (nano::object_stream &) const;
 	};
 
-	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload>;
+	struct bitcoin_header_locator
+	{
+		uint32_t height{};
+		nano::bitcoin::hash_bytes hash{};
+	};
+
+	struct bitcoin_headers_payload
+	{
+		constexpr static std::size_t max_locators = 32;
+		constexpr static uint16_t max_headers = 700;
+
+		void serialize (nano::stream &) const;
+		void deserialize (nano::stream &);
+		void operator() (nano::object_stream &) const;
+
+		nano::bitcoin::hash_bytes bitcoin_genesis{};
+		std::deque<bitcoin_header_locator> locator;
+		uint16_t count{ max_headers };
+	};
+
+	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload, bitcoin_headers_payload>;
 
 public: // Payload
 	asc_pull_type type{ asc_pull_type::invalid };
@@ -196,6 +221,20 @@ public: // Payload definitions
 		void operator() (nano::object_stream &) const;
 	};
 
+	struct blocks_random_evidence_payload
+	{
+		constexpr static uint8_t evidence_tag = 0x08;
+		constexpr static std::size_t max_evidence_records = 128;
+		constexpr static std::size_t max_evidence_record_size = 60 * 1024;
+
+		void serialize (nano::stream &) const;
+		void deserialize (nano::stream &);
+		void operator() (nano::object_stream &) const;
+
+		std::deque<std::shared_ptr<nano::block>> blocks;
+		std::deque<std::vector<uint8_t>> evidence_records;
+	};
+
 	struct account_info_payload
 	{
 		void serialize (nano::stream &) const;
@@ -248,9 +287,25 @@ public: // Payload definitions
 		void operator() (nano::object_stream &) const;
 	};
 
+	struct bitcoin_headers_payload
+	{
+		constexpr static std::size_t max_headers = asc_pull_req::bitcoin_headers_payload::max_headers;
+
+		void serialize (nano::stream &) const;
+		void deserialize (nano::stream &);
+		void operator() (nano::object_stream &) const;
+
+		nano::bitcoin::hash_bytes bitcoin_genesis{};
+		uint32_t start_height{};
+		nano::bitcoin::hash_bytes base_hash{};
+		uint32_t tip_height{};
+		nano::bitcoin::hash_bytes tip_hash{};
+		std::deque<std::array<uint8_t, 80>> headers;
+	};
+
 	// Note: blocks_random response reuses blocks_payload
 
-	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, topo_index_payload>;
+	using payload_variant = std::variant<empty_payload, blocks_payload, blocks_random_evidence_payload, bitcoin_headers_payload, account_info_payload, frontiers_payload, topo_index_payload>;
 
 public: // Payload
 	asc_pull_type type{ asc_pull_type::invalid };

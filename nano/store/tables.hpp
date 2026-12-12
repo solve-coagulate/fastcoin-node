@@ -31,6 +31,10 @@ enum class table
 	receive_block_by_send_block,
 	fastcoin_outpoints,
 	fastcoin_claim_index,
+	fastcoin_bitcoin_evidence,
+	fastcoin_pending_bitcoin_evidence,
+	fastcoin_bitcoin_headers,
+	fastcoin_bitcoin_header_chain,
 };
 
 std::string_view to_string (table);

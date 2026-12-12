@@ -425,10 +425,53 @@ void ledger_store::upgrade_v27_to_v32 ()
 	{
 		auto transaction = backend.tx_begin_write ();
 		release_assert (backend.get_version (transaction) == 27, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
-		backend.set_version (transaction, version_current);
+		backend.set_version (transaction, 32);
 	}
 	backend.close ();
 
 	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v27 to v32 completed");
+}
+
+void ledger_store::upgrade_v32_to_v33 ()
+{
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v32 to v33...");
+	backend.open (schema_current, nano::store::open_mode::read_write);
+	backend.create_table (nano::store::table::fastcoin_bitcoin_evidence);
+	{
+		auto transaction = backend.tx_begin_write ();
+		release_assert (backend.get_version (transaction) == 32, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
+		backend.set_version (transaction, 33);
+	}
+	backend.close ();
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v32 to v33 completed");
+}
+
+void ledger_store::upgrade_v33_to_v34 ()
+{
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v33 to v34...");
+	backend.open (schema_current, nano::store::open_mode::read_write);
+	backend.create_table (nano::store::table::fastcoin_pending_bitcoin_evidence);
+	{
+		auto transaction = backend.tx_begin_write ();
+		release_assert (backend.get_version (transaction) == 33, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
+		backend.set_version (transaction, version_current);
+	}
+	backend.close ();
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v33 to v34 completed");
+}
+
+void ledger_store::upgrade_v34_to_v35 ()
+{
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v34 to v35...");
+	backend.open (schema_current, nano::store::open_mode::read_write);
+	backend.create_table (nano::store::table::fastcoin_bitcoin_headers);
+	backend.create_table (nano::store::table::fastcoin_bitcoin_header_chain);
+	{
+		auto transaction = backend.tx_begin_write ();
+		release_assert (backend.get_version (transaction) == 34, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
+		backend.set_version (transaction, version_current);
+	}
+	backend.close ();
+	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v34 to v35 completed");
 }
 }

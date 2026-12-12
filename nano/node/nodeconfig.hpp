@@ -46,16 +46,14 @@ public:
 
 public:
 	nano::network_params network_params;
-	// Runtime-only adapter for the operator's local Bitcoin verifier. The node
-	// trusts its Bitcoin verdict; no Bitcoin headers or proofs are checked here.
+	// Runtime-only verifier override used by tests and embedding applications.
 	std::shared_ptr<nano::fastcoin::claim_verifier const> fastcoin_claim_verifier;
-	// Bitcoin verification is opt-in and requires the configured local verifier.
+	// Enables Bitcoin claims and peer evidence exchange. SPV data sources are optional.
 	bool fastcoin_bitcoin_enabled{ false };
 	std::string fastcoin_bitcoin_network{ "regtest" };
 	std::string fastcoin_bitcoin_network_id{ "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" };
-	std::string fastcoin_bitcoin_verifier_host{ "127.0.0.1" };
-	std::string fastcoin_bitcoin_verifier_port{ "8760" };
-	uint32_t fastcoin_bitcoin_verifier_timeout_ms{ 10'000 };
+	std::vector<std::string> fastcoin_bitcoin_spv_servers;
+	uint32_t fastcoin_bitcoin_spv_timeout_ms{ 10'000 };
 	uint32_t fastcoin_bitcoin_sync_interval_seconds{ 30 };
 	uint32_t fastcoin_bitcoin_required_confirmations{ 1'008 };
 

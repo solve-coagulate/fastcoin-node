@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Fastcoin Testnet4 node and its verifier in the foreground."""
+"""Run a Fastcoin Testnet4 node in the foreground."""
 
 import argparse
 from pathlib import Path
@@ -22,11 +22,9 @@ def main():
 
     data = ROOT / "build" / "fastcoin-test"
     commands = [
-        ("verifier", ["sh", ROOT / "tools/run_fastcoin_electrum_verifier.sh",
-                      "--network", "testnet4", "--port", "8761",
-                      "--data-dir", data / "electrum"]),
         ("node", [node, "--daemon", "--network", "fastcoin-test",
-                  "--data_path", data / "node"]),
+                  "--data_path", data / "node", "--enable_rpc",
+                  "--config", "node.enable_upnp=false"]),
     ]
     stopped = False
 

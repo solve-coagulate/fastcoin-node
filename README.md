@@ -4,91 +4,88 @@ Fastcoin is a peer-to-peer currency built on Nano-style account chains and repre
 
 **Under development.** Start with Testnet4 and test coins. Bitcoin burns are irreversible, and settlement on a public Fastcoin network still needs validation.
 
-## Choose a network
+## Bitcoin claim evidence
 
-For wallet use, choose `fastcoin-test` for the public testnet or `fastcoin` for mainnet. `fastcoin-dev` is for development and automated tests.
+Fastcoin nodes can obtain Bitcoin headers, transactions, and Merkle proofs from optional Electrum SPV providers or from Fastcoin peers. Providers supply untrusted data; each node checks the header chain, proof of work, transaction ID, Merkle inclusion, maturity, burn outputs, and consumed outpoints locally. A node can run without a direct Bitcoin provider and receive relevant evidence from peers. Wallet deposit scanning is not part of the node.
 
-The Fastcoin profile selects the **Fastcoin peer network**. Its Bitcoin setting selects the **chain that the verifier checks for deposits**. A `fastcoin-dev` node can verify Testnet4 deposits and still belongs to a separate Fastcoin network from `fastcoin-test`.
+Configure one or more Electrum TCP endpoints in `config-node.toml` when direct data access is useful:
 
-| Profile | Use it for | Bitcoin chain and maturity | Default ports (P2P / RPC / IPC / WebSocket) |
-| --- | --- | --- | --- |
-| `fastcoin-test` | Shared testnet and wallet trials with test coins | Bitcoin Testnet4, 6 confirmations | 28075 / 28076 / 28077 / 28078 |
-| `fastcoin-dev` | Developer fixtures, unit and integration tests, and private development networks | Verification is off by default. Configure regtest or Testnet4 and choose a threshold. The example below uses 6 confirmations. | 44100 / 45100 / 46100 / 47100 |
-| `fastcoin` | Fastcoin mainnet, including operating a node that tracks mainnet | Bitcoin mainnet; confirmation depth is a per-node setting (default 1,008) | 18075 / 18076 / 18077 / 18078 |
+```toml
+[node]
+fastcoin_bitcoin_spv_servers = ["electrum.example:50001"]
+```
 
-Mainnet and community Testnet enable Bitcoin claim verification by default using their own loopback verifier. The node stays online if the verifier is unavailable or syncing, and defers new Bitcoin claims until it can verify them. Dev requires explicit opt-in.
+Leave the array empty for peer-only operation. See [Bitcoin SPV provider setup](docs/bitcoin-spv-providers.md) for details.
 
-Testnet and dev use inexpensive proof of work. Mainnet uses production work thresholds. The three profiles have separate peer networks, balances, and representative votes. Peers must use the same profile and Fastcoin network ID. Give each instance its own data directory. The headless node also supports inherited Nano profiles, so pass `--network` explicitly.
+## Quick start: build and run Testnet4
 
-Switching profiles leaves balances and account history on the original Fastcoin ledger. Reusing an account on `fastcoin-test` lets its owner claim qualifying Testnet4 deposits that are still unclaimed on that ledger, including deposits previously claimed on a separate dev ledger.
+These steps build and run the headless node in the foreground. Press **Ctrl+C** to stop it. Its data stays under `build/fastcoin-test/` between runs.
 
-## Build from source
-
-Install Git, CMake, and a C++20 toolchain. The headless node does not require Qt. For the verifier, install Python 3.10 or newer with virtual environment support and follow the [verifier setup](docs/verifier.md).
-
-On Ubuntu 24.04, a headless build can start with:
+Install build tools. On Ubuntu 24.04:
 
 ```sh
 sudo apt update
-sudo apt install git cmake build-essential zlib1g-dev libbz2-dev curl python3 python3-venv libsecp256k1-dev
+sudo apt install -y git cmake build-essential zlib1g-dev libbz2-dev curl python3 python3-venv libsecp256k1-dev
 ```
 
-On macOS, use the Xcode Command Line Tools and install CMake separately. For the desktop wallet, install the Qt 5 development libraries (`qtbase5-dev` on Ubuntu). Set `CMAKE_PREFIX_PATH` to the Qt 5 installation prefix at configure time if CMake cannot find it.
+On macOS, install the Xcode Command Line Tools and Homebrew packages:
 
-Clone the repository with its pinned dependencies and build:
+```sh
+xcode-select --install
+brew install cmake python@3.12 libsecp256k1
+```
+
+Clone the repository and build the headless node:
 
 ```sh
 git clone --recurse-submodules https://github.com/solve-coagulate/fastcoin-node.git
 cd fastcoin-node
 cmake -S . -B build/node -DCMAKE_BUILD_TYPE=Release -DNANO_GUI=OFF -DNANO_TEST=OFF
 cmake --build build/node --target nano_node --parallel
-build/node/nano_node --network fastcoin-test --version
 ```
 
-For an existing checkout, run `git submodule update --init --recursive` after switching revisions. The examples below run the resulting binary directly from the checkout.
+Configure an Electrum provider only if this node should fetch Bitcoin data directly. A peer-only node needs no extra software.
 
-## Build and run a Testnet4 node
-
-Run the [verifier setup](docs/verifier.md) first. Start the Testnet4 verifier in one terminal from the checkout:
+Start the Testnet4 node:
 
 ```sh
-sh tools/run_fastcoin_electrum_verifier.sh --network testnet4 --port 8761 \
-  --data-dir build/fastcoin-test/electrum
+python3 tools/run_fastcoin_testnet.py build/node/nano_node
 ```
 
-Start the node in a second terminal:
+In another terminal, check node and peer status:
 
 ```sh
-build/node/nano_node --daemon --network fastcoin-test \
-  --data_path "$PWD/build/fastcoin-test/node" --enable_rpc \
-  --config node.enable_upnp=false
-```
-
-Check the Bitcoin verifier and query the node's local RPC:
-
-```sh
-curl -fsS http://127.0.0.1:8761/v1/status
 curl --noproxy '*' -fsS 'http://[::1]:28076/' \
   -H 'Content-Type: application/json' -d '{"action":"version"}'
+curl --noproxy '*' -fsS 'http://[::1]:28076/' \
+  -H 'Content-Type: application/json' -d '{"action":"peers"}'
 ```
 
-The RPC reports `network: "fastcoin-test"`, `bitcoin_network: "testnet4"`, and whether the verifier is ready. Electrum may take time to sync before the node can admit Bitcoin claims. Use the `peers` RPC to check Fastcoin connections. Bitcoin verifier sync and Fastcoin peering are separate.
+`version` reports the selected Fastcoin network and Bitcoin claim settings. New claims wait until validated Bitcoin evidence arrives from a provider or a peer. On macOS, run Fastcoin with one node I/O thread: set `NANO_IO_THREADS=1` when launching, or set `io_threads = 1` in the `[node]` section of `config-node.toml`. Apply this to GUI wallets as well as daemon nodes. This is the required macOS setting for this project because multi-threaded I/O has repeatedly crashed during local runs. The environment variable sets the default; an explicit `[node] io_threads` value in TOML takes precedence.
 
-The repository also includes a foreground launcher that runs both processes and stops them together. For this launcher, put the following settings in `build/fastcoin-test/node/config-node.toml`, merging them into any existing sections first:
+## Choose a network
 
-```toml
-[node]
-enable_upnp = false
+For wallet use, choose `fastcoin-test` for the public testnet or `fastcoin` for mainnet. `fastcoin-dev` is for development and automated tests.
 
-[rpc]
-enable = true
-```
+The Fastcoin profile selects the **Fastcoin peer network**. Its Bitcoin setting selects the **Bitcoin chain checked by the node**. A `fastcoin-dev` node can verify Testnet4 deposits and still belongs to a separate Fastcoin network from `fastcoin-test`.
 
-Then run `python3 tools/run_fastcoin_testnet.py build/node/nano_node`. Use either this launcher or the two-terminal commands. They use the same verifier port and data directories.
+| Profile | Use it for | Bitcoin chain and maturity | Default ports (P2P / RPC / IPC / WebSocket) |
+| --- | --- | --- | --- |
+| `fastcoin-test` | Shared testnet and wallet trials with test coins | Bitcoin Testnet4, 6 confirmations | 28075 / 28076 / 28077 / 28078 |
+| `fastcoin-dev` | Developer fixtures, unit and integration tests, and private development networks | Bitcoin claims are off by default. Configure regtest or Testnet4 and choose a threshold. | 44100 / 45100 / 46100 / 47100 |
+| `fastcoin` | Fastcoin mainnet, including operating a node that tracks mainnet | Bitcoin mainnet; confirmation depth is a per-node setting (default 1,008) | 18075 / 18076 / 18077 / 18078 |
+
+Mainnet and community Testnet enable Bitcoin claim rules by default. Dev requires explicit opt-in. Direct SPV providers are optional; without one, the node relies on peer evidence and defers claims until matching evidence arrives.
+
+Testnet and dev use inexpensive proof of work. Mainnet uses production work thresholds. The profiles have separate peer networks, balances, and representative votes. Peers must use the same profile and Fastcoin network ID. Give each instance its own data directory. Pass `--network` explicitly because the headless node also supports inherited Nano profiles.
+
+The Fastcoin Testnet identity is `0000000000000000000000000000000000000000000000000000000000000001`. This 32-byte chain identity is distinct from the `0x4654` P2P wire network ID (`FT`).
+
+Switching profiles leaves balances and account history on the original Fastcoin ledger. Reusing an account on `fastcoin-test` lets its owner claim qualifying Testnet4 deposits that are still unclaimed on that ledger, including deposits previously claimed on a separate dev ledger.
 
 ## Run a development node
 
-For private peering or RPC experiments, start a dev node with an empty seed list and no Bitcoin verifier:
+For private peering or RPC experiments, start a dev node with an empty seed list and no Bitcoin SPV provider:
 
 ```sh
 build/node/nano_node --daemon --network fastcoin-dev \
@@ -96,32 +93,30 @@ build/node/nano_node --daemon --network fastcoin-dev \
   --config node.enable_upnp=false 'node.preconfigured_peers=[]'
 ```
 
-This starts with an empty ledger in a fresh directory. To test issuance on this profile, configure a verifier too. For example, the following commands use Bitcoin Testnet4 and six confirmations on a separate verifier port. Run them in separate terminals:
+This starts with an empty ledger in a fresh directory. To test issuance on this profile, configure Bitcoin Testnet4, six confirmations, and an Electrum TCP provider in `config-node.toml`:
 
-```sh
-sh tools/run_fastcoin_electrum_verifier.sh --network testnet4 --port 8762 --maturity 6 \
-  --data-dir build/fastcoin-dev-testnet4/electrum
+```toml
+[node]
+fastcoin_bitcoin_enabled = true
+fastcoin_bitcoin_network = "testnet4"
+fastcoin_bitcoin_required_confirmations = 6
+fastcoin_bitcoin_spv_servers = ["electrum.example:50001"]
 ```
+
+Then start the node:
 
 ```sh
 build/node/nano_node --daemon --network fastcoin-dev \
   --data_path "$PWD/build/fastcoin-dev-testnet4/node" --enable_rpc \
   --config node.enable_upnp=false node.fastcoin_bitcoin_enabled=true \
-    'node.fastcoin_bitcoin_network="testnet4"' \
-    'node.fastcoin_bitcoin_verifier_port="8762"' \
     node.fastcoin_bitcoin_required_confirmations=6
 ```
 
-Stop the first dev example before starting the second on the same host, or assign different P2P and RPC ports. For Bitcoin regtest issuance, use a regtest verifier connected to your local Electrum-compatible regtest backend. Set the same confirmation threshold explicitly on both processes. A dev node inherits a fallback of 1,008 confirmations if you enable verification and omit `fastcoin_bitcoin_required_confirmations`.
+Stop the first dev example before starting the second on the same host, or assign different P2P and RPC ports. For Bitcoin regtest issuance, configure a local Electrum-compatible regtest backend as a provider. Set the same confirmation threshold explicitly on both processes. A dev node inherits a fallback of 1,008 confirmations if you enable Bitcoin claims and omit `fastcoin_bitcoin_required_confirmations`.
 
 ## Run a mainnet node
 
-Use separate directories for mainnet. Start the Bitcoin mainnet verifier and Fastcoin mainnet node in separate terminals:
-
-```sh
-sh tools/run_fastcoin_electrum_verifier.sh --network mainnet --port 8760 \
-  --data-dir build/fastcoin-mainnet/electrum
-```
+Use separate directories for mainnet. A direct Bitcoin provider is optional on mainnet:
 
 ```sh
 build/node/nano_node --daemon --network fastcoin \
@@ -129,7 +124,7 @@ build/node/nano_node --daemon --network fastcoin \
   --config node.enable_upnp=false
 ```
 
-Mainnet RPC uses port `18076` on loopback. The mainnet profile requires Bitcoin mainnet and the reserved all-zero Fastcoin network ID. `fastcoin_bitcoin_required_confirmations` is a per-node claim-admission setting; ledgers bind only their Fastcoin network ID and Bitcoin chain. Operators should coordinate the value they want nodes to enforce. Running the node and verifier does not require depositing Bitcoin.
+Mainnet RPC uses port `18076` on loopback. The mainnet profile requires Bitcoin mainnet and the reserved all-zero Fastcoin network ID. Configure an Electrum TCP provider in the node TOML if the node should fetch direct evidence. `fastcoin_bitcoin_required_confirmations` is a per-node claim-admission setting; ledgers bind only their Fastcoin network ID and Bitcoin chain. Operators should coordinate the value they want nodes to enforce. Running the node does not require depositing Bitcoin.
 
 ## Configure peers and ports
 
@@ -148,11 +143,13 @@ preconfigured_peers = []
 
 To seed several nodes on one host, you can use `"::1"` if a matching node listens on the profile's default port. Use separate data directories and give each listener a distinct port. Set `peering_port` in `[node]` for P2P and `port` at the top of `config-rpc.toml` for RPC. A node's custom P2P listener port does not change the port it uses to dial configured seeds. Nodes can also reconnect to saved peers after restart.
 
-For public peering, expose only the P2P port. Keep RPC and the verifier on loopback. RPC control, IPC, and WebSocket are optional. The port table lists their defaults for when they are enabled.
+For public peering, expose only the P2P port. Keep RPC on loopback. RPC control, IPC, and WebSocket are optional. The port table lists their defaults for when they are enabled.
 
 ## Qt desktop wallet
 
 The Qt wallet embeds a Fastcoin node. Build it with the Qt 5 development libraries:
+
+On Ubuntu, install them with `sudo apt install qtbase5-dev`. If CMake cannot find a custom Qt installation, set `CMAKE_PREFIX_PATH` to its Qt 5 prefix.
 
 ```sh
 cmake -S . -B build/qt-wallet -DCMAKE_BUILD_TYPE=Release -DNANO_GUI=ON -DNANO_TEST=OFF
@@ -161,11 +158,11 @@ build/qt-wallet/nano_wallet --network fastcoin-test \
   --data_path "$PWD/build/qt-testnet-data"
 ```
 
-The desktop wallet defaults to `fastcoin-test` without a network argument. Give it its own data directory and keep the matching verifier running. The standalone Testnet4 verifier above can serve the wallet on port `8761`. If the GUI and a standalone node need the same local P2P listener port, pass a different `node.peering_port` to the GUI via `--config`.
+The desktop wallet defaults to `fastcoin-test` without a network argument. Give it its own data directory. Configure direct SPV providers in the node TOML if the wallet node should fetch Bitcoin data itself; otherwise it can use peer evidence. If the GUI and a standalone node need the same local P2P listener port, pass a different `node.peering_port` to the GUI via `--config`.
 
-On Testnet4 and regtest, **Bitcoin deposits…** shows the selected account's burn address, deposits, and confirmation counts. Unlock the wallet and choose **Claim transaction** on a mature deposit. The claim includes all matching outputs in that Bitcoin transaction that the ledger has yet to consume. For a new account, choose a representative in **Settings** before claiming. History shows the credited FAST and the Bitcoin transaction ID. Qt claiming is currently available on test chains.
+The wallet shows and copies the selected account’s Bitcoin burn address. It does not scan Bitcoin wallet history or discover deposits. Exchanges can build and submit claims using known Bitcoin transaction IDs; node claim validation does not depend on wallet discovery.
 
-For a local unsigned macOS app bundle, build `nano_wallet`, `nano_node`, and `nano_rpc` in the GUI build, then run `cmake --install build/qt-wallet --prefix "$PWD/build/qt-install"`. The app includes the Qt runtime. The verifier runs separately.
+For a local unsigned macOS app bundle, build `nano_wallet`, `nano_node`, and `nano_rpc` in the GUI build, then run `cmake --install build/qt-wallet --prefix "$PWD/build/qt-install"`. The app includes the Qt runtime.
 
 ## Claim validation and upgrades
 

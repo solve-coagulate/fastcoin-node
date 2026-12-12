@@ -416,6 +416,10 @@ bool backend_rocksdb::count_is_exact (nano::store::table table) const
 		case nano::store::table::receive_block_by_send_block:
 		case nano::store::table::fastcoin_outpoints:
 		case nano::store::table::fastcoin_claim_index:
+		case nano::store::table::fastcoin_bitcoin_evidence:
+		case nano::store::table::fastcoin_pending_bitcoin_evidence:
+		case nano::store::table::fastcoin_bitcoin_headers:
+		case nano::store::table::fastcoin_bitcoin_header_chain:
 		case nano::store::table::vote:
 		case nano::store::table::rep_weights:
 		case nano::store::table::successor:

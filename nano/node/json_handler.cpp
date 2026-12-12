@@ -4723,7 +4723,9 @@ void nano::json_handler::version ()
 	{
 		response_l.put ("bitcoin_network", node.config.fastcoin_bitcoin_network);
 		response_l.put ("maturity_confirmations", node.config.fastcoin_bitcoin_required_confirmations);
-		response_l.put ("bitcoin_verifier_ready", node.fastcoin_bitcoin_service_impl && node.fastcoin_bitcoin_service_impl->is_synchronized () ? "1" : "0");
+		response_l.put ("bitcoin_spv_source_ready", node.fastcoin_bitcoin_service_impl && node.fastcoin_bitcoin_service_impl->is_synchronized () ? "1" : "0");
+		auto const bitcoin_header_height = node.fastcoin_bitcoin_service_impl ? node.fastcoin_bitcoin_service_impl->bitcoin_header_height () : std::nullopt;
+		response_l.put ("bitcoin_header_height", bitcoin_header_height ? std::to_string (*bitcoin_header_height) : "unknown");
 		auto const wallet_ids = node.wallets.wallet_ids ();
 		if (!wallet_ids.empty ())
 		{

@@ -1,0 +1,391 @@
+// Copyright (c) 2026 Fastcoin contributors
+// Distributed under the BSD 3-Clause License. See the LICENSE file.
+#include <nano/lib/files.hpp>
+#include <nano/lib/blocks.hpp>
+#include <nano/lib/keypair.hpp>
+#include <nano/lib/stats.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
+#include <nano/node/block_processor.hpp>
+#include <nano/node/network.hpp>
+#include <nano/node/node.hpp>
+#include <nano/node/nodeconfig.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
+#include <nano/store/ledger_store.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/secure/ledger.hpp>
+#include <nano/secure/ledger_set_any.hpp>
+#include <nano/secure/fastcoin_amount.hpp>
+#include <nano/test_common/system.hpp>
+#include <nano/test_common/testutil.hpp>
+
+#include <boost/asio.hpp>
+#include <boost/property_tree/json_parser.hpp>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <sstream>
+#include <thread>
+
+using namespace std::chrono_literals;
+
+namespace
+{
+std::array<uint8_t, 80> regtest_genesis_raw ()
+{
+	std::array<uint8_t, 80> raw{};
+	raw[0] = 1;
+	nano::uint256_union merkle_root;
+	EXPECT_FALSE (merkle_root.decode_hex ("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"));
+	std::reverse_copy (merkle_root.bytes.begin (), merkle_root.bytes.end (), raw.begin () + 36);
+	uint32_t const time{ 1'296'688'602 };
+	uint32_t const bits{ 0x207fffff };
+	uint32_t const nonce{ 2 };
+	for (size_t i = 0; i < 4; ++i)
+	{
+		raw[68 + i] = static_cast<uint8_t> (time >> (i * 8));
+		raw[72 + i] = static_cast<uint8_t> (bits >> (i * 8));
+		raw[76 + i] = static_cast<uint8_t> (nonce >> (i * 8));
+	}
+	return raw;
+}
+
+std::string hex (std::span<uint8_t const> bytes)
+{
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string result;
+	for (auto byte : bytes)
+	{
+		result.push_back (digits[byte >> 4]);
+		result.push_back (digits[byte & 15]);
+	}
+	return result;
+}
+
+void write_le64 (std::vector<uint8_t> & destination, uint64_t value)
+{
+	for (size_t i = 0; i < 8; ++i)
+		destination.push_back (static_cast<uint8_t> (value >> (i * 8)));
+}
+
+std::vector<uint8_t> make_burn_transaction (nano::account const & account, uint64_t satoshis)
+{
+	std::vector<uint8_t> raw{ 2, 0, 0, 0, 1 };
+	raw.insert (raw.end (), 32, 0);
+	raw.insert (raw.end (), { 0xff, 0xff, 0xff, 0xff, 0, 0xff, 0xff, 0xff, 0xff, 1 });
+	write_le64 (raw, satoshis);
+	raw.push_back (34);
+	raw.push_back (0);
+	raw.push_back (32);
+	raw.insert (raw.end (), account.bytes.begin (), account.bytes.end ());
+	raw.insert (raw.end (), { 0, 0, 0, 0 });
+	return raw;
+}
+
+class electrum_fixture
+{
+public:
+	electrum_fixture () : acceptor{ io, { boost::asio::ip::make_address ("127.0.0.1"), 0 } }
+	{
+		acceptor.non_blocking (true);
+		worker = std::thread{ [this] { serve (); } };
+	}
+
+	~electrum_fixture ()
+	{
+		stopping = true;
+		boost::system::error_code ignored;
+		acceptor.cancel (ignored);
+		acceptor.close (ignored);
+		if (worker.joinable ())
+			worker.join ();
+	}
+
+	uint16_t port () const
+	{
+		return acceptor.local_endpoint ().port ();
+	}
+
+	uint32_t connection_count () const
+	{
+		return connections.load ();
+	}
+
+	void rethrow ()
+	{
+		if (worker.joinable ())
+			worker.join ();
+		if (error)
+			std::rethrow_exception (error);
+	}
+
+private:
+	static std::string read_line (boost::asio::ip::tcp::socket & socket, std::string & incoming)
+	{
+		auto const deadline = std::chrono::steady_clock::now () + 5s;
+		std::array<char, 4096> chunk{};
+		while (std::chrono::steady_clock::now () < deadline)
+		{
+			if (auto const newline = incoming.find ('\n'); newline != std::string::npos)
+			{
+				auto line = incoming.substr (0, newline);
+				incoming.erase (0, newline + 1);
+				return line;
+			}
+			boost::system::error_code ec;
+			auto const available = socket.available (ec);
+			if (ec)
+				throw boost::system::system_error{ ec };
+			if (available == 0)
+			{
+				std::this_thread::sleep_for (1ms);
+				continue;
+			}
+			auto const size = socket.read_some (boost::asio::buffer (chunk), ec);
+			if (ec)
+				throw boost::system::system_error{ ec };
+			incoming.append (chunk.data (), size);
+		}
+		throw std::runtime_error{ "timed out waiting for Electrum request on persistent connection" };
+	}
+
+	void serve ()
+	{
+		try
+		{
+			auto const raw = regtest_genesis_raw ();
+			auto const raw_hex = hex (raw);
+			boost::asio::ip::tcp::socket socket{ io };
+			boost::system::error_code accept_error;
+			auto const deadline = std::chrono::steady_clock::now () + 5s;
+			while (!stopping && std::chrono::steady_clock::now () < deadline)
+			{
+				acceptor.accept (socket, accept_error);
+				if (!accept_error)
+					break;
+				if (accept_error != boost::asio::error::would_block && accept_error != boost::asio::error::try_again)
+					throw boost::system::system_error{ accept_error };
+				std::this_thread::sleep_for (1ms);
+			}
+			if (stopping)
+				return;
+			if (accept_error)
+				throw std::runtime_error{ "timed out waiting for Electrum provider connection" };
+			++connections;
+			std::string incoming;
+			auto const version_request = read_line (socket, incoming);
+			if (version_request.find ("\"method\":\"server.version\"") == std::string::npos
+			|| version_request.find ("\"params\":[\"Fastcoin-Nano\",\"1.4\"]") == std::string::npos)
+				throw std::runtime_error{ "Electrum client did not send the required version handshake" };
+			std::istringstream version_stream{ version_request };
+			boost::property_tree::ptree version;
+			boost::property_tree::read_json (version_stream, version);
+			std::string const version_response{ "{\"id\":" + version.get<std::string> ("id") + ",\"result\":[\"test\",\"1.4\"]}\n" };
+			boost::asio::write (socket, boost::asio::buffer (version_response));
+			for (unsigned request_index = 0; request_index < 2; ++request_index)
+			{
+				auto const request_line = read_line (socket, incoming);
+				std::istringstream request_stream{ request_line };
+				boost::property_tree::ptree request;
+				boost::property_tree::read_json (request_stream, request);
+				auto const method = request.get<std::string> ("method");
+				auto const request_id = request.get<std::string> ("id");
+				std::string response;
+				if (method == "blockchain.headers.subscribe")
+				{
+					if (request_line.find ("\"params\":[]") == std::string::npos)
+						throw std::runtime_error{ "Electrum header subscription parameters were not an empty array" };
+					response = "{\"id\":" + request_id + ",\"result\":{\"height\":0,\"hex\":\"" + raw_hex + "\"}}\n";
+				}
+				else
+				{
+					if (method != "blockchain.block.headers" || request_line.find ("\"params\":[0,1]") == std::string::npos)
+						throw std::runtime_error{ "Electrum header batch request parameters were malformed" };
+					response = "{\"id\":" + request_id + ",\"result\":{\"count\":1,\"hex\":\"" + raw_hex + "\",\"max\":2016}}\n";
+				}
+				boost::asio::write (socket, boost::asio::buffer (response));
+			}
+		}
+		catch (...)
+		{
+			error = std::current_exception ();
+		}
+	}
+
+	boost::asio::io_context io;
+	boost::asio::ip::tcp::acceptor acceptor;
+	std::thread worker;
+	std::exception_ptr error;
+	std::atomic<bool> stopping{ false };
+	std::atomic<uint32_t> connections{};
+};
+}
+
+TEST (fastcoin_spv_sources, configured_provider_list_is_optional)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	EXPECT_TRUE (config.fastcoin_bitcoin_spv_servers.empty ());
+	EXPECT_TRUE (config.fastcoin_profile_error ().empty ());
+}
+
+TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
+{
+	electrum_fixture provider;
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	config.fastcoin_bitcoin_spv_servers = { "127.0.0.1:" + std::to_string (provider.port ()) };
+	config.fastcoin_bitcoin_required_confirmations = 6;
+	config.fastcoin_bitcoin_spv_timeout_ms = 1'000;
+	auto node = std::make_shared<nano::node> (nano::unique_path (), config, system.work, nano::node_flags{});
+	node->fastcoin_bitcoin_service_impl->synchronize_once ();
+	provider.rethrow ();
+	EXPECT_EQ (1, provider.connection_count ());
+	EXPECT_TRUE (node->fastcoin_bitcoin_service_impl->is_synchronized ());
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	auto transaction = node->store.tx_begin_read ();
+	auto const tip = node->store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
+	ASSERT_TRUE (tip);
+	EXPECT_EQ (0, tip->height);
+	EXPECT_EQ (genesis, tip->hash);
+}
+
+TEST (fastcoin_spv_sources, no_provider_leaves_claim_verification_to_peer_evidence)
+{
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	config.fastcoin_bitcoin_required_confirmations = 6;
+	auto node = system.add_node (config);
+	EXPECT_FALSE (node->fastcoin_bitcoin_service_impl->is_synchronized ());
+	auto const result = node->fastcoin_claim_verifier_impl->verify_state_claim (nano::account{ 1 }, nano::link{ nano::block_hash{ 123 } });
+	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, result.status);
+}
+
+TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)
+{
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	auto make_config = [&] {
+		nano::node_config config{ params };
+		config.peering_port = system.get_available_port ();
+		config.fastcoin_bitcoin_enabled = true;
+		config.fastcoin_bitcoin_network = "regtest";
+		config.fastcoin_bitcoin_required_confirmations = 1;
+		return config;
+	};
+	const auto genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	nano::keypair owner;
+	auto const raw_transaction = make_burn_transaction (owner.pub, 42);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw_transaction, txid, outputs));
+	auto source = system.make_disconnected_node (make_config (), nano::node_flags{});
+	nano::store::ledger::fastcoin_bitcoin_evidence peer_evidence;
+	{
+		auto transaction = source->store.tx_begin_write ();
+		auto raw = regtest_genesis_raw ();
+		auto hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
+		nano::store::ledger::fastcoin_bitcoin_header header{ genesis, hash, 0, raw };
+		ASSERT_EQ (nano::fastcoin::bitcoin_header_result::valid,
+		nano::fastcoin::validate_bitcoin_header (source->store, transaction, "regtest", genesis, header));
+		source->store.fastcoin_bitcoin_header.set_active (transaction, genesis, 0, hash);
+		source->store.fastcoin_bitcoin_header.set_tip (transaction, genesis, { hash, 0 });
+		// Cross the 700-header response limit and require a second peer request.
+		for (uint32_t height = 1; height <= 701; ++height)
+		{
+			raw[0] = 4; // regtest requires version 4 for non-genesis headers
+			std::fill (raw.begin () + 1, raw.begin () + 4, 0);
+			std::copy (hash.begin (), hash.end (), raw.begin () + 4);
+			if (height == 1)
+				std::copy (txid.begin (), txid.end (), raw.begin () + 36);
+			uint32_t const timestamp = 1'296'688'602 + height * 600;
+			for (size_t i = 0; i < 4; ++i)
+				raw[68 + i] = static_cast<uint8_t> (timestamp >> (i * 8));
+			bool added = false;
+			for (uint32_t nonce = 0; nonce < 1'000'000; ++nonce)
+			{
+				for (size_t i = 0; i < 4; ++i)
+					raw[76 + i] = static_cast<uint8_t> (nonce >> (i * 8));
+				hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
+				header = { genesis, hash, height, raw };
+				if (nano::fastcoin::validate_bitcoin_header (source->store, transaction, "regtest", genesis, header) == nano::fastcoin::bitcoin_header_result::valid)
+				{
+					source->store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
+					source->store.fastcoin_bitcoin_header.set_tip (transaction, genesis, { hash, height });
+					if (height == 1)
+					{
+						peer_evidence.bitcoin_genesis = genesis;
+						peer_evidence.txid = txid;
+						peer_evidence.raw_transaction = raw_transaction;
+						peer_evidence.inclusion_height = 1;
+						peer_evidence.inclusion_block_hash = hash;
+						source->store.fastcoin_bitcoin_evidence.put (transaction, peer_evidence);
+					}
+					added = true;
+					break;
+				}
+			}
+			ASSERT_TRUE (added) << "failed to mine regtest header at height " << height;
+		}
+	}
+	auto target = system.make_disconnected_node (make_config (), nano::node_flags{});
+	nano::store::ledger::fastcoin_bitcoin_evidence stale_evidence;
+	stale_evidence.bitcoin_genesis = genesis;
+	stale_evidence.txid.fill (0x77);
+	stale_evidence.raw_transaction = { 0x01 };
+	stale_evidence.inclusion_height = 1;
+	{
+		auto transaction = target->store.tx_begin_write ();
+		ASSERT_TRUE (target->store.fastcoin_pending_bitcoin_evidence.put_if_capacity (transaction, stale_evidence, 4));
+	}
+	ASSERT_TRUE (target->network.merge_peer (source->network.endpoint ()));
+
+	ASSERT_TIMELY (5s, source->network.size () == 1 && target->network.size () == 1);
+	ASSERT_TIMELY (10s, [&] {
+		auto transaction = target->store.tx_begin_read ();
+		auto const tip = target->store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
+		return tip && tip->height == 701
+		&& !target->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, stale_evidence.txid);
+	}());
+	{
+		auto transaction = target->store.tx_begin_read ();
+		auto const tip = target->store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
+		ASSERT_TRUE (tip);
+		EXPECT_EQ (701, tip->height);
+	}
+	EXPECT_FALSE (target->fastcoin_bitcoin_service_impl->is_synchronized ());
+	EXPECT_GE (target->stats.count (nano::stat::type::bootstrap_request, nano::stat::detail::bitcoin_headers), 2);
+
+	// Submit a claim only after peer header sync. Its evidence request exercises the
+	// reply path that persists and promotes a proof while the claim waits in unchecked.
+	nano::block_hash link_hash{};
+	std::reverse_copy (txid.begin (), txid.end (), link_hash.bytes.begin ());
+	auto const amount = *nano::fastcoin::amount_from_satoshis (42);
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
+	amount, nano::link{ link_hash }, owner.prv, owner.pub, system.work.generate (owner.pub).value ());
+	ASSERT_TRUE (target->block_processor.add (claim, nano::block_source::live));
+	ASSERT_TIMELY (10s, [&] {
+		auto store_transaction = target->store.tx_begin_read ();
+		auto ledger_transaction = target->ledger.tx_begin_read ();
+		return target->store.fastcoin_bitcoin_evidence.get (store_transaction, genesis, txid).has_value ()
+		&& !target->store.fastcoin_pending_bitcoin_evidence.get (store_transaction, genesis, txid)
+		&& target->ledger.any.block_exists (ledger_transaction, claim->hash ());
+	}());
+	{
+		auto store_transaction = target->store.tx_begin_read ();
+		auto ledger_transaction = target->ledger.tx_begin_read ();
+		EXPECT_EQ (amount, target->ledger.any.account_balance (ledger_transaction, owner.pub));
+		EXPECT_TRUE (target->store.fastcoin_bitcoin_evidence.get (store_transaction, genesis, txid));
+		EXPECT_FALSE (target->store.fastcoin_pending_bitcoin_evidence.get (store_transaction, genesis, txid));
+	}
+}

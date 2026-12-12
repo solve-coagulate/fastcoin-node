@@ -20,6 +20,8 @@ enum class query_type
 	frontiers,
 	blocks_random,
 	topo_index,
+	bitcoin_evidence,
+	bitcoin_headers,
 };
 
 enum class verify_result

@@ -1,29 +1,320 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
+#include <boost/asio.hpp>
 #include <nano/boost/beast/core.hpp>
-#include <nano/boost/beast/http.hpp>
 #include <nano/lib/assert.hpp>
 #include <nano/lib/logging.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/nodeconfig.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
+#include <nano/store/ledger_store.hpp>
+
 
 #include <boost/property_tree/json_parser.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
-#include <set>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <memory>
 
 namespace
 {
+constexpr uint32_t max_header_batch{ 700 };
+constexpr uint32_t max_header_batches_per_sync{ 100 };
+constexpr std::size_t max_parallel_claim_lookups{ 4 };
 using json_tree = boost::property_tree::ptree;
 namespace beast = boost::beast;
-namespace http = beast::http;
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
+
+json_tree parse_json (std::string const & text);
+
+struct electrum_endpoint
+{
+	std::string host;
+	std::string port;
+};
+
+electrum_endpoint parse_electrum_endpoint (std::string const & value)
+{
+	auto const separator = value.rfind (':');
+	if (separator == std::string::npos || separator == 0 || separator + 1 == value.size ())
+		throw std::runtime_error{ "Electrum endpoint must use host:port syntax" };
+	auto host = value.substr (0, separator);
+	if (host.starts_with ('[') && host.ends_with (']'))
+		host = host.substr (1, host.size () - 2);
+	if (host.find_first_of (" /\\") != std::string::npos || value.substr (separator + 1).find_first_not_of ("0123456789") != std::string::npos)
+		throw std::runtime_error{ "invalid Electrum endpoint" };
+	return { std::move (host), value.substr (separator + 1) };
+}
+
+std::string json_quote (std::string const & value)
+{
+	std::string result{"\""};
+	for (auto const character : value)
+	{
+		if (character == '"' || character == '\\')
+		{
+			result.push_back ('\\');
+			result.push_back (character);
+		}
+		else if (static_cast<unsigned char> (character) < 0x20)
+		{
+			static constexpr char digits[] = "0123456789abcdef";
+			result += "\\u00";
+			result.push_back (digits[(static_cast<unsigned char> (character) >> 4) & 0x0f]);
+			result.push_back (digits[static_cast<unsigned char> (character) & 0x0f]);
+		}
+		else
+		{
+			result.push_back (character);
+		}
+	}
+	result.push_back ('"');
+	return result;
+}
+
+std::string electrum_request (uint32_t id, std::string const & method, std::string const & params_json)
+{
+	return "{\"id\":" + std::to_string (id) + ",\"method\":" + json_quote (method) + ",\"params\":" + params_json + "}\n";
+}
+
+class electrum_client
+{
+public:
+	explicit electrum_client (electrum_endpoint endpoint_a) : endpoint{ std::move (endpoint_a) }, resolver{ io }, stream{ io }
+	{
+	}
+
+	json_tree call (std::string const & method, std::string const & params_json, uint32_t timeout_ms)
+	{
+		std::lock_guard guard{ mutex };
+		try
+		{
+			return call_once (method, params_json, timeout_ms);
+		}
+		catch (electrum_transport_error const &)
+		{
+			// A provider may have closed an idle persistent connection. Reconnect and
+			// retry this read-only request once before reporting the source unavailable.
+			close ();
+			return call_once (method, params_json, timeout_ms);
+		}
+	}
+
+private:
+	class electrum_transport_error : public std::runtime_error
+	{
+	public:
+		using std::runtime_error::runtime_error;
+	};
+
+	json_tree call_once (std::string const & method, std::string const & params_json, uint32_t timeout_ms)
+	{
+		io.restart ();
+		json_tree response_result;
+		bool has_result{};
+		bool timed_out{};
+		boost::system::error_code result_ec;
+		std::string stage{ "resolve" };
+		asio::steady_timer deadline{ io, std::chrono::milliseconds{ timeout_ms } };
+		auto finish = [&] (boost::system::error_code const & ec) {
+			result_ec = ec;
+			deadline.cancel ();
+			io.stop ();
+		};
+		deadline.async_wait ([&] (boost::system::error_code const & ec) {
+			if (!ec)
+			{
+				timed_out = true;
+				resolver.cancel ();
+				boost::system::error_code ignored;
+				stream.socket ().cancel (ignored);
+				stream.socket ().close (ignored);
+				connected = false;
+			}
+		});
+
+		std::function<void (uint32_t, std::function<void (json_tree)>)> read_reply;
+		read_reply = [&] (uint32_t expected_id, std::function<void (json_tree)> next) {
+			auto const newline = incoming.find ('\n');
+			if (newline == std::string::npos)
+			{
+				if (incoming.size () > 10U * 1024 * 1024)
+				{
+					finish (asio::error::message_size);
+					return;
+				}
+				stream.socket ().async_read_some (asio::buffer (read_chunk), [&, expected_id, next = std::move (next)] (boost::system::error_code const & ec, std::size_t size) mutable {
+					if (ec)
+					{
+						finish (ec);
+						return;
+					}
+					incoming.append (read_chunk.data (), size);
+					read_reply (expected_id, std::move (next));
+				});
+				return;
+			}
+			auto line = incoming.substr (0, newline);
+			incoming.erase (0, newline + 1);
+			if (!line.empty () && line.back () == '\r')
+				line.pop_back ();
+			if (line.empty ())
+			{
+				read_reply (expected_id, std::move (next));
+				return;
+			}
+			json_tree reply;
+			try
+			{
+				reply = parse_json (line);
+			}
+			catch (std::exception const & error)
+			{
+				throw std::runtime_error{ std::string{ "invalid Electrum reply JSON: " } + error.what () + " [" + line.substr (0, 240) + "]" };
+			}
+			auto const error = reply.get_child_optional ("error");
+			auto const error_value = error ? error->get_value<std::string> () : std::string{};
+			auto const response_id = reply.get_optional<uint32_t> ("id");
+			if (!response_id)
+			{
+				read_reply (expected_id, std::move (next));
+				return;
+			}
+			if (*response_id != expected_id)
+				throw std::runtime_error{ "Electrum reply ID mismatch (expected " + std::to_string (expected_id) + ", received " + std::to_string (*response_id) + ")" };
+			if (error && error_value != "null")
+				throw std::runtime_error{ "Electrum provider returned an error for " + method };
+			next (reply);
+		};
+
+		auto send_method = [&] {
+			stage = "method write";
+			auto const request_id = next_id++;
+			auto request = std::make_shared<std::string> (electrum_request (request_id, method, params_json));
+			asio::async_write (stream.socket (), asio::buffer (*request), [&, request, request_id] (boost::system::error_code const & ec, std::size_t) {
+				if (ec)
+				{
+					finish (ec);
+					return;
+				}
+				stage = "method response read";
+				read_reply (request_id, [&] (json_tree const & reply) {
+					response_result = reply.get_child ("result");
+					has_result = true;
+					finish ({});
+				});
+			});
+		};
+
+		auto start_method = [&] {
+			if (connected && stream.socket ().is_open ())
+			{
+				send_method ();
+				return;
+			}
+			resolver.async_resolve (endpoint.host, endpoint.port, [&] (boost::system::error_code const & ec, tcp::resolver::results_type results) {
+				if (ec)
+				{
+					finish (ec);
+					return;
+				}
+				stage = "connect";
+				stream.async_connect (results, [&] (boost::system::error_code const & connect_ec, tcp::endpoint const &) {
+					if (connect_ec)
+					{
+						finish (connect_ec);
+						return;
+					}
+					stage = "server.version write";
+					auto const version_id = next_id++;
+					auto version_request = std::make_shared<std::string> (electrum_request (version_id, "server.version", "[\"Fastcoin-Nano\",\"1.4\"]"));
+					asio::async_write (stream.socket (), asio::buffer (*version_request), [&, version_request, version_id] (boost::system::error_code const & write_ec, std::size_t) {
+						if (write_ec)
+						{
+							finish (write_ec);
+							return;
+						}
+						stage = "server.version read";
+						read_reply (version_id, [&] (json_tree const &) {
+							connected = true;
+							send_method ();
+						});
+					});
+				});
+			});
+		};
+
+		try
+		{
+			start_method ();
+			io.run ();
+		}
+		catch (...)
+		{
+			close ();
+			throw;
+		}
+		if (timed_out || result_ec)
+		{
+			close ();
+			if (timed_out)
+				throw electrum_transport_error{ "Electrum SPV provider request timed out" };
+			throw electrum_transport_error{ "Electrum " + stage + " failed: " + result_ec.message () };
+		}
+		if (!has_result)
+		{
+			close ();
+			throw std::runtime_error{ "Electrum method response did not contain a result" };
+		}
+		return response_result;
+	}
+
+	void close ()
+	{
+		boost::system::error_code ignored;
+		stream.socket ().cancel (ignored);
+		stream.socket ().close (ignored);
+		connected = false;
+		incoming.clear ();
+		next_id = 1;
+	}
+
+	electrum_endpoint endpoint;
+	asio::io_context io;
+	tcp::resolver resolver;
+	beast::tcp_stream stream;
+	std::array<char, 4096> read_chunk{};
+	std::string incoming;
+	uint32_t next_id{ 1 };
+	bool connected{};
+	std::mutex mutex;
+};
+
+json_tree electrum_call (std::string const & endpoint, std::string const & method, std::string const & params_json, uint32_t timeout_ms)
+{
+	thread_local std::map<std::string, std::unique_ptr<electrum_client>> clients;
+	auto & client = clients[endpoint];
+	if (!client)
+		client = std::make_unique<electrum_client> (parse_electrum_endpoint (endpoint));
+	return client->call (method, params_json, timeout_ms);
+}
+
+std::string electrum_string (json_tree const & result)
+{
+	return result.get_value<std::string> ();
+}
+
+uint32_t electrum_uint (json_tree const & result, char const * key)
+{
+	return result.get<uint32_t> (key);
+}
 
 std::optional<nano::bitcoin::hash_bytes> decode_display_hash (std::string const & hex)
 {
@@ -37,6 +328,38 @@ std::optional<nano::bitcoin::hash_bytes> decode_display_hash (std::string const 
 	return result;
 }
 
+std::optional<std::vector<uint8_t>> decode_hex_bytes (std::string const & hex, size_t max_bytes)
+{
+	if (hex.empty () || hex.size () % 2 != 0 || hex.size () / 2 > max_bytes)
+		return std::nullopt;
+	std::vector<uint8_t> result;
+	result.reserve (hex.size () / 2);
+	for (size_t i = 0; i < hex.size (); i += 2)
+	{
+		unsigned int byte{};
+		auto const [end, error] = std::from_chars (hex.data () + i, hex.data () + i + 2, byte, 16);
+		if (error != std::errc{} || end != hex.data () + i + 2 || byte > 0xff)
+			return std::nullopt;
+		result.push_back (static_cast<uint8_t> (byte));
+	}
+	return result;
+}
+
+template <typename Range>
+std::string encode_hex (Range const & bytes)
+{
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string result;
+	result.reserve (bytes.size () * 2);
+	for (auto byte : bytes)
+	{
+		result.push_back (digits[byte >> 4]);
+		result.push_back (digits[byte & 0x0f]);
+	}
+	return result;
+}
+
+
 json_tree parse_json (std::string const & text)
 {
 	std::istringstream input{ text };
@@ -45,31 +368,6 @@ json_tree parse_json (std::string const & text)
 	return result;
 }
 
-std::string read_revision (json_tree const & response)
-{
-	auto revision = response.get<std::string> ("view_revision");
-	if (revision.empty () || revision.size () > 100
-	|| !std::all_of (revision.begin (), revision.end (), [] (char character) {
-		   return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || character == '-' || character == ':';
-	   }))
-	{
-		throw std::runtime_error{ "invalid local Bitcoin verifier view revision" };
-	}
-	return revision;
-}
-
-template <typename Integer>
-Integer read_unsigned (json_tree const & response, char const * key)
-{
-	auto const text = response.get<std::string> (key);
-	Integer result{};
-	auto const [end, error] = std::from_chars (text.data (), text.data () + text.size (), result);
-	if (error != std::errc{} || end != text.data () + text.size ())
-	{
-		throw std::runtime_error{ "invalid unsigned integer from local Bitcoin verifier" };
-	}
-	return result;
-}
 
 }
 
@@ -86,13 +384,14 @@ nano::bitcoin::hash_bytes nano::fastcoin::bitcoin_genesis (std::string const & n
 	: "";
 	auto result = decode_display_hash (display);
 	if (!result)
-		throw std::invalid_argument{ "unsupported Bitcoin network for Fastcoin verifier" };
+		throw std::invalid_argument{ "unsupported Bitcoin network for Fastcoin SPV source" };
 	return *result;
 }
 
-nano::fastcoin::bitcoin_service::bitcoin_service (nano::node_config const & config_a, nano::logger & logger_a) :
+nano::fastcoin::bitcoin_service::bitcoin_service (nano::node_config const & config_a, nano::logger & logger_a, nano::store::ledger_store & store_a) :
 	config{ config_a },
-	logger{ logger_a }
+	logger{ logger_a },
+	store{ store_a }
 {
 }
 
@@ -101,95 +400,14 @@ nano::fastcoin::bitcoin_service::~bitcoin_service ()
 	stop ();
 }
 
-std::string nano::fastcoin::bitcoin_service::request_json (std::string const & path, std::uint32_t timeout_ms) const
-{
-	if (stop_requested.load ())
-	{
-		throw std::runtime_error{ "local Bitcoin verifier request cancelled during shutdown" };
-	}
-	asio::io_context io;
-	tcp::resolver resolver{ io };
-	beast::tcp_stream stream{ io };
-	auto const timeout = std::chrono::milliseconds{ timeout_ms == 0 ? config.fastcoin_bitcoin_verifier_timeout_ms : timeout_ms };
-	// Beast stream expiry applies only to asynchronous operations. Keep one
-	// deadline across resolve, connect, write, and read so every phase is bounded.
-	asio::steady_timer deadline{ io, timeout };
-	bool timed_out = false;
-	boost::system::error_code result_ec;
-	auto finish = [&] (boost::system::error_code const & ec) {
-		result_ec = ec;
-		deadline.cancel ();
-	};
-	http::request<http::string_body> request{ http::verb::get, path, 11 };
-	request.set (http::field::host, config.fastcoin_bitcoin_verifier_host);
-	request.set (http::field::user_agent, "Fastcoin-Nano/1");
-	request.set (http::field::connection, "close");
-	beast::flat_buffer buffer;
-	http::response_parser<http::string_body> parser;
-	parser.body_limit (1U << 20);
-	deadline.async_wait ([&] (boost::system::error_code const & ec) {
-		if (!ec)
-		{
-			timed_out = true;
-			resolver.cancel ();
-			boost::system::error_code ignored;
-			stream.socket ().cancel (ignored);
-			stream.socket ().close (ignored);
-		}
-	});
-	resolver.async_resolve (config.fastcoin_bitcoin_verifier_host, config.fastcoin_bitcoin_verifier_port,
-	[&] (boost::system::error_code const & ec, tcp::resolver::results_type results) {
-		if (ec)
-		{
-			finish (ec);
-			return;
-		}
-		stream.async_connect (results, [&] (boost::system::error_code const & connect_ec, tcp::endpoint const &) {
-			if (connect_ec)
-			{
-				finish (connect_ec);
-				return;
-			}
-			http::async_write (stream, request, [&] (boost::system::error_code const & write_ec, std::size_t) {
-				if (write_ec)
-				{
-					finish (write_ec);
-					return;
-				}
-				http::async_read (stream, buffer, parser, [&] (boost::system::error_code const & read_ec, std::size_t) {
-					if (read_ec)
-					{
-						finish (read_ec);
-						return;
-					}
-					finish ({});
-				});
-			});
-		});
-	});
-	io.run ();
-	deadline.cancel ();
-	if (timed_out)
-	{
-		throw std::runtime_error{ "local Bitcoin verifier request timed out" };
-	}
-	if (result_ec)
-	{
-		throw boost::system::system_error{ result_ec };
-	}
-	auto response = parser.release ();
-	if (response.result () != http::status::ok)
-	{
-		throw std::runtime_error{ "local Bitcoin verifier returned HTTP " + std::to_string (response.result_int ()) };
-	}
-	return response.body ();
-}
-
 void nano::fastcoin::bitcoin_service::start ()
 {
 	if (worker.joinable ())
 		return;
 	stop_requested = false;
+	claim_workers.reserve (max_parallel_claim_lookups);
+	for (std::size_t i = 0; i < max_parallel_claim_lookups; ++i)
+		claim_workers.emplace_back ([this] { claim_worker (); });
 	worker = std::thread{ [this] { run (); } };
 }
 
@@ -199,207 +417,300 @@ void nano::fastcoin::bitcoin_service::stop ()
 	condition.notify_all ();
 	if (worker.joinable ())
 		worker.join ();
+	for (auto & claim_worker : claim_workers)
+	{
+		if (claim_worker.joinable ())
+			claim_worker.join ();
+	}
+	claim_workers.clear ();
 }
 
 void nano::fastcoin::bitcoin_service::run ()
 {
-	auto next_status = clock::time_point{};
-	auto const interval = std::chrono::seconds{ std::min<std::uint32_t> (30, config.fastcoin_bitcoin_sync_interval_seconds) };
+	auto next_sync = clock::time_point{};
+	while (!stop_requested.load ())
+	{
+		if (clock::now () >= next_sync)
+		{
+			try
+			{
+				synchronize_once ();
+			}
+			catch (std::exception const & error)
+			{
+				set_view ({}, {});
+				logger.warn (nano::log::type::node, "Fastcoin Electrum SPV source unavailable: {}", error.what ());
+			}
+			next_sync = clock::now () + std::chrono::seconds{ config.fastcoin_bitcoin_sync_interval_seconds };
+		}
+		std::unique_lock lock{ mutex };
+		condition.wait_until (lock, next_sync, [this] { return stop_requested.load (); });
+	}
+}
+
+void nano::fastcoin::bitcoin_service::claim_worker ()
+{
 	while (!stop_requested.load ())
 	{
 		try
 		{
-			if (clock::now () >= next_status)
-			{
-				synchronize_once ();
-				next_status = clock::now () + interval;
-			}
-
-			std::string revision;
-			bool work_due;
-			{
-				std::unique_lock lock{ mutex };
-				revision = view_revision;
-				if (revision.empty ())
-				{
-					next_status = clock::time_point{};
-					condition.wait_for (lock, std::chrono::seconds{ 1 }, [this] { return stop_requested.load (); });
-					continue;
-				}
-				work_due = !scheduled_claims.empty () && scheduled_claims.begin ()->first <= clock::now ();
-			}
-			auto const event = parse_json (request_json (
-			std::string{ "/v1/events?wait=" } + (work_due ? "0" : "1") + "&since=" + revision, 2'000));
-			if (read_revision (event) != revision)
-			{
-				set_view ({}, {});
-				next_status = clock::time_point{};
+			if (refresh_claim ())
 				continue;
-			}
-			std::lock_guard refresh_guard{ refresh_mutex };
-			refresh_claim ();
 		}
 		catch (std::exception const & error)
 		{
-			set_view ({}, {});
-			logger.warn (nano::log::type::node, "Fastcoin local Bitcoin verifier unavailable: {}", error.what ());
-			next_status = clock::time_point{};
-			std::unique_lock lock{ mutex };
-			condition.wait_for (lock, std::chrono::seconds{ 1 }, [this] { return stop_requested.load (); });
+			logger.warn (nano::log::type::node, "Fastcoin Bitcoin claim lookup failed: {}", error.what ());
 		}
+
+		std::unique_lock lock{ mutex };
+		auto wake_at = clock::now () + std::chrono::seconds{ 1 };
+		if (!view_revision.empty () && !scheduled_claims.empty ())
+			wake_at = std::min (wake_at, scheduled_claims.begin ()->first);
+		condition.wait_until (lock, wake_at);
 	}
 }
 
 void nano::fastcoin::bitcoin_service::synchronize_once ()
 {
 	std::lock_guard refresh_guard{ refresh_mutex };
-	try
-	{
-		auto const status = parse_json (request_json ("/v1/status"));
-		if (status.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-		|| decode_display_hash (status.get<std::string> ("bitcoin_genesis")) != bitcoin_genesis (config.fastcoin_bitcoin_network)
-		|| read_unsigned<std::uint32_t> (status, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
-		{
-			throw std::runtime_error{ "local Bitcoin verifier network, genesis, or maturity setting does not match this node" };
-		}
-		auto const available = status.get<bool> ("bitcoin_view_available");
-		auto const tip = status.get<std::string> ("verified_tip_hash", "");
-		if (available && !decode_display_hash (tip))
-		{
-			throw std::runtime_error{ "local Bitcoin verifier reported an invalid tip" };
-		}
-		set_view (available ? read_revision (status) : std::string{}, available ? tip : std::string{});
-		refresh_claim ();
-	}
-	catch (...)
+	if (config.fastcoin_bitcoin_spv_servers.empty ())
 	{
 		set_view ({}, {});
-		throw;
+		return;
 	}
+	bool available{};
+	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
+	{
+		try
+		{
+			auto const tip = electrum_call (server, "blockchain.headers.subscribe", "[]", config.fastcoin_bitcoin_spv_timeout_ms);
+			auto const height = electrum_uint (tip, "height");
+			auto const raw = decode_hex_bytes (electrum_string (tip.get_child ("hex")), 80);
+			if (!raw || raw->size () != 80)
+				throw std::runtime_error{ "Electrum returned a malformed tip header" };
+			nano::store::ledger::fastcoin_bitcoin_raw_header header{};
+			std::copy (raw->begin (), raw->end (), header.begin ());
+			auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (header);
+			synchronize_headers (server, height, hash);
+			set_view (std::to_string (height), encode_hex (hash));
+			available = true;
+		}
+		catch (std::exception const & error)
+		{
+			logger.warn (nano::log::type::node, "Electrum SPV provider {} failed: {}", server, error.what ());
+		}
+	}
+	if (!available)
+		set_view ({}, {});
 }
 
-nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_deposits (nano::account const & account, deposit_cursor cursor) const
+void nano::fastcoin::bitcoin_service::synchronize_headers (
+std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_bytes const & source_tip_hash)
 {
-	constexpr std::size_t limit{ 16 };
-	auto const response = parse_json (request_json ("/v1/account/" + account.to_string () + "/deposits?limit=" + std::to_string (limit)
-	+ "&history_offset=" + std::to_string (cursor.history) + "&history_output_offset=" + std::to_string (cursor.output)));
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
-	auto const state = response.get<std::string> ("status");
-	auto const & deposits = response.get_child ("deposits");
-	if (decode_display_hash (response.get<std::string> ("bitcoin_genesis")) != genesis
-	|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-	|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations
-	|| read_unsigned<std::uint32_t> (response, "history_offset") != cursor.history
-	|| read_unsigned<std::uint32_t> (response, "history_output_offset") != cursor.output
-	|| (state != "ready" && state != "syncing") || deposits.size () > limit || !deposits.data ().empty ())
+	uint32_t start_height{};
+	std::optional<nano::store::ledger::fastcoin_bitcoin_header_tip> previous_source_tip;
 	{
-		throw std::runtime_error{ "invalid Bitcoin deposit page" };
+		auto transaction = store.tx_begin_read ();
+		previous_source_tip = store.fastcoin_bitcoin_header.source_tip (transaction, genesis);
+	}
+	if (previous_source_tip && previous_source_tip->height <= source_tip_height)
+	{
+		auto const checkpoint = electrum_call (server, "blockchain.block.header", "[" + std::to_string (previous_source_tip->height) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+		auto const checkpoint_bytes = decode_hex_bytes (electrum_string (checkpoint), 80);
+		if (checkpoint_bytes && checkpoint_bytes->size () == 80)
+		{
+			nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
+			std::copy (checkpoint_bytes->begin (), checkpoint_bytes->end (), raw.begin ());
+			if (nano::store::ledger::fastcoin_bitcoin_header_hash (raw) == previous_source_tip->hash)
+				start_height = previous_source_tip->height + 1;
+		}
 	}
 
-	wallet_deposit_page result;
-	result.address = response.get<std::string> ("address");
-	result.ready = state == "ready";
-	std::set<std::pair<nano::link, std::uint32_t>> seen;
-	for (auto const & [name, item] : deposits)
+	uint32_t batches{};
+	while (start_height <= source_tip_height && batches < max_header_batches_per_sync && !stop_requested.load ())
 	{
-		auto const txid_text = item.get<std::string> ("txid");
-		nano::link txid;
-		auto const output = read_unsigned<std::uint32_t> (item, "vout");
-		auto const satoshis = read_unsigned<std::uint64_t> (item, "output_value_satoshis");
-		if (!name.empty () || txid_text.size () != 64 || txid.decode_hex (txid_text) || txid.is_zero ()
-		|| !satoshis || !amount_from_satoshis (satoshis) || !seen.emplace (txid, output).second)
+		auto const count = std::min<uint32_t> (max_header_batch, source_tip_height - start_height + 1);
+		auto const response = electrum_call (server, "blockchain.block.headers", "[" + std::to_string (start_height) + "," + std::to_string (count) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+		auto const returned_count = electrum_uint (response, "count");
+		auto const raw_headers = decode_hex_bytes (electrum_string (response.get_child ("hex")), static_cast<size_t> (count) * 80);
+		if (returned_count != count || !raw_headers || raw_headers->size () != static_cast<size_t> (count) * 80)
+			throw std::runtime_error{ "Electrum returned an inconsistent Bitcoin header batch" };
+
+		auto transaction = store.tx_begin_write ();
+		uint32_t height = start_height;
+		nano::bitcoin::hash_bytes previous_hash{};
+		if (start_height > 0)
 		{
-			throw std::runtime_error{ "invalid Bitcoin deposit output" };
+			if (!previous_source_tip || previous_source_tip->height != start_height - 1)
+				throw std::runtime_error{ "stored Bitcoin header source cursor is inconsistent" };
+			previous_hash = previous_source_tip->hash;
+			store.fastcoin_bitcoin_header.set_active (transaction, genesis, start_height - 1, previous_hash);
 		}
-		auto const confirmations = read_unsigned<std::uint32_t> (item, "confirmations");
-		auto const mature = result.ready && item.get<bool> ("mature") && item.get<bool> ("verified_inclusion")
-		&& item.get<std::string> ("status") == "confirmed" && confirmations >= config.fastcoin_bitcoin_required_confirmations;
-		result.deposits.push_back ({ txid, output, satoshis, confirmations, mature });
-	}
-	if (response.get<bool> ("has_more"))
-	{
-		deposit_cursor next{ read_unsigned<std::uint32_t> (response, "next_history_offset"),
-			read_unsigned<std::uint32_t> (response, "next_history_output_offset") };
-		if (std::pair{ next.history, next.output } <= std::pair{ cursor.history, cursor.output }
-		|| next.history > 1'000'000 || next.output > 100'000)
+		auto last_hash = previous_hash;
+		for (size_t offset = 0; offset < raw_headers->size (); offset += 80)
 		{
-			throw std::runtime_error{ "invalid Bitcoin deposit page cursor" };
+			nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
+			std::copy_n (raw_headers->begin () + offset, 80, raw.begin ());
+			auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
+			if (height == 0)
+			{
+				if (hash != genesis || std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
+					throw std::runtime_error{ "Electrum returned an invalid Bitcoin genesis header" };
+			}
+			else if (!std::equal (previous_hash.begin (), previous_hash.end (), raw.begin () + 4))
+			{
+				throw std::runtime_error{ "Electrum returned a discontinuous Bitcoin header range" };
+			}
+
+			nano::store::ledger::fastcoin_bitcoin_header record{ genesis, hash, height, raw };
+			if (!store.fastcoin_bitcoin_header.put_if_capacity (transaction, record))
+				throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
+			if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record) != nano::fastcoin::bitcoin_header_result::valid)
+				throw std::runtime_error{ "Electrum header failed independent Bitcoin consensus validation" };
+			store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
+			previous_hash = hash;
+			last_hash = hash;
+			++height;
 		}
-		result.next = next;
+		if (height == 0)
+			throw std::runtime_error{ "Electrum returned an empty Bitcoin header range" };
+		store.fastcoin_bitcoin_header.set_tip (transaction, genesis, { last_hash, height - 1 });
+		store.fastcoin_bitcoin_header.set_source_tip (transaction, genesis, { last_hash, height - 1 });
+		previous_source_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ last_hash, height - 1 };
+		start_height = height;
+		++batches;
 	}
-	return result;
+	if (start_height > source_tip_height && previous_source_tip && previous_source_tip->hash != source_tip_hash)
+		throw std::runtime_error{ "Electrum tip did not match its downloaded Bitcoin headers" };
 }
 
 nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service::fetch_state_claim (
-nano::account const & account, nano::link const & link, std::string const & revision)
+ nano::account const & account, nano::link const & link, std::string const & revision)
 {
 	state_claim_verification_result result{ claim_verification_status::not_yet_synced };
-	try
+	(void) revision;
+	if (config.fastcoin_bitcoin_spv_servers.empty ())
+		return result;
+	result.bitcoin_genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
+	std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
+	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 	{
-		auto const response = parse_json (request_json ("/v1/deposit/" + link.to_string () + "/" + account.to_string ()));
-		if (read_revision (response) != revision)
+		try
 		{
-			set_view ({}, {});
-			return result;
-		}
-		result.bitcoin_genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
-		std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
-		if (decode_display_hash (response.get<std::string> ("bitcoin_genesis")) != result.bitcoin_genesis
-		|| decode_display_hash (response.get<std::string> ("txid")) != result.txid
-		|| decode_display_hash (response.get<std::string> ("account_public_key")) != decode_display_hash (account.to_string ())
-		|| response.get<std::string> ("bitcoin_network") != config.fastcoin_bitcoin_network
-		|| read_unsigned<std::uint32_t> (response, "maturity_confirmations") != config.fastcoin_bitcoin_required_confirmations)
-		{
-			return result;
-		}
-
-		auto const state = response.get<std::string> ("status");
-		if (state == "local" || state == "nonmatching")
-		{
-			if (read_unsigned<std::uint32_t> (response, "confirmations") == 0
-			&& !response.get<bool> ("verified_inclusion") && !response.get<bool> ("mature")
-			&& response.get_child ("matching_outputs").empty ())
+			try
 			{
-				result.status = claim_verification_status::invalid;
+				auto const verbose = electrum_call (server, "blockchain.transaction.get", "[" + json_quote (link.to_string ()) + ",true]", config.fastcoin_bitcoin_spv_timeout_ms);
+				auto height = verbose.get_optional<uint32_t> ("height");
+				if (!height)
+				{
+					if (auto const confirmations = verbose.get_optional<uint32_t> ("confirmations"); confirmations && *confirmations > 0)
+					{
+						// Verbose transaction replies include the containing block hash on
+						// common Electrum implementations. Resolve it against our own
+						// validated active chain and avoid a provider tip request per claim.
+						if (auto const block_hash = verbose.get_optional<std::string> ("blockhash"))
+						{
+							if (auto decoded = decode_display_hash (*block_hash))
+							{
+								auto transaction = store.tx_begin_read ();
+								auto const header = store.fastcoin_bitcoin_header.get (transaction, result.bitcoin_genesis, *decoded);
+								if (header)
+								{
+									auto const active_hash = store.fastcoin_bitcoin_header.best_active_hash (transaction, result.bitcoin_genesis, header->height);
+									if (active_hash && *active_hash == *decoded)
+										height = header->height;
+								}
+							}
+						}
+						if (!height)
+						{
+							auto const tip = electrum_call (server, "blockchain.headers.subscribe", "[]", config.fastcoin_bitcoin_spv_timeout_ms);
+							auto const tip_height = electrum_uint (tip, "height");
+							if (*confirmations <= tip_height + 1)
+								height = tip_height - *confirmations + 1;
+						}
+					}
+				}
+				if (height && *height > 0)
+				{
+					persist_claim_evidence (link, {}, *height, server);
+					result.status = claim_verification_status::valid_immature;
+					return result;
+				}
 			}
-			return result;
-		}
-		if (state != "mempool" && state != "confirmed")
-		{
-			return result;
-		}
-
-		auto const confirmations = read_unsigned<std::uint32_t> (response, "confirmations");
-		auto const inclusion = response.get<bool> ("verified_inclusion");
-		auto const mature = response.get<bool> ("mature");
-		bool const confirmed = state == "confirmed";
-		if (confirmed != inclusion || confirmed != (confirmations != 0)
-		|| mature != (confirmations >= config.fastcoin_bitcoin_required_confirmations))
-		{
-			return result;
-		}
-		std::set<std::uint32_t> indices;
-		std::vector<state_claim_output> outputs;
-		for (auto const & [name, output] : response.get_child ("matching_outputs"))
-		{
-			auto const vout = read_unsigned<std::uint32_t> (output, "vout");
-			auto const raw = amount_from_satoshis (read_unsigned<std::uint64_t> (output, "value_sats"));
-			if (!name.empty () || !raw || raw->number () == 0 || !indices.insert (vout).second)
+			catch (std::exception const &)
 			{
-				return result;
+				// Some Electrum servers expose only raw transactions; use script history below.
 			}
-			outputs.push_back ({ vout, *raw });
+			for (auto const opcode : { uint8_t{ 0x00 }, uint8_t{ 0x6a } })
+			{
+				std::vector<uint8_t> script{ opcode, 0x20 };
+				script.insert (script.end (), account.bytes.begin (), account.bytes.end ());
+				auto const script_hash = nano::fastcoin::electrum_script_hash (script);
+				auto const history = electrum_call (server, "blockchain.scripthash.get_history", "[" + json_quote (encode_hex (script_hash)) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+				for (auto const & [_, item] : history)
+				{
+					if (item.get<std::string> ("tx_hash") != link.to_string ())
+						continue;
+					auto const height = item.get<int64_t> ("height");
+					if (height <= 0 || static_cast<uint64_t> (height) > std::numeric_limits<uint32_t>::max ())
+						continue;
+					persist_claim_evidence (link, {}, static_cast<uint32_t> (height), server);
+					result.status = claim_verification_status::valid_immature;
+					return result;
+				}
+			}
 		}
-		if (outputs.empty ())
-			return result;
-		result.outputs = std::move (outputs);
-		result.status = mature ? claim_verification_status::valid : claim_verification_status::valid_immature;
-	}
-	catch (std::exception const &)
-	{
-		// Malformed and unavailable verdicts leave ordinary Nano source lookup open.
+		catch (std::exception const & error)
+		{
+			logger.debug (nano::log::type::node, "Electrum provider {} could not fetch Bitcoin claim evidence for {}: {}; trying the next provider", server, link.to_string (), error.what ());
+		}
 	}
 	return result;
+}
+
+void nano::fastcoin::bitcoin_service::persist_claim_evidence (
+ nano::link const & link, nano::bitcoin::hash_bytes const &, uint32_t expected_height, std::string const & server)
+{
+	nano::bitcoin::hash_bytes txid{};
+	std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
+	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
+	{
+		auto transaction = store.tx_begin_read ();
+		if (store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid))
+			return;
+	}
+	auto const proof = electrum_call (server, "blockchain.transaction.get_merkle", "[" + json_quote (link.to_string ()) + "," + std::to_string (expected_height) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+	if (electrum_uint (proof, "block_height") != expected_height)
+		throw std::runtime_error{ "Electrum returned a Merkle proof at a different height" };
+	auto read_transaction = store.tx_begin_read ();
+	auto const tip_hash = store.fastcoin_bitcoin_header.best_active_hash (read_transaction, genesis, expected_height);
+	if (!tip_hash)
+		throw std::runtime_error{ "Bitcoin proof header is not in the locally validated best chain" };
+	auto const raw_response = electrum_call (server, "blockchain.transaction.get", "[" + json_quote (link.to_string ()) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+	auto const raw = decode_hex_bytes (electrum_string (raw_response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
+	if (!raw)
+		throw std::runtime_error{ "Electrum returned invalid raw Bitcoin transaction hex" };
+	nano::store::ledger::fastcoin_bitcoin_evidence evidence;
+	evidence.bitcoin_genesis = genesis;
+	evidence.txid = txid;
+	evidence.raw_transaction = *raw;
+	evidence.inclusion_height = expected_height;
+	evidence.inclusion_block_hash = *tip_hash;
+	for (auto const & [_, item] : proof.get_child ("merkle"))
+	{
+		auto sibling = decode_display_hash (item.get_value<std::string> ());
+		if (!sibling || evidence.merkle_branch.size () >= nano::store::ledger::fastcoin_bitcoin_evidence_view::max_merkle_branch_length)
+			throw std::runtime_error{ "Electrum returned malformed or oversized Merkle branch data" };
+		evidence.merkle_branch.push_back (*sibling);
+	}
+	evidence.transaction_position = electrum_uint (proof, "pos");
+	auto transaction = store.tx_begin_write ();
+	auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+	if (validation == nano::fastcoin::bitcoin_evidence_result::invalid || validation == nano::fastcoin::bitcoin_evidence_result::missing_header)
+		throw std::runtime_error{ "Electrum evidence failed independent transaction and Merkle validation" };
+	store.fastcoin_bitcoin_evidence.put (transaction, evidence);
 }
 
 void nano::fastcoin::bitcoin_service::trim_claim_cache (std::size_t spare) const
@@ -429,6 +740,7 @@ nano::account const & account, nano::link const & link) const
 		entry.position = std::prev (claim_order.end ());
 		entry.scheduled = scheduled_claims.emplace (clock::now (), key);
 		it = claim_cache.emplace (key, std::move (entry)).first;
+		condition.notify_all ();
 	}
 	else
 	{
@@ -437,9 +749,10 @@ nano::account const & account, nano::link const & link) const
 	auto & entry = it->second;
 	if (entry.view_epoch != view_epoch || view_revision.empty () || stop_requested.load ())
 	{
-		if (entry.scheduled == scheduled_claims.end ())
+		if (entry.scheduled == scheduled_claims.end () && !entry.in_flight)
 		{
 			entry.scheduled = scheduled_claims.emplace (clock::now (), key);
+			condition.notify_all ();
 		}
 		// A stale result never authorizes admission. Remember an already identified
 		// Bitcoin txid so bootstrap does not start asking Fastcoin peers for it.
@@ -461,6 +774,7 @@ void nano::fastcoin::bitcoin_service::set_view (std::string revision, std::strin
 		++view_epoch;
 		revalidate = claim_revalidation_trigger;
 	}
+	condition.notify_all ();
 	if (revalidate)
 		revalidate ();
 }
@@ -477,28 +791,54 @@ bool nano::fastcoin::bitcoin_service::refresh_claim ()
 			return false;
 		}
 		key = scheduled_claims.begin ()->second;
+		scheduled_claims.erase (scheduled_claims.begin ());
 		revision = view_revision;
 		epoch = view_epoch;
+		auto it = claim_cache.find (key);
+		if (it == claim_cache.end ())
+			return true;
+		it->second.scheduled = scheduled_claims.end ();
+		it->second.in_flight = true;
 	}
-	auto result = fetch_state_claim (key.first, key.second, revision);
+	state_claim_verification_result result{ claim_verification_status::not_yet_synced };
+	try
+	{
+		result = fetch_state_claim (key.first, key.second, revision);
+	}
+	catch (std::exception const & error)
+	{
+		logger.warn (nano::log::type::node, "Bitcoin evidence lookup for claim {} failed: {}", key.second.to_string (), error.what ());
+	}
 	std::function<void (nano::block_hash const &)> retry;
 	auto const after = result.status;
 	{
 		std::lock_guard guard{ mutex };
 		auto it = claim_cache.find (key);
 		if (view_epoch != epoch || it == claim_cache.end ())
+		{
+			if (it != claim_cache.end ())
+			{
+				it->second.in_flight = false;
+				if (it->second.scheduled == scheduled_claims.end ())
+					it->second.scheduled = scheduled_claims.emplace (clock::now (), key);
+			}
+			condition.notify_all ();
 			return true;
+		}
 		auto & entry = it->second;
 		auto const before = entry.view_epoch == view_epoch ? entry.result.status : claim_verification_status::not_yet_synced;
+		entry.in_flight = false;
 		entry.result = std::move (result);
 		entry.view_epoch = view_epoch;
-		scheduled_claims.erase (entry.scheduled);
+		if (entry.scheduled != scheduled_claims.end ())
+			scheduled_claims.erase (entry.scheduled);
 		entry.scheduled = scheduled_claims.end ();
 		if (after == claim_verification_status::not_yet_synced || after == claim_verification_status::valid_immature)
 		{
 			auto const delay = std::chrono::milliseconds{ 500 * std::min<std::uint32_t> (30, config.fastcoin_bitcoin_sync_interval_seconds) };
 			entry.scheduled = scheduled_claims.emplace (clock::now () + delay, key);
 		}
+		condition.notify_all ();
 		if (before != after)
 			retry = deferred_claim_trigger;
 	}
@@ -523,4 +863,11 @@ bool nano::fastcoin::bitcoin_service::is_synchronized () const
 {
 	std::lock_guard guard{ mutex };
 	return !view_revision.empty ();
+}
+
+std::optional<uint32_t> nano::fastcoin::bitcoin_service::bitcoin_header_height () const
+{
+	auto transaction = store.tx_begin_read ();
+	auto const tip = store.fastcoin_bitcoin_header.best_tip (transaction, bitcoin_genesis (config.fastcoin_bitcoin_network));
+	return tip ? std::optional<uint32_t>{ tip->height } : std::nullopt;
 }

@@ -13,6 +13,8 @@ enum class node_capabilities : uint64_t
 	topo_index = 1ULL << 0,
 	vote_storage = 1ULL << 1,
 	no_ledger = 1ULL << 2, // Set when this node does not maintain a ledger
+	bitcoin_evidence = 1ULL << 3, // Supports typed Bitcoin proof items in blocks_random replies
+	bitcoin_headers = 1ULL << 4, // Supports bounded Bitcoin header synchronization messages
 };
 
 std::string_view to_string (node_capabilities);

@@ -4,6 +4,7 @@
 #include <nano/lib/observer_set.hpp>
 #include <nano/lib/rate_limiting.hpp>
 #include <nano/messages/asc_pull.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/node/fair_queue_traits.hpp>
 #include <nano/node/fwd.hpp>
 
@@ -35,7 +36,7 @@ public:
 class bootstrap_server final
 {
 public:
-	bootstrap_server (bootstrap_server_config const &, nano::store::ledger_store &, nano::ledger &, nano::network_constants const &, nano::stats &);
+	bootstrap_server (bootstrap_server_config const &, nano::store::ledger_store &, nano::ledger &, nano::network_constants const &, nano::bitcoin::hash_bytes const &, nano::stats &);
 	~bootstrap_server ();
 
 	void start ();
@@ -85,11 +86,13 @@ private:
 	 * Blocks random request
 	 */
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::blocks_random_payload const & request) const;
+	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::blocks_random_payload const & request, bool peer_supports_evidence) const;
 
 	/*
 	 * Topo index request
 	 */
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::topo_index_payload const & request) const;
+	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_headers_payload const & request) const;
 
 	/*
 	 * Checks if the request should be dropped early on
@@ -102,6 +105,7 @@ private: // Dependencies
 	nano::store::ledger_store & store;
 	nano::ledger & ledger;
 	nano::network_constants const & network_constants;
+	nano::bitcoin::hash_bytes bitcoin_genesis;
 	nano::stats & stats;
 
 private:

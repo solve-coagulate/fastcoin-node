@@ -1,4 +1,6 @@
 #include <nano/lib/blocks.hpp>
+#include <nano/lib/node_capabilities.hpp>
+#include <nano/lib/stream.hpp>
 #include <nano/lib/thread_roles.hpp>
 #include <nano/lib/tomlconfig.hpp>
 #include <nano/lib/utility.hpp>
@@ -15,11 +17,15 @@
 #include <nano/store/ledger/topology.hpp>
 #include <nano/store/ledger_store.hpp>
 
-nano::bootstrap_server::bootstrap_server (bootstrap_server_config const & config_a, nano::store::ledger_store & store_a, nano::ledger & ledger_a, nano::network_constants const & network_constants_a, nano::stats & stats_a) :
+#include <algorithm>
+#include <limits>
+
+nano::bootstrap_server::bootstrap_server (bootstrap_server_config const & config_a, nano::store::ledger_store & store_a, nano::ledger & ledger_a, nano::network_constants const & network_constants_a, nano::bitcoin::hash_bytes const & bitcoin_genesis_a, nano::stats & stats_a) :
 	config{ config_a },
 	store{ store_a },
 	ledger{ ledger_a },
 	network_constants{ network_constants_a },
+	bitcoin_genesis{ bitcoin_genesis_a },
 	stats{ stats_a },
 	limiter{ config.limiter, /* allow bursts */ 3.0 } // Batches larger than the bucket capacity are granted when the bucket is full
 {
@@ -81,7 +87,10 @@ bool nano::bootstrap_server::verify_request_type (nano::messages::asc_pull_type 
 		case nano::messages::asc_pull_type::frontiers:
 		case nano::messages::asc_pull_type::blocks_random:
 		case nano::messages::asc_pull_type::topo_index:
+		case nano::messages::asc_pull_type::bitcoin_headers:
 			return true;
+		case nano::messages::asc_pull_type::blocks_random_evidence:
+			return false; // Response-only type
 	}
 	return false;
 }
@@ -119,6 +128,11 @@ bool nano::bootstrap_server::verify (const nano::messages::asc_pull_req & messag
 		{
 			return pld.count > 0 && pld.count <= max_topo_entries;
 		}
+		bool operator() (nano::messages::asc_pull_req::bitcoin_headers_payload const & pld) const
+		{
+			return std::any_of (pld.bitcoin_genesis.begin (), pld.bitcoin_genesis.end (), [] (uint8_t byte) { return byte != 0; })
+			&& pld.count > 0 && pld.count <= pld.max_headers && pld.locator.size () <= pld.max_locators;
+		}
 	};
 
 	return std::visit (verify_visitor{}, message.payload);
@@ -130,6 +144,9 @@ bool nano::bootstrap_server::request (nano::messages::asc_pull_req const & messa
 	{
 		return false;
 	}
+	if (message.type == nano::messages::asc_pull_type::bitcoin_headers
+	&& !channel->get_flags ().test (nano::node_capabilities::bitcoin_headers))
+		return false;
 
 	if (!verify (message))
 	{
@@ -175,6 +192,10 @@ void nano::bootstrap_server::respond (nano::messages::asc_pull_ack & response, s
 		{
 			stats.add (nano::stat::type::bootstrap_server, nano::stat::detail::blocks, nano::stat::dir::out, pld.blocks.size ());
 		}
+		void operator() (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & pld)
+		{
+			stats.add (nano::stat::type::bootstrap_server, nano::stat::detail::blocks, nano::stat::dir::out, pld.blocks.size ());
+		}
 		void operator() (nano::messages::asc_pull_ack::account_info_payload const & pld)
 		{
 			stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::account_info, nano::stat::dir::out);
@@ -186,6 +207,10 @@ void nano::bootstrap_server::respond (nano::messages::asc_pull_ack & response, s
 		void operator() (nano::messages::asc_pull_ack::topo_index_payload const & pld)
 		{
 			stats.add (nano::stat::type::bootstrap_server, nano::stat::detail::topo_indexes, nano::stat::dir::out, pld.entries.size ());
+		}
+		void operator() (nano::messages::asc_pull_ack::bitcoin_headers_payload const & pld)
+		{
+			stats.add (nano::stat::type::bootstrap_server, nano::stat::detail::bitcoin_headers, nano::stat::dir::out, pld.headers.size ());
 		}
 	};
 	std::visit (stat_visitor{ stats }, response.payload);
@@ -252,7 +277,18 @@ void nano::bootstrap_server::run_batch (nano::unique_lock<nano::mutex> & lock)
 
 		if (!channel->max (nano::transport::traffic_type::bootstrap_server))
 		{
-			auto response = process (transaction, request);
+			auto response = [&] {
+				if (request.type == nano::messages::asc_pull_type::blocks_random
+				&& channel->get_flags ().test (nano::node_capabilities::bitcoin_evidence))
+				{
+					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::blocks_random_payload> (request.payload), true);
+				}
+				if (request.type == nano::messages::asc_pull_type::bitcoin_headers)
+				{
+					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::bitcoin_headers_payload> (request.payload));
+				}
+				return process (transaction, request);
+			}();
 			respond (response, channel);
 		}
 		else
@@ -460,6 +496,68 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 	return response;
 }
 
+nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const & transaction, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::blocks_random_payload const & request, bool peer_supports_evidence) const
+{
+	if (!peer_supports_evidence)
+		return process (transaction, id, request);
+
+	using payload_t = nano::messages::asc_pull_ack::blocks_random_evidence_payload;
+	nano::messages::asc_pull_ack response{ network_constants };
+	response.id = id;
+	response.type = nano::messages::asc_pull_type::blocks_random_evidence;
+
+	payload_t response_payload{};
+	std::size_t payload_bytes = 1; // Terminator
+	for (auto const & hash : request.hashes)
+	{
+		auto block = ledger.any.block_get (transaction, hash);
+		if (block)
+		{
+			auto const size = nano::block::size (block->type ()) + sizeof (nano::block_type);
+			if (payload_bytes + size <= std::numeric_limits<uint16_t>::max ())
+			{
+				response_payload.blocks.push_back (std::move (block));
+				payload_bytes += size;
+			}
+			continue;
+		}
+
+		nano::bitcoin::hash_bytes txid{};
+		std::reverse_copy (hash.bytes.begin (), hash.bytes.end (), txid.begin ());
+		auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, bitcoin_genesis, txid);
+		if (!evidence)
+			continue;
+
+		std::vector<uint8_t> record;
+		nano::vectorstream stream{ record };
+		nano::write (stream, uint8_t{ 1 });
+		nano::write (stream, evidence->bitcoin_genesis);
+		nano::write (stream, evidence->txid);
+		nano::write_big_endian (stream, static_cast<uint32_t> (evidence->raw_transaction.size ()));
+		nano::write (stream, evidence->raw_transaction);
+		nano::write_big_endian (stream, evidence->inclusion_height);
+		nano::write (stream, evidence->inclusion_block_hash);
+		nano::write (stream, static_cast<uint8_t> (evidence->merkle_branch.size ()));
+		for (auto const & branch_hash : evidence->merkle_branch)
+			nano::write (stream, branch_hash);
+		nano::write_big_endian (stream, evidence->transaction_position);
+		release_assert (stream.pubsync () == 0);
+
+		auto const framed_size = 1 + sizeof (uint32_t) + record.size ();
+		if (record.size () <= payload_t::max_evidence_record_size
+		&& response_payload.evidence_records.size () < payload_t::max_evidence_records
+		&& payload_bytes + framed_size <= std::numeric_limits<uint16_t>::max ())
+		{
+			response_payload.evidence_records.push_back (std::move (record));
+			payload_bytes += framed_size;
+		}
+	}
+
+	response.payload = std::move (response_payload);
+	response.update_header ();
+	return response;
+}
+
 /*
  * Topo index request
  */
@@ -486,6 +584,60 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 	}
 
 	response.payload = response_payload;
+	response.update_header ();
+	return response;
+}
+
+nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const & transaction, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_headers_payload const & request) const
+{
+	using response_payload_t = nano::messages::asc_pull_ack::bitcoin_headers_payload;
+	nano::messages::asc_pull_ack response{ network_constants };
+	response.id = id;
+	response.type = nano::messages::asc_pull_type::bitcoin_headers;
+	response_payload_t payload;
+	payload.bitcoin_genesis = request.bitcoin_genesis;
+	auto const tip = store.fastcoin_bitcoin_header.best_tip (transaction, request.bitcoin_genesis);
+	if (tip)
+	{
+		payload.tip_height = tip->height;
+		payload.tip_hash = tip->hash;
+		for (auto const & point : request.locator)
+		{
+			if (auto const local_hash = store.fastcoin_bitcoin_header.best_active_hash (transaction, request.bitcoin_genesis, point.height);
+			local_hash && *local_hash == point.hash)
+			{
+				payload.start_height = point.height + 1;
+				payload.base_hash = point.hash;
+				break;
+			}
+		}
+		if (request.locator.empty () || payload.start_height == 0)
+		{
+			payload.start_height = 0;
+			payload.base_hash = {};
+		}
+		auto expected_parent = payload.base_hash;
+		for (uint32_t height = payload.start_height; height <= tip->height && payload.headers.size () < request.count; ++height)
+		{
+			auto const hash = store.fastcoin_bitcoin_header.best_active_hash (transaction, request.bitcoin_genesis, height);
+			if (!hash)
+				break;
+			auto const header = store.fastcoin_bitcoin_header.get (transaction, request.bitcoin_genesis, *hash);
+			if (!header || header->height != height)
+				break;
+			if ((height == 0 && std::any_of (header->raw.begin () + 4, header->raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
+			|| (height > 0 && !std::equal (expected_parent.begin (), expected_parent.end (), header->raw.begin () + 4)))
+				break;
+			payload.headers.push_back (header->raw);
+			expected_parent = *hash;
+		}
+	}
+	else
+	{
+		payload.tip_hash = request.bitcoin_genesis;
+		payload.start_height = 0;
+	}
+	response.payload = std::move (payload);
 	response.update_header ();
 	return response;
 }
@@ -517,6 +669,10 @@ nano::stat::detail nano::to_stat_detail (nano::messages::asc_pull_type type)
 			return nano::stat::detail::blocks_random;
 		case messages::asc_pull_type::topo_index:
 			return nano::stat::detail::topo_index;
+		case messages::asc_pull_type::blocks_random_evidence:
+			return nano::stat::detail::blocks_random;
+		case messages::asc_pull_type::bitcoin_headers:
+			return nano::stat::detail::bitcoin_headers;
 		default:
 			return nano::stat::detail::invalid;
 	}

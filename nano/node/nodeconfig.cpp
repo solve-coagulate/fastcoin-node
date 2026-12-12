@@ -40,6 +40,7 @@
 
 #include <boost/format.hpp>
 
+#include <charconv>
 #include <cryptopp/words.h>
 
 namespace
@@ -47,6 +48,7 @@ namespace
 char const * preconfigured_peers_key = "preconfigured_peers";
 char const * signature_checker_threads_key = "signature_checker_threads";
 char const * pow_sleep_interval_key = "pow_sleep_interval";
+constexpr char fastcoin_test_network_identifier[] = "0000000000000000000000000000000000000000000000000000000000000001";
 std::string const default_live_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering.nano.org");
 std::string const default_beta_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering-beta.nano.org");
 std::string const default_test_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering-test.nano.org");
@@ -141,8 +143,7 @@ nano::node_config::node_config (nano::network_params const & network_params) :
 			{
 				fastcoin_bitcoin_enabled = true;
 				fastcoin_bitcoin_network = "testnet4";
-				fastcoin_bitcoin_verifier_port = "8761";
-				fastcoin_bitcoin_network_id = std::string (63, '0') + "1";
+				fastcoin_bitcoin_network_id = fastcoin_test_network_identifier;
 				fastcoin_bitcoin_required_confirmations = 6;
 			}
 			[[fallthrough]];
@@ -178,13 +179,14 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	}
 
 	toml.put ("bootstrap_fraction_numerator", bootstrap_fraction_numerator, "Change bootstrap threshold (online stake / 256 * bootstrap_fraction_numerator).\ntype:uint32");
-	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims through the configured local Bitcoin verifier.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims and peer evidence exchange. SPV providers are optional.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_network", fastcoin_bitcoin_network, "Bitcoin chain parameters used for Fastcoin deposits: mainnet, testnet4 or regtest, as permitted by the selected Fastcoin profile.\ntype:string");
 	toml.put ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id, "32-byte Fastcoin identity used for peer separation and immutable ledger binding.\ntype:string,hex");
-	toml.put ("fastcoin_bitcoin_verifier_host", fastcoin_bitcoin_verifier_host, "Loopback host for the trusted local Bitcoin verifier.\ntype:string");
-	toml.put ("fastcoin_bitcoin_verifier_port", fastcoin_bitcoin_verifier_port, "HTTP port of the local Bitcoin verifier.\ntype:string");
-	toml.put ("fastcoin_bitcoin_verifier_timeout_ms", fastcoin_bitcoin_verifier_timeout_ms, "Per-request local verifier timeout.\ntype:uint32,[1..120000]");
-	toml.put ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds, "Delay between local Bitcoin verifier health checks.\ntype:uint32,[1..3600]");
+	auto fastcoin_bitcoin_spv_servers_l = toml.create_array ("fastcoin_bitcoin_spv_servers", "Optional Electrum SPV provider endpoints as host:port entries. Provider data is independently verified.");
+	for (auto const & server : fastcoin_bitcoin_spv_servers)
+		fastcoin_bitcoin_spv_servers_l->push_back (server);
+	toml.put ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms, "Per-request timeout for optional Electrum SPV providers.\ntype:uint32,[1..120000]");
+	toml.put ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds, "Delay between optional Bitcoin SPV provider refreshes.\ntype:uint32,[1..3600]");
 	toml.put ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations, "Per-node Bitcoin confirmation threshold before a claim can be voted for. Operators coordinate the value used by their network; 1008 is the default.\ntype:uint32,[1..1000000]");
 	toml.put ("receive_minimum", receive_minimum.to_string_dec (), "Minimum receive amount. Only affects node wallets. A large amount is recommended to avoid automatic work generation for tiny transactions.\ntype:string,amount,raw");
 	toml.put ("online_weight_minimum", online_weight_minimum.to_string_dec (), "When calculating online weight, the node is forced to assume at least this much voting weight is online, thus setting a floor for voting weight to confirm transactions at online_weight_minimum * \"quorum delta\".\ntype:string,amount,raw");
@@ -398,9 +400,14 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 		toml.get ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled);
 		toml.get ("fastcoin_bitcoin_network", fastcoin_bitcoin_network);
 		toml.get ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id);
-		toml.get ("fastcoin_bitcoin_verifier_host", fastcoin_bitcoin_verifier_host);
-		toml.get ("fastcoin_bitcoin_verifier_port", fastcoin_bitcoin_verifier_port);
-		toml.get ("fastcoin_bitcoin_verifier_timeout_ms", fastcoin_bitcoin_verifier_timeout_ms);
+		if (toml.has_key ("fastcoin_bitcoin_spv_servers"))
+		{
+			fastcoin_bitcoin_spv_servers.clear ();
+			toml.array_entries_required<std::string> ("fastcoin_bitcoin_spv_servers", [this] (std::string const & server) {
+				this->fastcoin_bitcoin_spv_servers.push_back (server);
+			});
+		}
+		toml.get ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms);
 		toml.get ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds);
 		toml.get ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations);
 		if (auto const error = fastcoin_profile_error (); !error.empty ())
@@ -417,17 +424,26 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 			{
 				toml.get_error ().set ("fastcoin_bitcoin_enabled is only supported on Fastcoin networks");
 			}
-			if (fastcoin_bitcoin_verifier_host.empty () || fastcoin_bitcoin_verifier_port.empty ())
+			if (fastcoin_bitcoin_spv_timeout_ms == 0 || fastcoin_bitcoin_spv_timeout_ms > 120'000)
 			{
-				toml.get_error ().set ("Fastcoin Bitcoin verifier host and port must be configured when enabled");
+				toml.get_error ().set ("fastcoin_bitcoin_spv_timeout_ms must be in [1..120000]");
 			}
-			if (fastcoin_bitcoin_verifier_host != "127.0.0.1" && fastcoin_bitcoin_verifier_host != "::1" && fastcoin_bitcoin_verifier_host != "localhost")
+			for (auto const & server : fastcoin_bitcoin_spv_servers)
 			{
-				toml.get_error ().set ("Fastcoin Bitcoin verifier must use a loopback host");
-			}
-			if (fastcoin_bitcoin_verifier_timeout_ms == 0 || fastcoin_bitcoin_verifier_timeout_ms > 120'000)
-			{
-				toml.get_error ().set ("fastcoin_bitcoin_verifier_timeout_ms must be in [1..120000]");
+				auto const separator = server.rfind (':');
+				bool valid_port = separator != std::string::npos && separator + 1 < server.size ();
+				if (valid_port)
+				{
+					auto const port_text = server.substr (separator + 1);
+					unsigned port{};
+					auto const [end, error] = std::from_chars (port_text.data (), port_text.data () + port_text.size (), port);
+					valid_port = error == std::errc{} && end == port_text.data () + port_text.size () && port > 0 && port <= 65535;
+				}
+				if (!valid_port || separator == 0 || server.find_first_of (" /\\") != std::string::npos)
+				{
+					toml.get_error ().set ("fastcoin_bitcoin_spv_servers entries must use host:port syntax");
+					break;
+				}
 			}
 			if (fastcoin_bitcoin_sync_interval_seconds == 0 || fastcoin_bitcoin_sync_interval_seconds > 3600)
 			{

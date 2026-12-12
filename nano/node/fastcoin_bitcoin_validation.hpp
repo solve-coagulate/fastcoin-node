@@ -1,0 +1,71 @@
+// Copyright (c) 2026 Fastcoin contributors
+// Distributed under the BSD 3-Clause License. See the LICENSE file.
+#pragma once
+
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger_store.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <string>
+#include <vector>
+
+namespace nano::fastcoin
+{
+enum class bitcoin_header_result
+{
+	valid,
+	missing_parent,
+	invalid
+};
+
+enum class bitcoin_evidence_result
+{
+	valid,
+	immature,
+	missing_header,
+	invalid
+};
+
+struct bitcoin_transaction_output
+{
+	uint64_t satoshis{};
+	std::vector<uint8_t> script;
+};
+
+/** Validate a candidate header, persist its cumulative work, and update the best-work chain. */
+bitcoin_header_result validate_bitcoin_header (
+nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
+nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const &);
+
+/** Check raw transaction txid and its Merkle branch against the validated best chain and maturity. */
+bitcoin_evidence_result validate_bitcoin_evidence (
+nano::store::ledger_store &, nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis,
+nano::store::ledger::fastcoin_bitcoin_evidence const &, uint32_t required_confirmations);
+
+/** Parse a serialized Bitcoin transaction and return its non-witness txid and outputs. */
+bool parse_bitcoin_transaction (
+std::vector<uint8_t> const &, nano::bitcoin::hash_bytes & txid, std::vector<bitcoin_transaction_output> & outputs);
+
+/** Electrum script hashes are SHA256(script) with the digest bytes reversed for display. */
+nano::bitcoin::hash_bytes electrum_script_hash (std::vector<uint8_t> const & script);
+
+/** Claim verifier backed by independently validated headers and trusted evidence in the node store. */
+class stored_bitcoin_claim_verifier final : public nano::fastcoin::claim_verifier
+{
+public:
+	stored_bitcoin_claim_verifier (nano::store::ledger_store &, std::string network, uint32_t required_confirmations,
+	std::shared_ptr<nano::fastcoin::claim_verifier const> primary = {});
+	state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override;
+
+private:
+	nano::store::ledger_store & store;
+	std::string network;
+	nano::bitcoin::hash_bytes genesis;
+	uint32_t required_confirmations;
+	std::shared_ptr<nano::fastcoin::claim_verifier const> primary;
+};
+}

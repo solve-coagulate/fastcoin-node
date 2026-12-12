@@ -15,9 +15,11 @@ add_executable(
   fastcoin_node_lifecycle.cpp
   fastcoin_network.cpp
   fastcoin_profiles.cpp
-  fastcoin_verifier_timeout.cpp
+  fastcoin_spv_sources.cpp
   fastcoin_amount.cpp
   fastcoin_outpoint_store.cpp
+  fastcoin_bitcoin_evidence_store.cpp
+  fastcoin_bitcoin_validation.cpp
   block_store.cpp
   block_processor.cpp
   block_rebroadcaster.cpp

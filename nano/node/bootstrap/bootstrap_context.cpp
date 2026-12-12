@@ -7,6 +7,7 @@
 #include <nano/messages/common.hpp>
 #include <nano/node/block_processor.hpp>
 #include <nano/node/bootstrap/bootstrap_context.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/bootstrap/database_strategy.hpp>
 #include <nano/node/bootstrap/dependency_strategy.hpp>
 #include <nano/node/bootstrap/frontier_strategy.hpp>
@@ -38,11 +39,16 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 	config{ *node_config_a.bootstrap },
 	network_constants{ node_config_a.network_params.network },
 	ledger{ ledger_a },
+	unchecked{ node_a.unchecked },
 	ledger_notifications{ ledger_notifications_a },
 	block_processor{ block_processor_a },
 	network{ network_a },
 	stats{ stat_a },
 	logger{ logger_a },
+	bitcoin_genesis{ nano::fastcoin::bitcoin_genesis (node_config_a.fastcoin_bitcoin_network) },
+	bitcoin_network{ node_config_a.fastcoin_bitcoin_network },
+	bitcoin_required_confirmations{ node_config_a.fastcoin_bitcoin_required_confirmations },
+	fastcoin_bitcoin_enabled{ node_config_a.fastcoin_bitcoin_enabled },
 	priority_strat_impl{ std::make_unique<priority_strategy> (*this) },
 	priority_strat{ *priority_strat_impl },
 	database_strat_impl{ std::make_unique<database_strategy> (*this) },
@@ -231,6 +237,14 @@ bool bootstrap_context::send (std::shared_ptr<nano::transport::channel> const & 
 		void operator() (blocks_random_query const & query) const
 		{
 			logger.debug (nano::log::type::bootstrap, "Requesting {} random blocks from: {} ({})", query.hashes.size (), channel, source);
+		}
+		void operator() (bitcoin_evidence_query const & query) const
+		{
+			logger.debug (nano::log::type::bootstrap, "Requesting Bitcoin claim evidence for {} from: {} ({})", query.txid, channel, source);
+		}
+		void operator() (bitcoin_headers_query const & query) const
+		{
+			logger.debug (nano::log::type::bootstrap, "Requesting Bitcoin headers with {} locator points from: {} ({})", query.locator.size (), channel, source);
 		}
 	};
 	std::visit (log_visitor{ logger, channel, to_string (source) }, tag.query);
@@ -752,6 +766,14 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 			// A blocks_random response reuses the blocks_payload format
 			return type == query_type::blocks_by_hash || type == query_type::blocks_by_account || type == query_type::blocks_random;
 		}
+		bool operator() (const nano::messages::asc_pull_ack::blocks_random_evidence_payload & response) const
+		{
+			return type == query_type::blocks_random || type == query_type::bitcoin_evidence;
+		}
+		bool operator() (const nano::messages::asc_pull_ack::bitcoin_headers_payload & response) const
+		{
+			return type == query_type::bitcoin_headers;
+		}
 		bool operator() (const nano::messages::asc_pull_ack::account_info_payload & response) const
 		{
 			return type == query_type::account_info_by_hash;
@@ -805,7 +827,7 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload co
 	debug_assert (!mutex.try_lock ());
 
 	// A blocks_random response reuses the blocks_payload format but belongs to the topology strategy
-	if (tag.type () == query_type::blocks_random)
+	if (tag.type () == query_type::blocks_random || tag.type () == query_type::bitcoin_evidence)
 	{
 		return topo_strat.process (response, tag);
 	}
@@ -853,6 +875,18 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload co
 	}
 
 	return result != verify_result::invalid;
+}
+
+bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag)
+{
+	debug_assert (!mutex.try_lock ());
+	return topo_strat.process (response, tag);
+}
+
+bool bootstrap_context::process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag)
+{
+	debug_assert (!mutex.try_lock ());
+	return topo_strat.process (response, tag);
 }
 
 void bootstrap_context::submit_blocks (std::deque<std::shared_ptr<nano::block>> blocks, async_tag const & tag)
