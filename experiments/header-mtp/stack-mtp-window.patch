@@ -1,0 +1,90 @@
+--- a/bitcoin_spv/src/header_chain.rs
++++ b/bitcoin_spv/src/header_chain.rs
+@@ -441,20 +441,25 @@
+         height: u32,
+         now_seconds: u64,
+     ) -> Result<(), HeaderChainError> {
+-        let mut timestamps = Vec::with_capacity(11);
++        // Median-time-past is checked for every header during provider catch-up.
++        // Keep its 11-entry window on the stack to avoid one heap allocation
++        // per validated header.
++        let mut timestamps = [0u32; 11];
++        let mut timestamp_count = 0;
+         let mut hash = header.prev_blockhash;
+         for _ in 0..11 {
+             let Some(entry) = self.entries.get(&hash) else {
+                 break;
+             };
+-            timestamps.push(entry.header.time);
++            timestamps[timestamp_count] = entry.header.time;
++            timestamp_count += 1;
+             if entry.height == 0 {
+                 break;
+             }
+             hash = entry.header.prev_blockhash;
+         }
+-        timestamps.sort_unstable();
+-        if !timestamps.is_empty() && header.time <= timestamps[timestamps.len() / 2] {
++        timestamps[..timestamp_count].sort_unstable();
++        if timestamp_count > 0 && header.time <= timestamps[timestamp_count / 2] {
+             return Err(HeaderChainError::MedianTimePast);
+         }
+ 
+@@ -578,5 +583,57 @@
+         BitcoinNetwork::Mainnet => Network::Bitcoin,
+         BitcoinNetwork::Testnet4 => Network::Testnet4,
+         BitcoinNetwork::Regtest => Network::Regtest,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use bitcoin::{
++        TxMerkleNode,
++        block::{Header, Version},
++        consensus::serialize,
++        hashes::Hash,
++        pow::CompactTarget,
++    };
++
++    use super::{BitcoinNetwork, HeaderChain, HeaderChainError};
++
++    fn mine_regtest_header(previous: bitcoin::BlockHash, time: u32) -> Header {
++        let mut header = Header {
++            version: Version::from_consensus(1),
++            prev_blockhash: previous,
++            merkle_root: TxMerkleNode::all_zeros(),
++            time,
++            bits: CompactTarget::from_consensus(0x207f_ffff),
++            nonce: 0,
++        };
++        while header.validate_pow(header.bits.into()).is_err() {
++            header.nonce += 1;
++        }
++        header
++    }
++
++    #[test]
++    fn median_time_past_rejects_header_at_the_window_median() {
++        let mut chain = HeaderChain::new(BitcoinNetwork::Regtest);
++        let params = bitcoin::consensus::Params::new(bitcoin::Network::Regtest);
++        let genesis_time = bitcoin::blockdata::constants::genesis_block(&params)
++            .header
++            .time;
++        let mut previous = chain.tip_hash();
++
++        for height in 1..=11 {
++            let header = mine_regtest_header(previous, genesis_time + height * 600);
++            chain
++                .accept_header(&serialize(&header), u64::from(header.time) + 3_600)
++                .unwrap();
++            previous = header.block_hash();
++        }
++
++        let at_median = mine_regtest_header(previous, genesis_time + 6 * 600);
++        assert!(matches!(
++            chain.stage_header(&serialize(&at_median), u64::from(at_median.time) + 3_600),
++            Err(HeaderChainError::MedianTimePast)
++        ));
+     }
+ }

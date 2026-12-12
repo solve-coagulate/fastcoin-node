@@ -89,31 +89,28 @@ impl BitcoinProviderSync {
             loop {
                 match provider.best_height(network).await {
                     Ok(best_height) => {
-                        let mut next_height = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
+                        let next_height = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
                             Ok(height) => height,
                             Err(error) => {
                                 tracing::warn!(%error, "Bitcoin SPV provider fork discovery failed");
                                 best_height.saturating_add(1)
                             }
                         };
-                        while next_height <= best_height && !cancellation.is_cancelled() {
-                            match sync_provider_batch(
+                        if next_height <= best_height && !cancellation.is_cancelled() {
+                            if let Err(error) = sync_provider_batches(
                                 network,
-                                provider.as_ref(),
+                                provider.clone(),
                                 &verifier,
                                 &ledger,
                                 &header_update_lock,
+                                &cancellation,
+                                MAX_PROVIDER_HEADER_BATCH,
                                 next_height,
                                 best_height,
                             )
                             .await
                             {
-                                Ok(Some(height)) => next_height = height,
-                                Ok(None) => break,
-                                Err(error) => {
-                                    tracing::warn!(%error, "Bitcoin SPV provider header sync failed");
-                                    break;
-                                }
+                                tracing::warn!(%error, "Bitcoin SPV provider header sync failed");
                             }
                         }
                     }
@@ -319,6 +316,7 @@ async fn find_provider_fork(
     }
 }
 
+#[cfg(test)]
 async fn sync_provider_batch(
     network: BitcoinNetwork,
     provider: &dyn BitcoinEvidenceProvider,
@@ -339,6 +337,118 @@ async fn sync_provider_batch(
         .checked_add(count - 1)
         .ok_or_else(|| anyhow::anyhow!("Bitcoin provider batch height overflow"))?;
     let headers = provider.fetch_headers(network, start_height, count).await?;
+    apply_provider_headers(
+        verifier,
+        ledger,
+        header_update_lock,
+        count,
+        best_height,
+        last_height,
+        headers,
+    )
+}
+
+async fn sync_provider_batches(
+    network: BitcoinNetwork,
+    provider: Arc<FailoverBitcoinProvider>,
+    verifier: &BitcoinSpvVerifier,
+    ledger: &Ledger,
+    header_update_lock: &Mutex<()>,
+    cancellation: &CancellationToken,
+    batch_limit: u32,
+    mut start_height: u32,
+    best_height: u32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        batch_limit > 0,
+        "Bitcoin provider batch limit must be positive"
+    );
+    let mut pending: Option<(
+        u32,
+        u32,
+        JoinHandle<Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>>,
+    )> = None;
+
+    while start_height <= best_height && !cancellation.is_cancelled() {
+        let (batch_start, count, fetch) = match pending.take() {
+            Some(batch) => batch,
+            None => {
+                let count = provider_batch_count(start_height, best_height, batch_limit);
+                (
+                    start_height,
+                    count,
+                    spawn_provider_header_batch(provider.clone(), network, start_height, count),
+                )
+            }
+        };
+        let headers = fetch.await??;
+        let last_height = batch_start
+            .checked_add(count - 1)
+            .ok_or_else(|| anyhow::anyhow!("Bitcoin provider batch height overflow"))?;
+        let next_start = (last_height < best_height).then_some(last_height + 1);
+
+        // Fetch the next batch while this one is validated and written to LMDB.
+        let mut finished = next_start.is_none() || cancellation.is_cancelled();
+        if let Some(next_start) = next_start.filter(|_| !cancellation.is_cancelled()) {
+            let next_count = provider_batch_count(next_start, best_height, batch_limit);
+            pending = Some((
+                next_start,
+                next_count,
+                spawn_provider_header_batch(provider.clone(), network, next_start, next_count),
+            ));
+            start_height = next_start;
+            finished = false;
+        }
+
+        if let Err(error) = apply_provider_headers(
+            verifier,
+            ledger,
+            header_update_lock,
+            count,
+            best_height,
+            last_height,
+            headers,
+        ) {
+            if let Some((_, _, fetch)) = pending.take() {
+                fetch.abort();
+            }
+            return Err(error);
+        }
+        if finished {
+            break;
+        }
+    }
+    if let Some((_, _, fetch)) = pending {
+        fetch.abort();
+    }
+    Ok(())
+}
+
+fn provider_batch_count(start_height: u32, best_height: u32, batch_limit: u32) -> u32 {
+    best_height
+        .saturating_sub(start_height)
+        .saturating_add(1)
+        .min(batch_limit)
+}
+
+fn spawn_provider_header_batch(
+    provider: Arc<FailoverBitcoinProvider>,
+    network: BitcoinNetwork,
+    start_height: u32,
+    count: u32,
+) -> JoinHandle<Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>> {
+    tokio::spawn(async move { provider.fetch_headers(network, start_height, count).await })
+}
+
+fn apply_provider_headers(
+    verifier: &BitcoinSpvVerifier,
+    ledger: &Ledger,
+    header_update_lock: &Mutex<()>,
+    count: u32,
+    best_height: u32,
+    last_height: u32,
+    headers: Vec<[u8; 80]>,
+) -> anyhow::Result<Option<u32>> {
     anyhow::ensure!(
         headers.len() == count as usize,
         "Bitcoin provider returned {} headers for a requested batch of {count}",
@@ -452,9 +562,16 @@ mod tests {
             start_height: u32,
             count: u32,
         ) -> Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError> {
-            assert_eq!(start_height, 1);
-            assert_eq!(count, self.headers.len() as u32);
-            Ok(self.headers.clone())
+            let start = usize::try_from(start_height.saturating_sub(1)).unwrap();
+            let end = start.saturating_add(count as usize);
+            self.headers
+                .get(start..end)
+                .map(<[_]>::to_vec)
+                .ok_or_else(|| {
+                    fastcoin_bitcoin_spv::BitcoinProviderError::Malformed(
+                        "requested fake header range is unavailable".to_owned(),
+                    )
+                })
         }
     }
 
@@ -483,6 +600,21 @@ mod tests {
             }
         }
         panic!("could not find regtest header with the requested proof-of-work state")
+    }
+
+    fn mine_regtest_header(previous: bitcoin::BlockHash, time: u32) -> bitcoin::block::Header {
+        let mut header = block::Header {
+            version: block::Version::from_consensus(1),
+            prev_blockhash: previous,
+            merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+            time,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        while header.validate_pow(header.bits.into()).is_err() {
+            header.nonce += 1;
+        }
+        header
     }
 
     #[test]
@@ -589,6 +721,49 @@ mod tests {
         assert_eq!(
             store.get_header_record(&txn, &header_hash).unwrap(),
             Some(raw_header.as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_header_batches_are_fetched_ahead_and_applied_in_order() {
+        let first = mine_regtest_child(true);
+        let second = mine_regtest_header(first.block_hash(), first.time + 600);
+        let headers = [first, second]
+            .into_iter()
+            .map(|header| serialize(&header).try_into().unwrap())
+            .collect();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
+            FakeHeaderProvider { headers },
+        )]));
+        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
+        let ledger = Ledger::new_null();
+
+        sync_provider_batches(
+            BitcoinNetwork::Regtest,
+            provider,
+            &verifier,
+            &ledger,
+            &Mutex::new(()),
+            &CancellationToken::new(),
+            1,
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(verifier.tip_height(), 2);
+        let txn = ledger.store.begin_read();
+        let active_tip = ledger
+            .store
+            .bitcoin_spv
+            .get_active_tip(&txn)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_tip.height, 2);
+        assert_eq!(
+            ledger.store.bitcoin_spv.get_active_hash(&txn, 2).unwrap(),
+            Some(second.block_hash().to_byte_array())
         );
     }
 

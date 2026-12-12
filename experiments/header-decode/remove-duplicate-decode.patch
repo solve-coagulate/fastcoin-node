@@ -1,0 +1,37 @@
+diff --git a/bitcoin_spv/src/verifier.rs b/bitcoin_spv/src/verifier.rs
+index 27fc1cf40..bfca5f36e 100644
+--- a/bitcoin_spv/src/verifier.rs
++++ b/bitcoin_spv/src/verifier.rs
+@@ -103,14 +103,14 @@ impl BitcoinSpvVerifier {
+         raw_header: &[u8],
+         now_seconds: u64,
+     ) -> Result<(HeaderAcceptance, [u8; 32]), HeaderChainError> {
+-        let header: bitcoin::block::Header = deserialize(raw_header)
+-            .map_err(|error| HeaderChainError::MalformedHeader(error.to_string()))?;
+-        let hash = header.block_hash().to_byte_array();
+-        let acceptance = self
++        let mut headers = self
+             .headers
+             .lock()
+-            .expect("Bitcoin header-chain mutex poisoned")
+-            .accept_header(raw_header, now_seconds)?;
++            .expect("Bitcoin header-chain mutex poisoned");
++        let candidate = headers.stage_header(raw_header, now_seconds)?;
++        let hash = candidate.hash().to_byte_array();
++        let acceptance = candidate.acceptance().clone();
++        headers.commit_header(candidate)?;
+         Ok((acceptance, hash))
+     }
+ 
+@@ -126,10 +126,8 @@ impl BitcoinSpvVerifier {
+             .lock()
+             .expect("Bitcoin header-chain mutex poisoned");
+         let base_tip = current.tip_hash();
+-        let header: bitcoin::block::Header = deserialize(raw_header)
+-            .map_err(|error| HeaderChainError::MalformedHeader(error.to_string()))?;
+-        let hash = header.block_hash().to_byte_array();
+         let candidate = current.stage_header(raw_header, now_seconds)?;
++        let hash = candidate.hash().to_byte_array();
+         let acceptance = candidate.acceptance().clone();
+         let tip_height = match &acceptance {
+             HeaderAcceptance::NewBestChain { tip_height, .. } => *tip_height,
