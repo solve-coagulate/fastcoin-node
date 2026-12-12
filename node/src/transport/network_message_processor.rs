@@ -159,21 +159,15 @@ impl NetworkMessageProcessor {
         if channel.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS == 0 {
             return;
         }
-        if self
-            .outstanding_bitcoin_requests
-            .lock()
-            .unwrap()
-            .values()
-            .any(|request| {
-                request.channel_id == channel.channel_id()
-                    && matches!(request.kind, BitcoinPeerRequestKind::Headers)
-            })
-        {
+        let mut outstanding = self.outstanding_bitcoin_requests.lock().unwrap();
+        if outstanding.values().any(|request| {
+            request.channel_id == channel.channel_id()
+                && matches!(request.kind, BitcoinPeerRequestKind::Headers)
+        }) {
             return;
         }
-
         let id = self.next_bitcoin_request_id.fetch_add(1, Ordering::Relaxed);
-        self.outstanding_bitcoin_requests.lock().unwrap().insert(
+        outstanding.insert(
             id,
             OutstandingBitcoinPeerRequest {
                 channel_id: channel.channel_id(),
@@ -181,6 +175,7 @@ impl NetworkMessageProcessor {
                 last_sent: Instant::now(),
             },
         );
+        drop(outstanding);
         let sent = self.send_bitcoin_peer_request(id, BitcoinPeerRequestKind::Headers, channel);
         tracing::debug!(
             target: "fastcoin_peer_sync",
@@ -543,15 +538,6 @@ impl NetworkMessageProcessor {
                     self.defer_bitcoin_peer_request(response.id);
                     return true;
                 }
-                let expected_base = if payload.start_height == 0 {
-                    verifier.active_hash_bytes(0)
-                } else {
-                    verifier.active_hash_bytes(payload.start_height - 1)
-                };
-                if expected_base != Some(payload.base_hash) {
-                    self.defer_bitcoin_peer_request(response.id);
-                    return true;
-                }
                 tracing::debug!(
                     target: "fastcoin_peer_sync",
                     request_id = response.id,
@@ -561,81 +547,127 @@ impl NetworkMessageProcessor {
                     "Received candidate Bitcoin headers"
                 );
                 let mut batch_persistence_failed = false;
+                let mut current_request_finished = false;
+                let mut stale_request = false;
+                let mut stale_base = false;
                 {
                     let _update_guard = self.header_update_lock.lock().unwrap();
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let is_tip_extension = payload.start_height
-                        == verifier.tip_height().saturating_add(1)
-                        && payload.base_hash == verifier.tip_hash_bytes();
-                    let mut batched = false;
-                    if is_tip_extension {
-                        let batch_started = Instant::now();
-                        match verifier.with_active_extension_batch(&payload.headers, now, |batch| {
-                            crate::bitcoin_provider_sync::persist_header_extension_batch(
-                                &self.ledger,
-                                batch,
+                    let current_request = self
+                        .outstanding_bitcoin_requests
+                        .lock()
+                        .unwrap()
+                        .get(&response.id)
+                        .copied();
+                    if !current_request.is_some_and(|current| {
+                        current.channel_id == channel.channel_id()
+                            && matches!(current.kind, BitcoinPeerRequestKind::Headers)
+                    }) {
+                        stale_request = true;
+                    }
+                    let expected_base = if payload.start_height == 0 {
+                        verifier.active_hash_bytes(0)
+                    } else {
+                        verifier.active_hash_bytes(payload.start_height - 1)
+                    };
+                    if !stale_request && expected_base != Some(payload.base_hash) {
+                        stale_base = true;
+                    }
+                    if stale_request || stale_base {
+                        // Recheck identity and ancestry after waiting for an earlier ACK to finish.
+                    } else {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let is_tip_extension = payload.start_height
+                            == verifier.tip_height().saturating_add(1)
+                            && payload.base_hash == verifier.tip_hash_bytes();
+                        let mut batched = false;
+                        if is_tip_extension {
+                            let batch_started = Instant::now();
+                            match verifier.with_active_extension_batch(
                                 &payload.headers,
-                            )
-                        }) {
-                            Ok(Some(Ok(()))) => {
-                                batched = true;
-                                tracing::debug!(
-                                    target: "fastcoin_peer_sync",
-                                    start_height = payload.start_height,
-                                    header_count = payload.headers.len(),
-                                    elapsed_ms = batch_started.elapsed().as_millis(),
-                                    "Persisted Bitcoin header batch in one transaction"
-                                );
+                                now,
+                                |batch| {
+                                    crate::bitcoin_provider_sync::persist_header_extension_batch(
+                                        &self.ledger,
+                                        batch,
+                                        &payload.headers,
+                                    )
+                                },
+                            ) {
+                                Ok(Some(Ok(()))) => {
+                                    batched = true;
+                                    if payload.headers.len()
+                                        == BitcoinHeadersAckPayload::MAX_HEADERS
+                                    {
+                                        current_request_finished = true;
+                                        self.finish_bitcoin_peer_request(response.id);
+                                    }
+                                    tracing::debug!(
+                                        target: "fastcoin_peer_sync",
+                                        start_height = payload.start_height,
+                                        header_count = payload.headers.len(),
+                                        elapsed_ms = batch_started.elapsed().as_millis(),
+                                        "Persisted Bitcoin header batch in one transaction"
+                                    );
+                                }
+                                Ok(None) => {}
+                                Ok(Some(Err(error))) => {
+                                    batch_persistence_failed = true;
+                                    tracing::warn!(
+                                        target: "fastcoin_peer_sync",
+                                        %error,
+                                        "Bitcoin header batch persistence failed; retaining request for retry"
+                                    );
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        target: "fastcoin_peer_sync",
+                                        %error,
+                                        "Bitcoin header batch validation failed; retrying headers individually"
+                                    );
+                                }
                             }
-                            Ok(None) => {}
-                            Ok(Some(Err(error))) => {
-                                batch_persistence_failed = true;
-                                tracing::warn!(
-                                    target: "fastcoin_peer_sync",
-                                    %error,
-                                    "Bitcoin header batch persistence failed; retaining request for retry"
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "fastcoin_peer_sync",
-                                    %error,
-                                    "Bitcoin header batch validation failed; retrying headers individually"
-                                );
+                        }
+                        if !batched && !batch_persistence_failed {
+                            for header in &payload.headers {
+                                let Ok(staged) = verifier.stage_header_record(header, now) else {
+                                    break;
+                                };
+                                if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
+                                    continue;
+                                }
+                                if crate::bitcoin_provider_sync::persist_header(
+                                    &self.ledger,
+                                    &staged,
+                                    header,
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                if verifier.commit_staged_header(staged).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                    if !batched && !batch_persistence_failed {
-                        for header in &payload.headers {
-                            let Ok(staged) = verifier.stage_header_record(header, now) else {
-                                break;
-                            };
-                            if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
-                                continue;
-                            }
-                            if crate::bitcoin_provider_sync::persist_header(
-                                &self.ledger,
-                                &staged,
-                                header,
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
-                            if verifier.commit_staged_header(staged).is_err() {
-                                break;
-                            }
-                        }
-                    }
+                }
+                if stale_request {
+                    return true;
+                }
+                if stale_base {
+                    self.defer_bitcoin_peer_request(response.id);
+                    return true;
                 }
                 self.wake_peer_evidence_dependencies();
                 if batch_persistence_failed {
                     self.defer_bitcoin_peer_request(response.id);
                 } else if payload.headers.len() == BitcoinHeadersAckPayload::MAX_HEADERS {
-                    self.finish_bitcoin_peer_request(response.id);
+                    if !current_request_finished {
+                        self.finish_bitcoin_peer_request(response.id);
+                    }
                     self.request_headers_from_peer(channel);
                 } else {
                     // Poll again later: the peer may still be catching its Bitcoin headers up.
@@ -1161,7 +1193,21 @@ mod bitcoin_header_peer_tests {
             block_queue.clone(),
             Arc::new(SteadyClock::new_null()),
         );
-        let sender = Arc::new(Mutex::new(MessageSender::new_null()));
+        let header_update_lock = Arc::new(Mutex::new(()));
+        let callback_saw_unlocked_state = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_verifier = verifier.clone();
+        let callback_lock = header_update_lock.clone();
+        let callback_saw_unlocked_state_clone = callback_saw_unlocked_state.clone();
+        let mut message_sender = MessageSender::new_null();
+        message_sender.set_published_callback(Arc::new(move |_, _| {
+            let update_lock_is_free = callback_lock.try_lock().is_ok();
+            let verifier_is_usable = callback_verifier.tip_height() > 0;
+            callback_saw_unlocked_state_clone.store(
+                update_lock_is_free && verifier_is_usable,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        let sender = Arc::new(Mutex::new(message_sender));
         let sent = sender.lock().unwrap().track();
         let processor = NetworkMessageProcessor::new(
             Stats::default().into(),
@@ -1179,7 +1225,7 @@ mod bitcoin_header_peer_tests {
             Some(verifier.clone()),
             None,
             unchecked_reenqueuer,
-            Arc::new(Mutex::new(())),
+            header_update_lock,
             sender,
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
@@ -1204,13 +1250,13 @@ mod bitcoin_header_peer_tests {
         let params = Params::new(BitcoinNetworkType::Regtest);
         let mut parent = bitcoin::blockdata::constants::genesis_block(&params).header;
         let base_hash = source_verifier.genesis_hash_bytes();
-        let mut headers: Vec<[u8; 80]> =
-            Vec::with_capacity(BitcoinHeadersAckPayload::MAX_HEADERS + 1);
+        let two_batches = BitcoinHeadersAckPayload::MAX_HEADERS * 2;
+        let mut headers: Vec<[u8; 80]> = Vec::with_capacity(two_batches + 1);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        for _ in 0..=BitcoinHeadersAckPayload::MAX_HEADERS {
+        for _ in 0..=two_batches {
             let mut candidate = Header {
                 version: Version::from_consensus(1),
                 prev_blockhash: parent.block_hash(),
@@ -1249,11 +1295,9 @@ mod bitcoin_header_peer_tests {
             .insert(
                 waiting_dependency,
                 (
-                    BitcoinHeadersAckPayload::MAX_HEADERS as u32,
+                    two_batches as u32,
                     source_verifier
-                        .header_hash_bytes(
-                            &headers[BitcoinHeadersAckPayload::MAX_HEADERS as usize - 1],
-                        )
+                        .header_hash_bytes(&headers[two_batches - 1])
                         .unwrap(),
                 ),
             );
@@ -1275,6 +1319,7 @@ mod bitcoin_header_peer_tests {
             }),
         };
         assert!(processor.process_bitcoin_peer_response(response, &channel));
+        assert!(callback_saw_unlocked_state.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
             verifier.tip_height(),
             BitcoinHeadersAckPayload::MAX_HEADERS as u32
@@ -1325,18 +1370,23 @@ mod bitcoin_header_peer_tests {
         );
         drop(read);
 
-        let continuation = sent
+        let continuations = sent
             .output()
             .into_iter()
-            .find_map(|event| match event.message {
+            .filter_map(|event| match event.message {
                 Message::AscPullReq(request) => match request.req_type {
                     AscPullReqType::BitcoinHeaders(payload) => Some((request.id, payload)),
                     _ => None,
                 },
                 _ => None,
-            });
-        let (continuation_id, continuation) =
-            continuation.expect("full response should request the next header batch");
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            continuations.len(),
+            1,
+            "one continuation is requested after the batch commits"
+        );
+        let (continuation_id, continuation) = continuations.into_iter().next().unwrap();
         assert_eq!(
             continuation.count,
             BitcoinHeadersAckPayload::MAX_HEADERS as u16
@@ -1344,6 +1394,31 @@ mod bitcoin_header_peer_tests {
         assert_eq!(
             continuation.bitcoin_genesis,
             genesis_hash(BitcoinNetwork::Regtest).to_byte_array()
+        );
+        assert_eq!(
+            continuation.locator.first().unwrap().height,
+            BitcoinHeadersAckPayload::MAX_HEADERS as u32
+        );
+        assert_eq!(
+            continuation.locator.first().unwrap().hash,
+            verifier.tip_hash_bytes()
+        );
+        assert_eq!(continuation.locator.last().unwrap().height, 0);
+        assert_eq!(
+            continuation.locator.last().unwrap().hash,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array()
+        );
+        assert!(
+            continuation
+                .locator
+                .windows(2)
+                .all(|points| points[0].height > points[1].height)
+        );
+        processor.request_headers_from_peer(&channel);
+        assert_eq!(
+            sent.output().len(),
+            1,
+            "a channel has one outstanding request"
         );
 
         let second_response = AscPullAck {
@@ -1356,14 +1431,57 @@ mod bitcoin_header_peer_tests {
                     .unwrap(),
                 tip_height: headers.len() as u32,
                 tip_hash: parent.block_hash().to_byte_array(),
-                headers: vec![headers[BitcoinHeadersAckPayload::MAX_HEADERS]],
+                headers: headers
+                    [BitcoinHeadersAckPayload::MAX_HEADERS as usize..two_batches as usize]
+                    .to_vec(),
             }),
         };
         assert!(processor.process_bitcoin_peer_response(second_response, &channel));
-        assert_eq!(
-            verifier.tip_height(),
-            BitcoinHeadersAckPayload::MAX_HEADERS as u32 + 1
+        assert_eq!(verifier.tip_height(), two_batches as u32);
+        assert!(
+            processor
+                .pending_peer_evidence_dependencies
+                .lock()
+                .unwrap()
+                .contains_key(&waiting_dependency)
         );
+        let continuations = sent
+            .output()
+            .into_iter()
+            .filter_map(|event| match event.message {
+                Message::AscPullReq(request) => match request.req_type {
+                    AscPullReqType::BitcoinHeaders(payload) => Some((request.id, payload)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            continuations.len(),
+            2,
+            "both full batches request a continuation"
+        );
+        assert_eq!(continuations[1].1.locator[0].height, two_batches as u32);
+        assert_eq!(
+            continuations[1].1.count,
+            BitcoinHeadersAckPayload::MAX_HEADERS as u16
+        );
+        assert_eq!(
+            processor.outstanding_bitcoin_requests.lock().unwrap().len(),
+            1
+        );
+        let third_response = AscPullAck {
+            id: continuations[1].0,
+            pull_type: AscPullAckType::BitcoinHeaders(BitcoinHeadersAckPayload {
+                bitcoin_genesis: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+                start_height: two_batches as u32 + 1,
+                base_hash: verifier.active_hash_bytes(two_batches as u32).unwrap(),
+                tip_height: headers.len() as u32,
+                tip_hash: parent.block_hash().to_byte_array(),
+                headers: vec![headers[two_batches]],
+            }),
+        };
+        assert!(processor.process_bitcoin_peer_response(third_response, &channel));
         assert!(
             !processor
                 .pending_peer_evidence_dependencies
@@ -1428,6 +1546,7 @@ mod bitcoin_header_peer_tests {
         txn.commit();
 
         let sender = Arc::new(Mutex::new(MessageSender::new_null()));
+        let sent = sender.lock().unwrap().track();
         let processor = NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
@@ -1472,32 +1591,37 @@ mod bitcoin_header_peer_tests {
         })
         .unwrap();
         let params = Params::new(BitcoinNetworkType::Regtest);
-        let parent = bitcoin::blockdata::constants::genesis_block(&params).header;
-        let mut candidate = Header {
-            version: Version::from_consensus(1),
-            prev_blockhash: parent.block_hash(),
-            merkle_root: TxMerkleNode::all_zeros(),
-            time: parent.time + 600,
-            bits: parent.bits,
-            nonce: 0,
-        };
+        let mut parent = bitcoin::blockdata::constants::genesis_block(&params).header;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let raw_header = loop {
-            let raw = serialize(&candidate);
-            match source.stage_header_record(&raw, now) {
-                Ok(staged) => {
-                    source.commit_staged_header(staged).unwrap();
-                    break <[u8; 80]>::try_from(raw).unwrap();
+        let mut raw_headers = Vec::with_capacity(BitcoinHeadersAckPayload::MAX_HEADERS);
+        for _ in 0..BitcoinHeadersAckPayload::MAX_HEADERS {
+            let mut candidate = Header {
+                version: Version::from_consensus(1),
+                prev_blockhash: parent.block_hash(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: parent.time + 600,
+                bits: parent.bits,
+                nonce: 0,
+            };
+            let raw_header = loop {
+                let raw = serialize(&candidate);
+                match source.stage_header_record(&raw, now) {
+                    Ok(staged) => {
+                        source.commit_staged_header(staged).unwrap();
+                        break <[u8; 80]>::try_from(raw).unwrap();
+                    }
+                    Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                        candidate.nonce += 1;
+                    }
+                    Err(error) => panic!("unexpected regtest header error: {error}"),
                 }
-                Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
-                    candidate.nonce += 1;
-                }
-                Err(error) => panic!("unexpected regtest header error: {error}"),
-            }
-        };
+            };
+            parent = bitcoin::consensus::deserialize(&raw_header).unwrap();
+            raw_headers.push(raw_header);
+        }
 
         assert!(processor.process_bitcoin_peer_response(
             AscPullAck {
@@ -1506,9 +1630,9 @@ mod bitcoin_header_peer_tests {
                     bitcoin_genesis: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
                     start_height: 1,
                     base_hash: verifier.genesis_hash_bytes(),
-                    tip_height: 1,
+                    tip_height: raw_headers.len() as u32,
                     tip_hash: source.tip_hash_bytes(),
-                    headers: vec![raw_header],
+                    headers: raw_headers,
                 }),
             },
             &channel,
@@ -1521,6 +1645,15 @@ mod bitcoin_header_peer_tests {
                 .lock()
                 .unwrap()
                 .contains_key(&REQUEST_ID)
+        );
+        assert_eq!(
+            processor.outstanding_bitcoin_requests.lock().unwrap().len(),
+            1,
+            "the failed batch leaves only its request retryable"
+        );
+        assert!(
+            sent.output().is_empty(),
+            "failed persistence requests no continuation"
         );
         let read = ledger.store.begin_read();
         let store = &ledger.store.bitcoin_spv;
