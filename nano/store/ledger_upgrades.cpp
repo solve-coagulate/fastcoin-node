@@ -454,7 +454,7 @@ void ledger_store::upgrade_v33_to_v34 ()
 	{
 		auto transaction = backend.tx_begin_write ();
 		release_assert (backend.get_version (transaction) == 33, "unexpected version during upgrade", std::to_string (backend.get_version (transaction)));
-		backend.set_version (transaction, version_current);
+		backend.set_version (transaction, 34);
 	}
 	backend.close ();
 	logger.info (nano::log::type::ledger_upgrade, "Upgrading database from v33 to v34 completed");
