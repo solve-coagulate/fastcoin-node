@@ -32,6 +32,26 @@ namespace fastcoin
 	/** Return the configured Bitcoin chain ID in outpoint-key byte order. */
 	nano::bitcoin::hash_bytes bitcoin_genesis (std::string const & network);
 
+	struct wallet_deposit
+	{
+		nano::link txid;
+		uint64_t satoshis{};
+		uint32_t output_count{};
+		uint32_t confirmations{};
+	bool provider_reports_confirmed{};
+		bool proof_verified{};
+		bool mature{};
+		uint32_t claimed_output_count{};
+		uint64_t unclaimed_satoshis{};
+	};
+
+	struct wallet_deposit_page
+	{
+		std::vector<wallet_deposit> deposits;
+		std::optional<uint32_t> next_offset;
+		bool providers_available{};
+	};
+
 	/** Fetches candidate data from optional, untrusted Electrum SPV providers. */
 	class bitcoin_service final : public claim_verifier
 	{
@@ -51,6 +71,8 @@ namespace fastcoin
 		void set_claim_revalidation_trigger (std::function<void ()>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
+		/** Discover deposits from provider script histories; locally verify confirmations before reporting them. */
+		wallet_deposit_page wallet_deposits (nano::account const &, uint32_t offset = 0);
 
 	private:
 		friend class nano::node;

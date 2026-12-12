@@ -55,6 +55,191 @@ std::string bitcoin_network_label (std::string const & network)
 	return network;
 }
 
+class bitcoin_deposits final : public QWidget
+{
+public:
+	explicit bitcoin_deposits (nano_qt::wallet & wallet_a, QWidget * parent) :
+		QWidget{ parent }, wallet{ wallet_a.shared_from_this () }, account{ wallet_a.account }
+	{
+		auto * layout = new QVBoxLayout{ this };
+		layout->setContentsMargins (0, 0, 0, 0);
+		layout->addWidget (&status);
+		layout->addWidget (&outputs);
+		auto * actions = new QHBoxLayout;
+		actions->addWidget (&refresh);
+		actions->addWidget (&older);
+		actions->addStretch ();
+		actions->addWidget (&claim);
+		layout->addLayout (actions);
+		layout->addWidget (&claim_feedback);
+		outputs.setAccessibleName ("Bitcoin deposits");
+		claim_feedback.setWordWrap (true);
+		connect (&refresh, &QPushButton::clicked, this, [this] { load (0); });
+		connect (&older, &QPushButton::clicked, this, [this] { if (next_offset) load (*next_offset); });
+		connect (&outputs, &QListWidget::currentRowChanged, this, [this] { update_actions (); });
+		connect (&claim, &QPushButton::clicked, this, [this] { claim_selected (); });
+		connect (&verdict_timer, &QTimer::timeout, this, [this] { update_actions (); });
+		verdict_timer.setInterval (1500);
+		connect (&refresh_timer, &QTimer::timeout, this, [this] { if (offset == 0 && !loading && !claiming) load (0); });
+		refresh_timer.setInterval (15'000);
+		refresh_timer.start ();
+		load (0);
+	}
+
+private:
+	struct output_row
+	{
+		nano::fastcoin::wallet_deposit deposit;
+	};
+
+	void load (uint32_t requested_offset)
+	{
+		auto owner = wallet.lock ();
+		if (!owner || loading || claiming || !owner->node.fastcoin_bitcoin_service_impl)
+			return;
+		loading = true;
+		offset = requested_offset;
+		status.setText ("Searching configured SPV providers for Bitcoin deposits…");
+		update_actions ();
+		owner->node.workers.post ([wallet = wallet, account = account, requested_offset, ui = QPointer{ this }] {
+			if (auto owner = wallet.lock ())
+			{
+				nano::fastcoin::wallet_deposit_page page;
+				try
+				{
+					page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, requested_offset);
+				}
+				catch (std::exception const &)
+				{
+				}
+				owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page = std::move (page), requested_offset] () mutable {
+					if (ui) ui->show_page (std::move (page), requested_offset);
+				}));
+			}
+		});
+	}
+
+	void show_page (nano::fastcoin::wallet_deposit_page page, uint32_t requested_offset)
+	{
+		outputs.clear ();
+		rows.clear ();
+		rows.reserve (page.deposits.size ());
+		next_offset = page.next_offset;
+		for (auto const & deposit : page.deposits)
+		{
+			rows.push_back ({ deposit });
+			auto const state = deposit.claimed_output_count == deposit.output_count ? QStringLiteral ("Claimed")
+				: deposit.mature ? QStringLiteral ("Ready to claim")
+				: deposit.proof_verified ? QStringLiteral ("%1 confirmations").arg (deposit.confirmations)
+				: deposit.provider_reports_confirmed ? QStringLiteral ("Bitcoin proof pending") : QStringLiteral ("0 confirmations");
+			auto const txid = QString::fromStdString (deposit.txid.to_string ());
+			auto * item = new QListWidgetItem (QStringLiteral ("%1 sats · %2 unclaimed · %3 output(s) · %4 · %5…")
+				.arg (static_cast<qulonglong> (deposit.satoshis)).arg (static_cast<qulonglong> (deposit.unclaimed_satoshis))
+				.arg (deposit.output_count).arg (state, txid.left (16)), &outputs);
+			item->setToolTip (txid);
+		}
+		outputs.setCurrentRow (rows.empty () ? -1 : 0);
+		loading = false;
+		if (!page.providers_available)
+			status.setText ("No configured SPV provider could return deposit history.");
+		else if (rows.empty ())
+			status.setText (next_offset ? "No deposits on this page; older provider history is available." : "No Bitcoin deposits found for this account.");
+		else
+			status.setText (QStringLiteral ("Bitcoin deposits · page starting at %1 · confirmations are locally verified")
+				.arg (requested_offset + 1));
+		older.setEnabled (next_offset.has_value ());
+		update_actions ();
+	}
+
+	output_row const * selected () const
+	{
+		auto const index = outputs.currentRow ();
+		return index >= 0 && static_cast<std::size_t> (index) < rows.size () ? &rows[index] : nullptr;
+	}
+
+	void update_actions ()
+	{
+		auto const row = selected ();
+		refresh.setEnabled (!loading && !claiming);
+		older.setEnabled (!loading && !claiming && next_offset.has_value ());
+		using verdict_status = nano::fastcoin::claim_verification_status;
+		auto verdict = verdict_status::invalid;
+		if (auto owner = wallet.lock (); owner && !loading && !claiming && row && row->deposit.claimed_output_count < row->deposit.output_count)
+		{
+			if (row->deposit.proof_verified)
+				verdict = row->deposit.mature ? verdict_status::valid : verdict_status::valid_immature;
+			else if (row->deposit.provider_reports_confirmed && owner->node.fastcoin_claim_verifier_impl)
+				verdict = owner->node.fastcoin_claim_verifier_impl->verify_state_claim (account, row->deposit.txid).status;
+		}
+		claim.setEnabled (verdict == verdict_status::valid);
+		if (verdict == verdict_status::not_yet_synced || verdict == verdict_status::valid_immature)
+			verdict_timer.start ();
+		else
+			verdict_timer.stop ();
+		if (row && row->deposit.claimed_output_count < row->deposit.output_count && !row->deposit.provider_reports_confirmed && !row->deposit.proof_verified)
+			claim_feedback.setText ("0 confirmations. Waiting for Bitcoin inclusion before checking the proof.");
+		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && verdict == verdict_status::not_yet_synced)
+			claim_feedback.setText ("Checking this transaction with the configured SPV providers and local Bitcoin headers…");
+		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && verdict == verdict_status::valid_immature)
+			claim_feedback.setText ("Bitcoin proof verified. Waiting for the required confirmations.");
+		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && verdict == verdict_status::valid)
+			claim_feedback.setText ("Bitcoin proof verified and mature. Ready to claim.");
+	}
+
+	void claim_selected ()
+	{
+		auto const row = selected ();
+		auto owner = wallet.lock ();
+		if (!owner || !row || claiming || row->deposit.claimed_output_count == row->deposit.output_count)
+			return;
+		claiming = true;
+		claim_feedback.setText ("Preparing the Fastcoin claim…");
+		update_actions ();
+		owner->wallet_m->claim_bitcoin_async (account, row->deposit.txid, [wallet = wallet, ui = QPointer{ this }] (nano::wallet::bitcoin_claim_status result) {
+			if (auto owner = wallet.lock ())
+			{
+				owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, wallet, result] {
+					if (auto owner = wallet.lock (); owner && result == nano::wallet::bitcoin_claim_status::submitted) owner->refresh ();
+					if (ui) ui->claim_finished (result);
+				}));
+			}
+		});
+	}
+
+	void claim_finished (nano::wallet::bitcoin_claim_status result)
+	{
+		using status = nano::wallet::bitcoin_claim_status;
+		claiming = false;
+		switch (result)
+		{
+			case status::submitted: claim_feedback.setText ("Claim accepted. Waiting for Fastcoin confirmation."); break;
+			case status::deferred: claim_feedback.setText ("Claim queued until its dependencies are available."); break;
+			case status::waiting_for_bitcoin: claim_feedback.setText ("Waiting for verified Bitcoin evidence or required confirmations."); break;
+			case status::already_claimed: claim_feedback.setText ("This Bitcoin transaction is already claimed."); break;
+			case status::key_unavailable: claim_feedback.setText ("Unlock the wallet and check that it owns the selected account."); break;
+			case status::representative_required: claim_feedback.setText ("Choose a representative in Settings before claiming for a new account."); break;
+			case status::rejected: claim_feedback.setText ("The claim was rejected. Refresh the deposit list and check the transaction."); break;
+		}
+		load (offset);
+	}
+
+	std::weak_ptr<nano_qt::wallet> wallet;
+	nano::account account;
+	std::vector<output_row> rows;
+	std::optional<uint32_t> next_offset;
+	uint32_t offset{};
+	bool loading{};
+	bool claiming{};
+	QLabel status;
+	QListWidget outputs;
+	QPushButton refresh{ "Refresh" };
+	QPushButton older{ "Older deposits" };
+	QPushButton claim{ "Claim transaction" };
+	QLabel claim_feedback;
+	QTimer refresh_timer;
+	QTimer verdict_timer;
+};
+
 void show_line_error (QLineEdit & line)
 {
 	line.setStyleSheet ("QLineEdit { color: red }");
@@ -212,7 +397,11 @@ void nano_qt::self_pane::show_bitcoin_address ()
 	address_field->setFont (QFontDatabase::systemFont (QFontDatabase::FixedFont));
 	address_field->setMinimumWidth (address_field->fontMetrics ().horizontalAdvance (address) + 24);
 	content->addWidget (address_field);
-		auto * buttons = new QDialogButtonBox (QDialogButtonBox::Close);
+	if ((network == "testnet4" || network == "regtest") && wallet.node.config.fastcoin_bitcoin_enabled && wallet.node.fastcoin_bitcoin_service_impl)
+	{
+		content->addWidget (new bitcoin_deposits{ wallet, &dialog });
+	}
+	auto * buttons = new QDialogButtonBox (QDialogButtonBox::Close);
 	auto * copy = buttons->addButton ("Copy address", QDialogButtonBox::ActionRole);
 	copy->setEnabled (!address.isEmpty ());
 	QObject::connect (copy, &QPushButton::clicked, &dialog, [this, address, copy] () {
