@@ -98,7 +98,8 @@ class CountingElectrumProxy:
             params = request.get("params", [])
             if len(params) > 1 and params[1]:
                 return
-            txid = params[0]
+            # Nano serializes links in uppercase while Bitcoin Core returns lowercase txids.
+            txid = str(params[0]).lower()
             with self.lock:
                 self.raw_transaction_gets[txid] = self.raw_transaction_gets.get(txid, 0) + 1
         except (ValueError, IndexError, TypeError):
@@ -106,7 +107,7 @@ class CountingElectrumProxy:
 
     def raw_transaction_get_count(self, txid):
         with self.lock:
-            return self.raw_transaction_gets.get(txid, 0)
+            return self.raw_transaction_gets.get(str(txid).lower(), 0)
 
     def stop(self):
         self.stopping.set()
