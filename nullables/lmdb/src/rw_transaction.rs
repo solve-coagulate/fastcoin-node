@@ -56,7 +56,12 @@ impl WriteTransaction {
     }
 
     pub fn commit(self) {
-        self.txn.commit().unwrap();
+        self.try_commit().unwrap();
+    }
+
+    /// Commit while preserving the LMDB error for callers that can recover.
+    pub fn try_commit(self) -> lmdb::Result<()> {
+        self.txn.commit()
     }
 
     pub fn track_puts(&self) -> Rc<OutputTracker<PutEvent>> {

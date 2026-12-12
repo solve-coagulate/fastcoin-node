@@ -5,7 +5,7 @@ use bitcoin::hashes::Hash;
 use thiserror::Error;
 
 use crate::claim::bind_verified_claim_to_block;
-use crate::header_chain::HeaderCandidate;
+use crate::header_chain::{ActiveHeaderExtensionBatch, HeaderCandidate};
 use crate::{
     BitcoinEvidence, BitcoinSpvConfig, BitcoinSpvConfigError, ClaimBlockError, ClaimStatus,
     HeaderAcceptance, HeaderChain, HeaderChainError, VerifiedClaim, verify_claim_evidence,
@@ -167,6 +167,22 @@ impl BitcoinSpvVerifier {
             return Err(HeaderChainError::StaleHeaderUpdate);
         }
         current.commit_header(staged.candidate)
+    }
+
+    /// Validate a contiguous extension using the normal SPV rules, then keep
+    /// it hidden under the verifier lock until the persistence closure commits.
+    /// Returns `Ok(None)` for non-contiguous/fork input so callers can use the
+    /// ordinary per-header path.
+    pub fn with_active_extension_batch<T, E>(
+        &self,
+        raw_headers: &[[u8; 80]],
+        now_seconds: u64,
+        persist: impl FnOnce(&ActiveHeaderExtensionBatch) -> Result<T, E>,
+    ) -> Result<Option<Result<T, E>>, HeaderChainError> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .with_active_extension_batch(raw_headers, now_seconds, persist)
     }
 
     pub fn header_hash_bytes(&self, raw_header: &[u8]) -> Result<[u8; 32], HeaderChainError> {
@@ -359,9 +375,9 @@ mod claim_verification_tests {
     fn mine_regtest_child(verifier: &BitcoinSpvVerifier, txid: Txid) -> bitcoin::block::Header {
         let mut header = block::Header {
             version: block::Version::from_consensus(1),
-            prev_blockhash: verifier.genesis_hash(),
+            prev_blockhash: verifier.tip_hash(),
             merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
-            time: 1_296_688_603,
+            time: 1_296_688_603 + verifier.tip_height(),
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         };
@@ -492,6 +508,81 @@ mod claim_verification_tests {
             verifier.verify_claim(&evidence, &account),
             ClaimStatus::Valid { outputs } if outputs.len() == 1 && outputs[0].satoshis == 1234
         ));
+    }
+
+    fn mine_regtest_extension(count: usize) -> Vec<[u8; 80]> {
+        let source = new_verifier(1);
+        (0..count)
+            .map(|height| {
+                let header =
+                    mine_regtest_child(&source, Txid::from_byte_array([height as u8 + 1; 32]));
+                serialize(&header).try_into().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn active_extension_batch_validates_then_persists_as_one_unit() {
+        let verifier = new_verifier(1);
+        let raw_headers = mine_regtest_extension(3);
+
+        let applied = verifier
+            .with_active_extension_batch(&raw_headers, NOW, |batch| {
+                assert_eq!(batch.base_height, 0);
+                assert_eq!(batch.start_height, 1);
+                assert_eq!(batch.tip_height, 3);
+                assert_eq!(batch.entries.len(), raw_headers.len());
+                Ok::<_, ()>(batch.tip_hash)
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(verifier.tip_height(), 3);
+        assert_eq!(verifier.tip_hash_bytes(), applied);
+    }
+
+    #[test]
+    fn active_extension_batch_rolls_back_after_mid_batch_validation_failure() {
+        let verifier = new_verifier(1);
+        let mut raw_headers = mine_regtest_extension(3);
+        raw_headers[1][76] ^= 1;
+
+        assert!(matches!(
+            verifier.with_active_extension_batch(&raw_headers, NOW, |_| Ok::<_, ()>(())),
+            Err(HeaderChainError::InvalidProofOfWork)
+        ));
+        assert_eq!(verifier.tip_height(), 0);
+        assert_eq!(verifier.active_hash_bytes(1), None);
+    }
+
+    #[test]
+    fn active_extension_batch_rolls_back_when_persistence_fails() {
+        let verifier = new_verifier(1);
+        let raw_headers = mine_regtest_extension(2);
+
+        let result = verifier
+            .with_active_extension_batch(&raw_headers, NOW, |_| Err::<(), _>("write failed"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, Err("write failed"));
+        assert_eq!(verifier.tip_height(), 0);
+        assert_eq!(verifier.active_hash_bytes(1), None);
+    }
+
+    #[test]
+    fn active_extension_batch_declines_noncontiguous_headers_without_mutation() {
+        let verifier = new_verifier(1);
+        let raw_headers = mine_regtest_extension(2);
+        let first: bitcoin::block::Header =
+            bitcoin::consensus::deserialize(&raw_headers[0]).unwrap();
+        verifier.accept_typed_header(&first, NOW).unwrap();
+
+        let result = verifier
+            .with_active_extension_batch(&[raw_headers[0]], NOW, |_| Ok::<_, ()>(()))
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(verifier.tip_height(), 1);
     }
 }
 

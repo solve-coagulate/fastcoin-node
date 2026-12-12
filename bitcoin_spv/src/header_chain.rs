@@ -80,6 +80,25 @@ pub struct HeaderCandidate {
     active_update: ActiveChainUpdate,
 }
 
+/// Metadata for a sequence of headers that extends the current active tip.
+/// The entries are visible to other verifier users only after the caller's
+/// persistence closure returns successfully.
+pub struct ActiveHeaderExtensionBatch {
+    pub base_height: u32,
+    pub start_height: u32,
+    pub base_hash: [u8; 32],
+    pub genesis_hash: [u8; 32],
+    pub tip_height: u32,
+    pub tip_hash: [u8; 32],
+    pub tip_chainwork: [u8; 32],
+    pub entries: Vec<ActiveHeaderExtensionEntry>,
+}
+
+pub struct ActiveHeaderExtensionEntry {
+    pub height: u32,
+    pub hash: [u8; 32],
+}
+
 enum ActiveChainUpdate {
     None,
     Append,
@@ -321,6 +340,98 @@ impl HeaderChain {
         let acceptance = candidate.acceptance.clone();
         self.commit_header(candidate)?;
         Ok(acceptance)
+    }
+
+    /// Validate and provisionally append a contiguous active-tip extension,
+    /// then persist it through one caller-provided operation. The chain lock
+    /// is held by the caller, so the provisional state cannot be observed
+    /// before persistence succeeds. Validation, non-contiguity, or persistence
+    /// failure restores the original active chain and removes staged entries.
+    pub fn with_active_extension_batch<T, E>(
+        &mut self,
+        raw_headers: &[[u8; 80]],
+        now_seconds: u64,
+        persist: impl FnOnce(&ActiveHeaderExtensionBatch) -> Result<T, E>,
+    ) -> Result<Option<Result<T, E>>, HeaderChainError> {
+        if raw_headers.is_empty() {
+            return Ok(None);
+        }
+
+        let original_len = self.active_chain.len();
+        let base_height = self.tip_height();
+        let base_hash = self.tip_hash();
+        let mut inserted = Vec::with_capacity(raw_headers.len());
+        let mut entries = Vec::with_capacity(raw_headers.len());
+
+        for raw_header in raw_headers {
+            let header: Header = match deserialize(raw_header) {
+                Ok(header) => header,
+                Err(error) => {
+                    self.rollback_active_extension(original_len, &inserted);
+                    return Err(HeaderChainError::MalformedHeader(error.to_string()));
+                }
+            };
+            if header.prev_blockhash != self.tip_hash() {
+                self.rollback_active_extension(original_len, &inserted);
+                return Ok(None);
+            }
+
+            let candidate = match self.stage_header(raw_header, now_seconds) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    self.rollback_active_extension(original_len, &inserted);
+                    return Err(error);
+                }
+            };
+            let expected_height = self.tip_height().saturating_add(1);
+            if !matches!(
+                candidate.acceptance(),
+                HeaderAcceptance::NewBestChain { fork_height, tip_height }
+                    if *fork_height == expected_height - 1 && *tip_height == expected_height
+            ) {
+                self.rollback_active_extension(original_len, &inserted);
+                return Ok(None);
+            }
+
+            let hash = candidate.hash;
+            if let Err(error) = self.commit_header(candidate) {
+                self.rollback_active_extension(original_len, &inserted);
+                return Err(error);
+            }
+            inserted.push(hash);
+            entries.push(ActiveHeaderExtensionEntry {
+                height: expected_height,
+                hash: hash.to_byte_array(),
+            });
+        }
+
+        let batch = ActiveHeaderExtensionBatch {
+            base_height,
+            start_height: base_height.saturating_add(1),
+            base_hash: base_hash.to_byte_array(),
+            genesis_hash: self.genesis_hash().to_byte_array(),
+            tip_height: self.tip_height(),
+            tip_hash: self.tip_hash().to_byte_array(),
+            tip_chainwork: self
+                .entries
+                .get(&self.tip_hash())
+                .expect("active tip exists")
+                .chainwork
+                .to_be_bytes(),
+            entries,
+        };
+        let result = persist(&batch);
+        if result.is_err() {
+            self.rollback_active_extension(original_len, &inserted);
+        }
+        Ok(Some(result))
+    }
+
+    fn rollback_active_extension(&mut self, original_len: usize, inserted: &[BlockHash]) {
+        for hash in inserted {
+            self.entries.remove(hash);
+        }
+        self.active_chain.truncate(original_len);
     }
 
     pub fn stage_header(

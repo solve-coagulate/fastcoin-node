@@ -500,6 +500,56 @@ pub(crate) fn persist_header(
     Ok(())
 }
 
+/// Persist an already locally validated contiguous active-chain extension in a
+/// single LMDB transaction. The verifier keeps these provisional headers
+/// hidden until this transaction commits.
+pub(crate) fn persist_header_extension_batch(
+    ledger: &Ledger,
+    batch: &fastcoin_bitcoin_spv::ActiveHeaderExtensionBatch,
+    raw_headers: &[[u8; 80]],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        batch.entries.len() == raw_headers.len(),
+        "validated Bitcoin header batch length does not match raw headers"
+    );
+    anyhow::ensure!(
+        batch.base_height.checked_add(batch.entries.len() as u32) == Some(batch.tip_height),
+        "validated Bitcoin header batch has a non-contiguous height range"
+    );
+
+    let store = &ledger.store.bitcoin_spv;
+    let mut txn = ledger.store.env.try_begin_write()?;
+    let stored_tip = store.get_active_tip(&txn)?;
+    match stored_tip {
+        Some(tip) => anyhow::ensure!(
+            tip.height == batch.base_height && tip.block_hash == batch.base_hash,
+            "Bitcoin active tip changed before header batch persistence"
+        ),
+        None => anyhow::ensure!(
+            batch.base_height == 0 && batch.base_hash == batch.genesis_hash,
+            "Bitcoin header batch does not start at the unstored genesis tip"
+        ),
+    }
+
+    if batch.base_height == 0 {
+        store.put_active_hash(&mut txn, 0, &batch.genesis_hash)?;
+    }
+    for (entry, raw_header) in batch.entries.iter().zip(raw_headers) {
+        store.put_header_record(&mut txn, &entry.hash, raw_header)?;
+        store.put_active_hash(&mut txn, entry.height, &entry.hash)?;
+    }
+    store.put_active_tip(
+        &mut txn,
+        BitcoinActiveTip {
+            height: batch.tip_height,
+            block_hash: batch.tip_hash,
+            chain_work: batch.tip_chainwork,
+        },
+    )?;
+    txn.try_commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -751,6 +801,59 @@ mod tests {
         assert_eq!(
             store.get_header_record(&txn, &header_hash).unwrap(),
             Some(raw_header.as_slice())
+        );
+    }
+
+    #[test]
+    fn peer_header_batch_is_persisted_as_one_active_extension() {
+        const NOW: u64 = 2_000_000_000;
+        let first = mine_regtest_child(true);
+        let second = mine_regtest_header(first.block_hash(), first.time + 600);
+        let raw_headers = [first, second]
+            .into_iter()
+            .map(|header| serialize(&header).try_into().unwrap())
+            .collect::<Vec<[u8; 80]>>();
+        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
+        let ledger = Ledger::new_null();
+
+        let persisted = verifier
+            .with_active_extension_batch(&raw_headers, NOW, |batch| {
+                persist_header_extension_batch(&ledger, batch, &raw_headers)
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(persisted, ());
+        assert_eq!(verifier.tip_height(), 2);
+        let txn = ledger.store.begin_read();
+        let store = &ledger.store.bitcoin_spv;
+        let active_tip = store.get_active_tip(&txn).unwrap().unwrap();
+        assert_eq!(active_tip.height, 2);
+        assert_eq!(active_tip.block_hash, second.block_hash().to_byte_array());
+        assert_eq!(
+            store.get_active_hash(&txn, 0).unwrap(),
+            Some(genesis_hash(BitcoinNetwork::Regtest).to_byte_array())
+        );
+        assert_eq!(
+            store.get_active_hash(&txn, 1).unwrap(),
+            Some(first.block_hash().to_byte_array())
+        );
+        assert_eq!(
+            store.get_active_hash(&txn, 2).unwrap(),
+            Some(second.block_hash().to_byte_array())
+        );
+        assert_eq!(
+            store
+                .get_header_record(&txn, &first.block_hash().to_byte_array())
+                .unwrap(),
+            Some(raw_headers[0].as_slice())
+        );
+        assert_eq!(
+            store
+                .get_header_record(&txn, &second.block_hash().to_byte_array())
+                .unwrap(),
+            Some(raw_headers[1].as_slice())
         );
     }
 

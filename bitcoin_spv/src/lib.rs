@@ -30,7 +30,10 @@ pub use evidence_reassembler::{
     BitcoinEvidenceReassembler, EvidenceReassemblyError, MAX_PENDING_EVIDENCE_REQUESTS,
     MAX_RESERVED_EVIDENCE_BYTES,
 };
-pub use header_chain::{HeaderAcceptance, HeaderChain, HeaderChainError, genesis_hash};
+pub use header_chain::{
+    ActiveHeaderExtensionBatch, ActiveHeaderExtensionEntry, HeaderAcceptance, HeaderChain,
+    HeaderChainError, genesis_hash,
+};
 pub use provider::{
     BitcoinEvidenceProvider, BitcoinProviderError, ElectrumProvider, FailoverBitcoinProvider,
 };
