@@ -881,12 +881,13 @@ mod bitcoin_header_peer_tests {
         let params = Params::new(BitcoinNetworkType::Regtest);
         let mut parent = bitcoin::blockdata::constants::genesis_block(&params).header;
         let base_hash = source_verifier.genesis_hash_bytes();
-        let mut headers: Vec<[u8; 80]> = Vec::with_capacity(BitcoinHeadersAckPayload::MAX_HEADERS);
+        let mut headers: Vec<[u8; 80]> =
+            Vec::with_capacity(BitcoinHeadersAckPayload::MAX_HEADERS + 1);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        for _ in 0..BitcoinHeadersAckPayload::MAX_HEADERS {
+        for _ in 0..=BitcoinHeadersAckPayload::MAX_HEADERS {
             let mut candidate = Header {
                 version: Version::from_consensus(1),
                 prev_blockhash: parent.block_hash(),
@@ -918,9 +919,9 @@ mod bitcoin_header_peer_tests {
                 bitcoin_genesis: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
                 start_height: 1,
                 base_hash,
-                tip_height: BitcoinHeadersAckPayload::MAX_HEADERS as u32,
+                tip_height: headers.len() as u32,
                 tip_hash: parent.block_hash().to_byte_array(),
-                headers,
+                headers: headers[..BitcoinHeadersAckPayload::MAX_HEADERS].to_vec(),
             }),
         };
         assert!(processor.process_bitcoin_peer_response(response, &channel));
@@ -958,18 +959,19 @@ mod bitcoin_header_peer_tests {
                 .count(),
             BitcoinHeadersAckPayload::MAX_HEADERS
         );
+        drop(read);
 
         let continuation = sent
             .output()
             .into_iter()
             .find_map(|event| match event.message {
                 Message::AscPullReq(request) => match request.req_type {
-                    AscPullReqType::BitcoinHeaders(payload) => Some(payload),
+                    AscPullReqType::BitcoinHeaders(payload) => Some((request.id, payload)),
                     _ => None,
                 },
                 _ => None,
             });
-        let continuation =
+        let (continuation_id, continuation) =
             continuation.expect("full response should request the next header batch");
         assert_eq!(
             continuation.count,
@@ -978,6 +980,43 @@ mod bitcoin_header_peer_tests {
         assert_eq!(
             continuation.bitcoin_genesis,
             genesis_hash(BitcoinNetwork::Regtest).to_byte_array()
+        );
+
+        let second_response = AscPullAck {
+            id: continuation_id,
+            pull_type: AscPullAckType::BitcoinHeaders(BitcoinHeadersAckPayload {
+                bitcoin_genesis: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+                start_height: BitcoinHeadersAckPayload::MAX_HEADERS as u32 + 1,
+                base_hash: verifier
+                    .active_hash_bytes(BitcoinHeadersAckPayload::MAX_HEADERS as u32)
+                    .unwrap(),
+                tip_height: headers.len() as u32,
+                tip_hash: parent.block_hash().to_byte_array(),
+                headers: vec![headers[BitcoinHeadersAckPayload::MAX_HEADERS]],
+            }),
+        };
+        assert!(processor.process_bitcoin_peer_response(second_response, &channel));
+        assert_eq!(
+            verifier.tip_height(),
+            BitcoinHeadersAckPayload::MAX_HEADERS as u32 + 1
+        );
+        let read = ledger.store.begin_read();
+        let final_tip = ledger
+            .store
+            .bitcoin_spv
+            .get_active_tip(&read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_tip.height, headers.len() as u32);
+        assert_eq!(final_tip.block_hash, parent.block_hash().to_byte_array());
+        assert_eq!(
+            ledger
+                .store
+                .bitcoin_spv
+                .iter_header_records(&read)
+                .unwrap()
+                .count(),
+            headers.len()
         );
     }
 }

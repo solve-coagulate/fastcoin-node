@@ -6,14 +6,69 @@ use fastcoin_bitcoin_spv::{
     BitcoinEvidence, BitcoinNetwork, BitcoinSpvConfig, BitcoinSpvVerifier, BitcoinTransaction,
     MerkleProof, SATOSHI_RAW,
 };
+use rsnano_nullable_lmdb::LmdbEnvironmentFactory;
 use rsnano_store_lmdb::BitcoinOutpointKey;
+use rsnano_store_lmdb::{LmdbConfig, SyncStrategy};
 use rsnano_types::{Amount, Block, BlockHash, Link, NetworkType, PrivateKey, TestBlockBuilder};
-use std::collections::HashMap;
+use rsnano_work::WorkThresholds;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use crate::{AnySet, BlockSource, Ledger, LedgerSet};
+use crate::{AnySet, BlockSource, Ledger, LedgerBuilder, LedgerConstants, LedgerSet};
 
 const NOW: u64 = 2_000_000_000;
 const SATOSHIS: u64 = 1234;
+static NEXT_PERSISTENT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
+
+struct PersistentLedgerFixture {
+    directory: PathBuf,
+    database: PathBuf,
+}
+
+impl PersistentLedgerFixture {
+    fn new() -> Self {
+        let id = NEXT_PERSISTENT_LEDGER_ID.fetch_add(1, Ordering::Relaxed);
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../target/fastcoin-claim-test-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let database = directory.join("ledger.ldb");
+        Self {
+            directory,
+            database,
+        }
+    }
+
+    fn open_ledger(&self) -> Ledger {
+        let environment = LmdbEnvironmentFactory::default();
+        LedgerBuilder::new(&self.database)
+            .env_factory(&environment)
+            .constants(LedgerConstants::new(
+                WorkThresholds::none(),
+                NetworkType::FastcoinTestNetwork,
+            ))
+            .config(LmdbConfig {
+                sync: SyncStrategy::Always,
+                max_databases: 128,
+                map_size: 64 * 1024 * 1024,
+                mem_init: false,
+            })
+            .init_thread_count(1)
+            .consistency_check(false)
+            .finish()
+            .unwrap()
+    }
+}
+
+impl Drop for PersistentLedgerFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
 
 fn claim_fixture(key: &PrivateKey) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv::VerifiedClaim) {
     claim_fixture_for_amount(key, SATOSHIS)
@@ -270,4 +325,54 @@ fn claim_to_existing_account_increases_balance_and_claimed_supply() {
             .unwrap(),
         Some(*second.hash().as_bytes())
     );
+}
+
+#[test]
+fn claimed_outpoint_and_issuance_survive_ledger_reopen_and_block_replay() {
+    let fixture = PersistentLedgerFixture::new();
+    let key = PrivateKey::from(8105);
+    let (verifier, claim) = claim_fixture(&key);
+    let first = claim_block(&key, &claim, 1);
+    let first_claims = HashMap::from([(first.hash(), claim.clone())]);
+
+    let ledger = fixture.open_ledger();
+    let first_result = ledger
+        .process_batch_with_claims([(&first, BlockSource::Local)], &first_claims)
+        .unwrap();
+    assert!(first_result[0].status.is_ok());
+    drop(ledger);
+
+    let reopened = fixture.open_ledger();
+    assert_eq!(
+        reopened.any().get_account(&key.account()).unwrap().balance,
+        Amount::raw(u128::from(SATOSHIS) * SATOSHI_RAW)
+    );
+    let outpoint = outpoint_key(&verifier, &claim);
+    let read = reopened.store.begin_read();
+    assert_eq!(
+        reopened.bitcoin_claimed_supply(&read).unwrap(),
+        Amount::raw(u128::from(SATOSHIS) * SATOSHI_RAW)
+    );
+    assert_eq!(
+        reopened
+            .store
+            .bitcoin_spv
+            .get_claim_for_outpoint(&read, outpoint)
+            .unwrap(),
+        Some(*first.hash().as_bytes())
+    );
+    drop(read);
+
+    let replay = subsequent_claim_block(
+        &key,
+        &claim,
+        first.hash(),
+        u128::from(SATOSHIS * 2) * SATOSHI_RAW,
+        1,
+    );
+    let replay_claims = HashMap::from([(replay.hash(), claim)]);
+    let replay_result = reopened
+        .process_batch_with_claims([(&replay, BlockSource::Local)], &replay_claims)
+        .unwrap();
+    assert_eq!(replay_result[0].status, Err(crate::BlockError::Conflict));
 }
