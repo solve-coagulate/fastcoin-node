@@ -23,7 +23,7 @@ use rsnano_messages::{
 };
 use rsnano_network::{Channel, ChannelId, Network, TrafficType};
 use rsnano_store_lmdb::BitcoinEvidenceKey;
-use rsnano_types::{Block, PendingKey, VoteDelivery};
+use rsnano_types::{Block, BlockHash, PendingKey, VoteDelivery};
 use rsnano_utils::stats::{DetailType, Direction, StatType, Stats};
 use rsnano_work::WorkThresholds;
 
@@ -60,6 +60,7 @@ pub struct NetworkMessageProcessor {
     header_update_lock: Arc<Mutex<()>>,
     message_sender: Arc<Mutex<MessageSender>>,
     outstanding_bitcoin_requests: Mutex<HashMap<u64, OutstandingBitcoinPeerRequest>>,
+    pending_peer_evidence_dependencies: Mutex<HashMap<BlockHash, (u32, [u8; 32])>>,
     last_bitcoin_peer_retry_check: Mutex<Instant>,
     next_bitcoin_request_id: AtomicU64,
     #[cfg(feature = "ledger_snapshots")]
@@ -81,6 +82,7 @@ struct OutstandingBitcoinPeerRequest {
 
 impl NetworkMessageProcessor {
     const BITCOIN_PEER_REQUEST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+    const MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES: usize = 4096;
 
     /// Request candidate evidence from configured providers and capable peers.
     /// Every returned proof is independently checked against this node's chain.
@@ -308,6 +310,7 @@ impl NetworkMessageProcessor {
                     .remove(&id);
             }
         }
+        self.wake_peer_evidence_dependencies();
     }
 
     fn defer_bitcoin_peer_request(&self, id: u64) {
@@ -486,12 +489,20 @@ impl NetworkMessageProcessor {
                     evidence_record_count = payload.evidence_records.len(),
                     "Received candidate Bitcoin evidence"
                 );
+                let requested_link = BlockHash::from_bytes(link_bytes_from_txid(
+                    bitcoin::Txid::from_byte_array(txid),
+                ));
+                let mut matching_block_received = false;
                 for block in payload.blocks {
-                    let _ = self.block_processor_queue.push(BlockContext::new(
-                        block,
-                        BlockSource::Bootstrap,
-                        channel.channel_id(),
-                    ));
+                    if block.hash() != requested_link {
+                        continue;
+                    }
+                    matching_block_received |= self.ledger.any().block_exists(&requested_link)
+                        || self.block_processor_queue.push(BlockContext::new(
+                            block,
+                            BlockSource::Bootstrap,
+                            channel.channel_id(),
+                        ));
                 }
                 let Some(verifier) = &self.bitcoin_spv else {
                     self.finish_bitcoin_peer_request(response.id);
@@ -510,15 +521,9 @@ impl NetworkMessageProcessor {
                     }
                     if self.persist_bitcoin_evidence_candidate(&evidence).is_ok() {
                         evidence_received = true;
-                        self.unchecked_reenqueuer
-                            .lock()
-                            .unwrap()
-                            .enqueue_blocks_with_dependency(rsnano_types::BlockHash::from_bytes(
-                                link_bytes_from_txid(evidence.transaction.claimed_txid),
-                            ));
                     }
                 }
-                if evidence_received {
+                if evidence_received || matching_block_received {
                     self.finish_bitcoin_peer_request(response.id);
                 } else {
                     // A capable peer may not have backfilled this claim yet. Keep asking so a
@@ -555,27 +560,34 @@ impl NetworkMessageProcessor {
                     tip_height = payload.tip_height,
                     "Received candidate Bitcoin headers"
                 );
-                let _update_guard = self.header_update_lock.lock().unwrap();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                for header in &payload.headers {
-                    let Ok(staged) = verifier.stage_header_record(header, now) else {
-                        break;
-                    };
-                    if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
-                        continue;
-                    }
-                    if crate::bitcoin_provider_sync::persist_header(&self.ledger, &staged, header)
+                {
+                    let _update_guard = self.header_update_lock.lock().unwrap();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    for header in &payload.headers {
+                        let Ok(staged) = verifier.stage_header_record(header, now) else {
+                            break;
+                        };
+                        if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
+                            continue;
+                        }
+                        if crate::bitcoin_provider_sync::persist_header(
+                            &self.ledger,
+                            &staged,
+                            header,
+                        )
                         .is_err()
-                    {
-                        break;
-                    }
-                    if verifier.commit_staged_header(staged).is_err() {
-                        break;
+                        {
+                            break;
+                        }
+                        if verifier.commit_staged_header(staged).is_err() {
+                            break;
+                        }
                     }
                 }
+                self.wake_peer_evidence_dependencies();
                 if payload.headers.len() == BitcoinHeadersAckPayload::MAX_HEADERS {
                     self.finish_bitcoin_peer_request(response.id);
                     self.request_headers_from_peer(channel);
@@ -593,22 +605,117 @@ impl NetworkMessageProcessor {
     }
 
     fn persist_bitcoin_evidence_candidate(&self, evidence: &BitcoinEvidence) -> anyhow::Result<()> {
+        let dependency =
+            BlockHash::from_bytes(link_bytes_from_txid(evidence.transaction.claimed_txid));
         let payload = encode_candidate(evidence)?;
         let key = BitcoinEvidenceKey {
             bitcoin_genesis_hash: genesis_hash(evidence.network).to_byte_array(),
             transaction_id: evidence.transaction.claimed_txid.to_byte_array(),
         };
-        let mut txn = self.ledger.store.begin_write();
-        self.ledger
-            .store
+        let verifier = self
             .bitcoin_spv
-            .put_evidence(&mut txn, key, &payload)?;
-        txn.commit();
-        self.bootstrapper
-            .unblock_dependency(rsnano_types::BlockHash::from_bytes(link_bytes_from_txid(
-                evidence.transaction.claimed_txid,
-            )));
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Bitcoin SPV verifier is unavailable"))?;
+        let inclusion_height = evidence.merkle_proof.block_height;
+        let proof_is_ready = {
+            let _update_guard = self.header_update_lock.lock().unwrap();
+            let mut txn = self.ledger.store.begin_write();
+            self.ledger
+                .store
+                .bitcoin_spv
+                .put_evidence(&mut txn, key, &payload)?;
+            txn.commit();
+
+            let mature_height = inclusion_height
+                .saturating_add(verifier.config().minimum_confirmations.saturating_sub(1));
+            let proof_is_ready = verifier.tip_height() >= mature_height
+                && verifier.active_hash_bytes(inclusion_height)
+                    == Some(evidence.merkle_proof.block_hash.to_byte_array());
+            if proof_is_ready {
+                self.pending_peer_evidence_dependencies
+                    .lock()
+                    .unwrap()
+                    .remove(&dependency);
+            } else {
+                let mut pending = self.pending_peer_evidence_dependencies.lock().unwrap();
+                if !pending.contains_key(&dependency)
+                    && pending.len() >= Self::MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES
+                {
+                    anyhow::bail!("too many peer Bitcoin proofs are waiting for headers");
+                }
+                pending.insert(
+                    dependency,
+                    (
+                        inclusion_height,
+                        evidence.merkle_proof.block_hash.to_byte_array(),
+                    ),
+                );
+            }
+            proof_is_ready
+        };
+        if proof_is_ready {
+            self.wake_peer_evidence_dependency(dependency);
+        }
         Ok(())
+    }
+
+    /// Claims received before their Bitcoin headers remain blocked in the
+    /// bootstrap queue. Retry them when peer header sync makes their proof
+    /// verifiable at the configured confirmation depth.
+    fn wake_peer_evidence_dependencies(&self) {
+        let Some(verifier) = &self.bitcoin_spv else {
+            return;
+        };
+        let (ready, stale) = {
+            let _update_guard = self.header_update_lock.lock().unwrap();
+            let tip_height = verifier.tip_height();
+            let minimum_confirmations = verifier.config().minimum_confirmations;
+            let mut pending = self.pending_peer_evidence_dependencies.lock().unwrap();
+            let mut ready = Vec::new();
+            let mut stale = Vec::new();
+            pending.retain(|dependency, (inclusion_height, inclusion_hash)| {
+                let mature_height =
+                    inclusion_height.saturating_add(minimum_confirmations.saturating_sub(1));
+                if tip_height < mature_height {
+                    return true;
+                }
+                match verifier.active_hash_bytes(*inclusion_height) {
+                    Some(hash) if hash == *inclusion_hash => {
+                        ready.push(*dependency);
+                        false
+                    }
+                    Some(_) => {
+                        stale.push((*dependency, *inclusion_height, *inclusion_hash));
+                        false
+                    }
+                    None => true,
+                }
+            });
+            (ready, stale)
+        };
+
+        for dependency in ready {
+            self.wake_peer_evidence_dependency(dependency);
+        }
+        for (dependency, inclusion_height, inclusion_hash) in stale {
+            let txid = txid_from_link_bytes(*dependency.as_bytes());
+            if !self.request_evidence_from_capable_peers(txid.to_byte_array()) {
+                let mut pending = self.pending_peer_evidence_dependencies.lock().unwrap();
+                if pending.len() < Self::MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES {
+                    pending
+                        .entry(dependency)
+                        .or_insert((inclusion_height, inclusion_hash));
+                }
+            }
+        }
+    }
+
+    fn wake_peer_evidence_dependency(&self, dependency: BlockHash) {
+        self.unchecked_reenqueuer
+            .lock()
+            .unwrap()
+            .enqueue_blocks_with_dependency(dependency);
+        self.bootstrapper.unblock_dependency(dependency);
     }
 
     fn request_evidence_for_bootstrap_blocks(&self, response: &AscPullAck, channel: &Arc<Channel>) {
@@ -668,6 +775,7 @@ impl NetworkMessageProcessor {
             header_update_lock,
             message_sender,
             outstanding_bitcoin_requests: Mutex::new(HashMap::new()),
+            pending_peer_evidence_dependencies: Mutex::new(HashMap::new()),
             last_bitcoin_peer_retry_check: Mutex::new(Instant::now()),
             next_bitcoin_request_id: AtomicU64::new(1),
             #[cfg(feature = "ledger_snapshots")]
@@ -978,6 +1086,7 @@ mod bitcoin_header_peer_tests {
     };
     use fastcoin_bitcoin_spv::{BitcoinNetwork, BitcoinSpvConfig};
     use rsnano_messages::{BitcoinHeadersAckPayload, CAPABILITY_BITCOIN_HEADERS};
+    use rsnano_nullable_clock::{SteadyClock, Timestamp};
 
     #[test]
     fn full_peer_header_batch_persists_and_requests_the_next_batch() {
@@ -985,7 +1094,7 @@ mod bitcoin_header_peer_tests {
         let verifier = Arc::new(
             BitcoinSpvVerifier::new(BitcoinSpvConfig {
                 network: BitcoinNetwork::Regtest,
-                minimum_confirmations: 1,
+                minimum_confirmations: 2,
                 provider_endpoints: Vec::new(),
             })
             .unwrap(),
@@ -996,13 +1105,23 @@ mod bitcoin_header_peer_tests {
             provider_endpoints: Vec::new(),
         })
         .unwrap();
+        let block_queue = Arc::new(BlockProcessorQueue::new(
+            crate::block_processing::ProcessQueueConfig::default(),
+        ));
+        let unchecked = Arc::new(Mutex::new(crate::block_processing::UncheckedMap::new(10)));
+        let unchecked_reenqueuer = UncheckedBlockReenqueuer::new(
+            unchecked.clone(),
+            ledger.clone(),
+            block_queue.clone(),
+            Arc::new(SteadyClock::new_null()),
+        );
         let sender = Arc::new(Mutex::new(MessageSender::new_null()));
         let sent = sender.lock().unwrap().track();
         let processor = NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
-            BlockProcessorQueue::new_null().into(),
+            block_queue.clone(),
             Mutex::new(WalletRepresentatives::new_null()).into(),
             RequestAggregator::new_null().into(),
             VoteProcessorQueue::new_null().into(),
@@ -1013,7 +1132,7 @@ mod bitcoin_header_peer_tests {
             ledger.clone(),
             Some(verifier.clone()),
             None,
-            UncheckedBlockReenqueuer::new_null(),
+            unchecked_reenqueuer,
             Arc::new(Mutex::new(())),
             sender,
             #[cfg(feature = "ledger_snapshots")]
@@ -1070,6 +1189,33 @@ mod bitcoin_header_peer_tests {
             headers.push(raw);
             parent = bitcoin::consensus::deserialize(&raw).unwrap();
         }
+        let waiting_dependency = BlockHash::from(123);
+        let stale_dependency = BlockHash::from(124);
+        unchecked.lock().unwrap().put(
+            waiting_dependency,
+            Block::new_test_instance(),
+            Timestamp::new_test_instance(),
+        );
+        processor
+            .pending_peer_evidence_dependencies
+            .lock()
+            .unwrap()
+            .insert(
+                waiting_dependency,
+                (
+                    BitcoinHeadersAckPayload::MAX_HEADERS as u32,
+                    source_verifier
+                        .header_hash_bytes(
+                            &headers[BitcoinHeadersAckPayload::MAX_HEADERS as usize - 1],
+                        )
+                        .unwrap(),
+                ),
+            );
+        processor
+            .pending_peer_evidence_dependencies
+            .lock()
+            .unwrap()
+            .insert(stale_dependency, (1, [9; 32]));
 
         let response = AscPullAck {
             id: REQUEST_ID,
@@ -1086,6 +1232,20 @@ mod bitcoin_header_peer_tests {
         assert_eq!(
             verifier.tip_height(),
             BitcoinHeadersAckPayload::MAX_HEADERS as u32
+        );
+        assert!(
+            processor
+                .pending_peer_evidence_dependencies
+                .lock()
+                .unwrap()
+                .contains_key(&waiting_dependency)
+        );
+        assert!(
+            processor
+                .pending_peer_evidence_dependencies
+                .lock()
+                .unwrap()
+                .contains_key(&stale_dependency)
         );
 
         let read = ledger.store.begin_read();
@@ -1157,6 +1317,22 @@ mod bitcoin_header_peer_tests {
         assert_eq!(
             verifier.tip_height(),
             BitcoinHeadersAckPayload::MAX_HEADERS as u32 + 1
+        );
+        assert!(
+            !processor
+                .pending_peer_evidence_dependencies
+                .lock()
+                .unwrap()
+                .contains_key(&waiting_dependency)
+        );
+        assert_eq!(block_queue.queue_len(BlockSource::Unchecked), 1);
+        assert!(unchecked.lock().unwrap().is_empty());
+        assert!(
+            processor
+                .pending_peer_evidence_dependencies
+                .lock()
+                .unwrap()
+                .contains_key(&stale_dependency)
         );
         let read = ledger.store.begin_read();
         let final_tip = ledger
@@ -1245,6 +1421,149 @@ mod bitcoin_peer_retry_tests {
         assert!(
             retry.last_sent.elapsed()
                 < NetworkMessageProcessor::BITCOIN_PEER_REQUEST_RETRY_INTERVAL
+        );
+    }
+
+    #[test]
+    fn matching_fastcoin_block_finishes_evidence_request() {
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let mut network = Network::new_null();
+        let channel = network.add_test_channel();
+        let block_queue = Arc::new(BlockProcessorQueue::new(
+            crate::block_processing::ProcessQueueConfig::default(),
+        ));
+        let processor = NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(network).into(),
+            NetworkFilter::default().into(),
+            block_queue.clone(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::new_stub(),
+            Arc::new(Ledger::new_null()),
+            Some(verifier),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(MessageSender::new_null())),
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        );
+        let block = Block::new_test_instance();
+        let requested_link = block.hash();
+        let txid = txid_from_link_bytes(*requested_link.as_bytes());
+        let request_id = 93;
+        processor
+            .outstanding_bitcoin_requests
+            .lock()
+            .unwrap()
+            .insert(
+                request_id,
+                OutstandingBitcoinPeerRequest {
+                    channel_id: channel.channel_id(),
+                    kind: BitcoinPeerRequestKind::Evidence {
+                        txid: txid.to_byte_array(),
+                    },
+                    last_sent: Instant::now(),
+                },
+            );
+
+        let response = AscPullAck {
+            id: request_id,
+            pull_type: AscPullAckType::BlocksRandomEvidence(BlocksRandomEvidencePayload {
+                blocks: std::collections::VecDeque::from([block]),
+                evidence_records: Vec::new(),
+            }),
+        };
+        assert!(processor.process_bitcoin_peer_response(response, &channel));
+        assert!(
+            processor
+                .outstanding_bitcoin_requests
+                .lock()
+                .unwrap()
+                .get(&request_id)
+                .is_none()
+        );
+        assert_eq!(block_queue.queue_len(BlockSource::Bootstrap), 1);
+    }
+
+    #[test]
+    fn matching_fastcoin_block_keeps_request_open_when_queue_rejects_it() {
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let mut network = Network::new_null();
+        let channel = network.add_test_channel();
+        let processor = NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(network).into(),
+            NetworkFilter::default().into(),
+            BlockProcessorQueue::new_null().into(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::new_stub(),
+            Arc::new(Ledger::new_null()),
+            Some(verifier),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(MessageSender::new_null())),
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        );
+        let block = Block::new_test_instance();
+        let requested_link = block.hash();
+        let txid = txid_from_link_bytes(*requested_link.as_bytes());
+        let request_id = 94;
+        processor
+            .outstanding_bitcoin_requests
+            .lock()
+            .unwrap()
+            .insert(
+                request_id,
+                OutstandingBitcoinPeerRequest {
+                    channel_id: channel.channel_id(),
+                    kind: BitcoinPeerRequestKind::Evidence {
+                        txid: txid.to_byte_array(),
+                    },
+                    last_sent: Instant::now(),
+                },
+            );
+
+        let response = AscPullAck {
+            id: request_id,
+            pull_type: AscPullAckType::BlocksRandomEvidence(BlocksRandomEvidencePayload {
+                blocks: std::collections::VecDeque::from([block]),
+                evidence_records: Vec::new(),
+            }),
+        };
+        assert!(processor.process_bitcoin_peer_response(response, &channel));
+        assert!(
+            processor
+                .outstanding_bitcoin_requests
+                .lock()
+                .unwrap()
+                .contains_key(&request_id)
         );
     }
 

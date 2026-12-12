@@ -80,6 +80,10 @@ impl UncheckedMap {
         self.by_id.len()
     }
 
+    pub fn max_blocks(&self) -> usize {
+        self.max_blocks
+    }
+
     fn pop_front(&mut self) -> Option<Entry> {
         if let Some((_id, entry)) = self.by_id.pop_first() {
             self.by_key.remove(&entry.key);
@@ -100,8 +104,21 @@ impl UncheckedMap {
     }
 
     pub fn pop_dependend_blocks(&mut self, dependency_hash: BlockHash, result: &mut Vec<Block>) {
+        self.pop_dependend_blocks_limited(dependency_hash, result, usize::MAX);
+    }
+
+    pub fn pop_dependend_blocks_limited(
+        &mut self,
+        dependency_hash: BlockHash,
+        result: &mut Vec<Block>,
+        limit: usize,
+    ) {
         let start = result.len();
-        result.extend(self.blocks_dependend_on(dependency_hash).cloned());
+        result.extend(
+            self.blocks_dependend_on(dependency_hash)
+                .take(limit)
+                .cloned(),
+        );
         for block in &result[start..] {
             self.remove(dependency_hash, block.hash());
         }
