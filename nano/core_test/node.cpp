@@ -4287,6 +4287,42 @@ TEST (node, super_rebroadcaster)
 	ASSERT_TIMELY (5s, node4.block_confirmed (send->hash ()));
 }
 
+TEST (node, super_rebroadcaster_forwards_confirmation_requests)
+{
+	nano::test::system system;
+
+	nano::node_config config = system.default_config ();
+	config.bootstrap->enable = false;
+	config.local_block_broadcaster->enable = false;
+
+	nano::node_flags flags;
+	flags.super_rebroadcaster = true;
+	auto & proxy = *system.add_node (config, flags);
+	auto & requester = *system.add_node (config);
+	auto & representative = *system.add_node (config);
+
+	// Give the upstream node a local principal representative so the proxy can discover and query it
+	system.wallet (2)->insert_adhoc (nano::dev::genesis_key.prv);
+	representative.wallets.refresh_reps ();
+	ASSERT_TIMELY (10s, std::ranges::any_of (proxy.network.list_pr (), [&] (auto const & channel) {
+		return channel->get_remote_endpoint () == representative.network.endpoint ();
+	}));
+
+	// This unique unknown hash distinguishes the forwarded request from representative-crawler probes
+	nano::messages::confirm_req request{ nano::dev::network_params.network, nano::block_hash{ 1 }, nano::root{ 2 } };
+	auto source = proxy.network.find_channel (requester.network.endpoint ());
+	ASSERT_NE (nullptr, source);
+	representative.stats.clear ();
+	proxy.inbound (request, source);
+
+	ASSERT_TIMELY_EQ (5s, representative.stats.count (nano::stat::type::vote_replier, nano::stat::detail::reply_unknown), 1);
+	ASSERT_TIMELY (5s, proxy.stats.count (nano::stat::type::message, nano::stat::detail::confirm_req, nano::stat::dir::out) > 0);
+
+	// Duplicate relays are suppressed to avoid request loops between super rebroadcasters
+	proxy.inbound (request, source);
+	ASSERT_ALWAYS_EQ (250ms, 1, representative.stats.count (nano::stat::type::vote_replier, nano::stat::detail::reply_unknown));
+}
+
 // Tests that when two nodes try to bind to the same port, the second node fails gracefully
 TEST (node, port_already_in_use)
 {

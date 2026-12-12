@@ -334,6 +334,30 @@ TEST (vote_rebroadcaster, basic_rebroadcast)
 	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::vote_rebroadcaster, nano::stat::detail::rebroadcast) > 0);
 }
 
+// A super rebroadcaster must relay principal votes even when it has no matching election locally
+TEST (vote_rebroadcaster, super_rebroadcaster_forwards_indeterminate_votes)
+{
+	nano::test::system system;
+
+	nano::node_config config = system.default_config ();
+	config.backlog_scan->enable = false;
+	config.hinted_scheduler->enable = false;
+	config.optimistic_scheduler->enable = false;
+
+	nano::node_flags flags;
+	flags.super_rebroadcaster = true;
+	auto & node = *system.add_node (config, flags);
+	auto & peer_node = *system.add_node (config);
+
+	// This hash has no local election, so the principal vote is indeterminate here
+	auto vote = nano::test::make_vote (nano::dev::genesis_key, { nano::block_hash{ 1 } });
+	node.stats.clear ();
+	node.process_active (vote);
+
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::vote_rebroadcaster, nano::stat::detail::queued) > 0);
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::vote_rebroadcaster, nano::stat::detail::broadcast_super) > 0);
+}
+
 // Verifies that votes from local wallet representatives are not rebroadcasted
 TEST (vote_rebroadcaster, local_representative_votes_skipped)
 {

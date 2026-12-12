@@ -16,6 +16,8 @@
 #include <nano/node/vote_replier.hpp>
 #include <nano/node/wallet.hpp>
 
+#include <algorithm>
+
 nano::message_processor::message_processor (message_processor_config const & config_a, nano::node & node_a) :
 	config{ config_a },
 	node{ node_a },
@@ -226,6 +228,20 @@ public:
 			if (!message.roots_hashes.empty ())
 			{
 				node.vote_replier.request (message.roots_hashes, channel);
+			}
+		}
+
+		// A super rebroadcaster also proxies confirmation requests to principal representatives
+		// so peers behind it can solicit votes from representatives they are not directly connected to.
+		if (node.flags.super_rebroadcaster && !message.roots_hashes.empty ())
+		{
+			nano::messages::confirm_req request{ node.network_params.network, message.roots_hashes };
+			auto bytes = request.to_bytes ();
+			if (!node.network.filter.apply (bytes->data (), bytes->size ()))
+			{
+				auto channels = node.network.list_pr ();
+				channels.erase (std::remove (channels.begin (), channels.end (), channel), channels.end ());
+				node.network.send_to (request, nano::transport::traffic_type::confirmation_requests, channels);
 			}
 		}
 	}

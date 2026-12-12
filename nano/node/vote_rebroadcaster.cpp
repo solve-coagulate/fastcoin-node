@@ -72,11 +72,12 @@ nano::vote_rebroadcaster::vote_rebroadcaster (nano::vote_rebroadcaster_config co
 			{
 				return true; // Rebroadcast votes that were processed by active elections
 			}
-			if (code != nano::vote_code::indeterminate)
+			if (code == nano::vote_code::indeterminate)
 			{
-				return vote->is_final (); // Rebroadcast late votes only if they are final
+				// A super rebroadcaster must relay principal votes even when it has no matching election locally
+				return flags.super_rebroadcaster && context.source != nano::vote_source::cache;
 			}
-			return false;
+			return vote->is_final (); // Rebroadcast late votes only if they are final
 		});
 
 		// Enable vote rebroadcasting only if the node does not host a representative (or super_rebroadcaster mode)
