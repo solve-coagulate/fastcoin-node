@@ -17,7 +17,6 @@ TEST (fastcoin_node_lifecycle, peer_only_bitcoin_mode_does_not_require_a_provide
 	config.fastcoin_bitcoin_network = "regtest";
 	config.fastcoin_bitcoin_required_confirmations = 6;
 	auto node = system.add_node (config);
-	node->start ();
 	EXPECT_FALSE (node->fastcoin_bitcoin_service_impl->is_synchronized ());
 	node->stop ();
 }
