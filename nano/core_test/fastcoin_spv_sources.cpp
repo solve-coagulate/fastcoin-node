@@ -1,21 +1,22 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/lib/files.hpp>
 #include <nano/lib/blocks.hpp>
+#include <nano/lib/files.hpp>
 #include <nano/lib/keypair.hpp>
 #include <nano/lib/stats.hpp>
+#include <nano/node/block_processor.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/fastcoin_bitcoin_validation.hpp>
-#include <nano/node/block_processor.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/nodeconfig.hpp>
-#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
-#include <nano/store/ledger_store.hpp>
-#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/secure/fastcoin_amount.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
-#include <nano/secure/fastcoin_amount.hpp>
+#include <nano/store/ledger/block.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger_store.hpp>
 #include <nano/test_common/system.hpp>
 #include <nano/test_common/testutil.hpp>
 
@@ -87,7 +88,9 @@ std::vector<uint8_t> make_burn_transaction (nano::account const & account, uint6
 class electrum_fixture
 {
 public:
-	electrum_fixture () : acceptor{ io, { boost::asio::ip::make_address ("127.0.0.1"), 0 } }
+	explicit electrum_fixture (bool expect_claim_lookup_a = false) :
+		acceptor{ io, { boost::asio::ip::make_address ("127.0.0.1"), 0 } },
+		expect_claim_lookup{ expect_claim_lookup_a }
 	{
 		acceptor.non_blocking (true);
 		worker = std::thread{ [this] { serve (); } };
@@ -111,6 +114,11 @@ public:
 	uint32_t connection_count () const
 	{
 		return connections.load ();
+	}
+
+	uint32_t claim_lookup_count () const
+	{
+		return claim_lookups.load ();
 	}
 
 	void rethrow ()
@@ -207,6 +215,40 @@ private:
 				}
 				boost::asio::write (socket, boost::asio::buffer (response));
 			}
+			if (expect_claim_lookup)
+			{
+				boost::asio::ip::tcp::socket claim_socket{ io };
+				boost::system::error_code claim_accept_error;
+				auto const claim_deadline = std::chrono::steady_clock::now () + 5s;
+				while (!stopping && std::chrono::steady_clock::now () < claim_deadline)
+				{
+					acceptor.accept (claim_socket, claim_accept_error);
+					if (!claim_accept_error)
+						break;
+					if (claim_accept_error != boost::asio::error::would_block && claim_accept_error != boost::asio::error::try_again)
+						throw boost::system::system_error{ claim_accept_error };
+					std::this_thread::sleep_for (1ms);
+				}
+				if (claim_accept_error)
+					throw std::runtime_error{ "timed out waiting for historical claim SPV lookup" };
+				++connections;
+				std::string claim_incoming;
+				auto const claim_version_request = read_line (claim_socket, claim_incoming);
+				std::istringstream claim_version_stream{ claim_version_request };
+				boost::property_tree::ptree claim_version;
+				boost::property_tree::read_json (claim_version_stream, claim_version);
+				auto const claim_version_id = claim_version.get<std::string> ("id");
+				boost::asio::write (claim_socket, boost::asio::buffer ("{\"id\":" + claim_version_id + ",\"result\":[\"test\",\"1.4\"]}\n"));
+				auto const lookup_request = read_line (claim_socket, claim_incoming);
+				std::istringstream lookup_stream{ lookup_request };
+				boost::property_tree::ptree lookup;
+				boost::property_tree::read_json (lookup_stream, lookup);
+				if (lookup.get<std::string> ("method") != "blockchain.transaction.get")
+					throw std::runtime_error{ "expected historical Bitcoin transaction lookup" };
+				++claim_lookups;
+				auto const lookup_id = lookup.get<std::string> ("id");
+				boost::asio::write (claim_socket, boost::asio::buffer ("{\"id\":" + lookup_id + ",\"error\":{\"code\":-1,\"message\":\"test lookup\"}}\n"));
+			}
 		}
 		catch (...)
 		{
@@ -220,6 +262,8 @@ private:
 	std::exception_ptr error;
 	std::atomic<bool> stopping{ false };
 	std::atomic<uint32_t> connections{};
+	std::atomic<uint32_t> claim_lookups{};
+	bool expect_claim_lookup{};
 };
 }
 
@@ -231,6 +275,21 @@ TEST (fastcoin_spv_sources, configured_provider_list_is_optional)
 	config.fastcoin_bitcoin_network = "regtest";
 	EXPECT_TRUE (config.fastcoin_bitcoin_spv_servers.empty ());
 	EXPECT_TRUE (config.fastcoin_profile_error ().empty ());
+}
+
+TEST (fastcoin_spv_sources, burn_script_matcher_accepts_op_zero_and_op_return_for_only_the_target_account)
+{
+	nano::keypair account;
+	nano::keypair other_account;
+	for (auto const opcode : { uint8_t{ 0x00 }, uint8_t{ 0x6a } })
+	{
+		std::vector<uint8_t> script{ opcode, 0x20 };
+		script.insert (script.end (), account.pub.bytes.begin (), account.pub.bytes.end ());
+		EXPECT_TRUE (nano::fastcoin::matches_burn_script (script, account.pub));
+		EXPECT_FALSE (nano::fastcoin::matches_burn_script (script, other_account.pub));
+		script.push_back (0);
+		EXPECT_FALSE (nano::fastcoin::matches_burn_script (script, account.pub));
+	}
 }
 
 TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
@@ -255,6 +314,41 @@ TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
 	ASSERT_TRUE (tip);
 	EXPECT_EQ (0, tip->height);
 	EXPECT_EQ (genesis, tip->hash);
+}
+
+TEST (fastcoin_spv_sources, startup_backfills_persisted_claim_evidence)
+{
+	electrum_fixture provider{ true };
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.peering_port = system.get_available_port ();
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	config.fastcoin_bitcoin_spv_servers = { "127.0.0.1:" + std::to_string (provider.port ()) };
+	config.fastcoin_bitcoin_required_confirmations = 6;
+	config.fastcoin_bitcoin_spv_timeout_ms = 1'000;
+	auto node = std::make_shared<nano::node> (nano::unique_path (), config, system.work, nano::node_flags{});
+
+	nano::keypair owner;
+	nano::link const link{ nano::block_hash{ 123 } };
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub, nano::amount{ 0 }, link,
+	owner.prv, owner.pub, system.work.generate (owner.pub).value ());
+	claim->sideband_set ({});
+	{
+		auto transaction = node->store.tx_begin_write ();
+		node->store.block.put (transaction, claim->hash (), *claim);
+		auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+		nano::bitcoin::hash_bytes txid{};
+		std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
+		nano::store::ledger::fastcoin_outpoint_key outpoint{ genesis, txid, 0 };
+		ASSERT_TRUE (node->store.fastcoin_outpoint.put (transaction, outpoint, { claim->hash (), owner.pub, nano::amount{ 1 } }));
+	}
+
+	node->fastcoin_bitcoin_service_impl->start ();
+	ASSERT_TIMELY (5s, provider.claim_lookup_count () > 0);
+	node->fastcoin_bitcoin_service_impl->stop ();
+	provider.rethrow ();
 }
 
 TEST (fastcoin_spv_sources, no_provider_leaves_claim_verification_to_peer_evidence)

@@ -61,7 +61,8 @@ namespace fastcoin
 		/** Called with mutex held; retain capacity only for current unchecked/pending work. */
 		void trim_claim_cache (std::size_t spare = 0) const;
 		state_claim_verification_result fetch_state_claim (nano::account const &, nano::link const &, std::string const & revision);
-		void persist_claim_evidence (nano::link const &, nano::bitcoin::hash_bytes const & block_hash, uint32_t height, std::string const & server);
+		void persist_claim_evidence (
+		nano::link const &, uint32_t height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction = std::nullopt);
 		void synchronize_headers (std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_bytes const & source_tip_hash);
 
 		nano::node_config const & config;

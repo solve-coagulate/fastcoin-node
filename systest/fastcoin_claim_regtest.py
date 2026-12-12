@@ -7,6 +7,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import select
 from secrets import token_hex
 import signal
 import socket
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 from tempfile import mkdtemp
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -40,6 +42,76 @@ def free_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return listener.getsockname()[1]
+
+
+class CountingElectrumProxy:
+    def __init__(self, upstream_host, upstream_port):
+        self.upstream = (upstream_host, upstream_port)
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.listener.settimeout(0.2)
+        self.port = self.listener.getsockname()[1]
+        self.stopping = Event()
+        self.lock = Lock()
+        self.raw_transaction_gets = {}
+        self.worker = Thread(target=self._accept, daemon=True)
+        self.worker.start()
+
+    def _accept(self):
+        while not self.stopping.is_set():
+            try:
+                client, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            Thread(target=self._relay, args=(client,), daemon=True).start()
+
+    def _relay(self, client):
+        try:
+            with client, socket.create_connection(self.upstream, timeout=5) as server:
+                pending = bytearray()
+                while not self.stopping.is_set():
+                    readable, _, _ = select.select([client, server], [], [], 0.2)
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        if source is client:
+                            pending.extend(data)
+                            while b"\n" in pending:
+                                line, _, rest = pending.partition(b"\n")
+                                pending = bytearray(rest)
+                                self._record_request(line)
+                        destination = server if source is client else client
+                        destination.sendall(data)
+        except OSError:
+            return
+
+    def _record_request(self, line):
+        try:
+            request = json.loads(line)
+            if request.get("method") != "blockchain.transaction.get":
+                return
+            params = request.get("params", [])
+            if len(params) > 1 and params[1]:
+                return
+            txid = params[0]
+            with self.lock:
+                self.raw_transaction_gets[txid] = self.raw_transaction_gets.get(txid, 0) + 1
+        except (ValueError, IndexError, TypeError):
+            return
+
+    def raw_transaction_get_count(self, txid):
+        with self.lock:
+            return self.raw_transaction_gets.get(txid, 0)
+
+    def stop(self):
+        self.stopping.set()
+        self.listener.close()
+        self.worker.join(timeout=2)
 
 
 def wait_for(description, probe, services, timeout=120):
@@ -231,8 +303,14 @@ def run(args, run_dir):
             "--electrum-rpc-addr", f"127.0.0.1:{electrs_port}", "--db-dir", run_dir / "electrs",
             "--skip-block-download-wait",
         ])
-        provider_endpoint = f"127.0.0.1:{electrs_port}"
+        electrum_proxy = CountingElectrumProxy("127.0.0.1", electrs_port)
+        stack.callback(electrum_proxy.stop)
+        provider_endpoint = f"127.0.0.1:{electrum_proxy.port}"
         node, rpc, peering_port = start_node(stack, run_dir, args.node, "node", provider_endpoint, network_id)
+
+        def assert_single_raw_lookup(txid):
+            count = electrum_proxy.raw_transaction_get_count(txid)
+            assert count == 1, f"expected one raw Electrum fetch for {txid}, got {count}"
 
         account = rpc("key_create")
         wallet = checked(rpc("wallet_create"), "wallet")
@@ -253,6 +331,7 @@ def run(args, run_dir):
         assert "error" in rpc("block_confirm", hash=claim_hash)
         cli("generatetoaddress", MATURITY - 1, miner)
         wait_for("admission after maturity", lambda: rpc("block_info", hash=claim_hash).get("balance") == amount, services)
+        assert_single_raw_lookup(txid)
         checked(rpc("block_confirm", hash=claim_hash), "started")
         wait_for("representative cementing", lambda: rpc("block_info", hash=claim_hash).get("confirmed") == "true", services)
 
@@ -276,6 +355,7 @@ def run(args, run_dir):
             lambda: rpc("block_info", hash=op_return_claim_hash).get("balance") == op_return_amount,
             services,
         )
+        assert_single_raw_lookup(op_return_txid)
         checked(rpc("block_confirm", hash=op_return_claim_hash), "started")
         wait_for(
             "OP_RETURN claim cemented",
@@ -304,6 +384,7 @@ def run(args, run_dir):
             lambda: rpc("block_info", hash=mixed_claim_hash).get("balance") == mixed_amount,
             services,
         )
+        assert_single_raw_lookup(mixed_txid)
         checked(rpc("block_confirm", hash=mixed_claim_hash), "started")
         wait_for(
             "combined claim cemented",
@@ -324,10 +405,11 @@ def run(args, run_dir):
         if unmatched_result.get("status") == "fastcoin_deferred":
             unmatched_result = wait_for(
                 "reject claim for mismatched burn key",
-                lambda: (result if (result := rpc("process", json_block=True, block=unmatched_claim["block"])).get("status") == "unreceivable" else None),
+                lambda: (result if (result := rpc("process", json_block=True, block=unmatched_claim["block"])).get("error") == "Unreceivable" else None),
                 services,
             )
-        assert unmatched_result.get("status") == "unreceivable", unmatched_result
+        assert unmatched_result.get("error") == "Unreceivable", unmatched_result
+        assert_single_raw_lookup(unmatched_txid)
         assert "error" in rpc("block_info", hash=unmatched_claim["hash"])
 
         peer, peer_rpc, _ = start_node(stack, run_dir, args.node, "peer", None, network_id)

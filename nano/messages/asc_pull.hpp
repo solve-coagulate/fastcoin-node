@@ -2,11 +2,11 @@
 
 #include <nano/lib/numbers.hpp>
 #include <nano/messages/message.hpp>
-#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/secure/common.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 
-#include <cstdint>
 #include <array>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <utility>

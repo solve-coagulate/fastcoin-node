@@ -97,12 +97,6 @@ std::array<uint8_t, 32> to_big_endian (bigint value)
 	return result;
 }
 
-bool matches_burn_script (std::vector<uint8_t> const & script, nano::account const & account)
-{
-	return script.size () == 34 && (script[0] == 0 || script[0] == 0x6a) && script[1] == 32
-	&& std::equal (account.bytes.begin (), account.bytes.end (), script.begin () + 2);
-}
-
 std::optional<bigint> decode_compact_target (uint32_t compact)
 {
 	auto const size = compact >> 24;
@@ -250,6 +244,12 @@ hash_bytes sha256d (uint8_t const * data, size_t size)
 
 namespace nano::fastcoin
 {
+bool matches_burn_script (std::vector<uint8_t> const & script, nano::account const & account)
+{
+	return script.size () == 34 && (script[0] == 0 || script[0] == 0x6a) && script[1] == 32
+	&& std::equal (account.bytes.begin (), account.bytes.end (), script.begin () + 2);
+}
+
 hash_bytes electrum_script_hash (std::vector<uint8_t> const & script)
 {
 	hash_bytes result{};
@@ -514,10 +514,18 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 	if (!evidence && primary)
 	{
 		// The configured source is an evidence discoverer, not a claim authority.
-		// Its verdict is ignored; only locally stored data can establish a claim.
+		// Its positive verdict is ignored; only locally stored data can establish
+		// a claim. A txid-committed output mismatch is independently conclusive.
 		try
 		{
-			primary->verify_state_claim (account, link);
+			auto const discovered = primary->verify_state_claim (account, link);
+			if (discovered.status == claim_verification_status::invalid
+			&& discovered.txid == result.txid
+			&& discovered.txid_commits_to_non_matching_outputs)
+			{
+				result.status = claim_verification_status::invalid;
+				return result;
+			}
 		}
 		catch (...)
 		{
@@ -547,7 +555,7 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 	for (size_t i = 0; i < parsed_outputs.size (); ++i)
 	{
 		auto const & output = parsed_outputs[i];
-		if (!matches_burn_script (output.script, account))
+		if (!nano::fastcoin::matches_burn_script (output.script, account))
 			continue;
 		auto const amount = nano::fastcoin::amount_from_satoshis (output.satoshis);
 		if (!amount || i > std::numeric_limits<uint32_t>::max ())

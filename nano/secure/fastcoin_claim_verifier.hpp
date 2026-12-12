@@ -30,6 +30,8 @@ struct state_claim_verification_result
 	nano::bitcoin::hash_bytes bitcoin_genesis{};
 	nano::bitcoin::hash_bytes txid{};
 	std::vector<state_claim_output> outputs;
+	/** True when a parsed transaction matching txid has no burn output for the requested account. */
+	bool txid_commits_to_non_matching_outputs{};
 };
 
 /** Node-local verification of Bitcoin txids referenced by ordinary state blocks. */

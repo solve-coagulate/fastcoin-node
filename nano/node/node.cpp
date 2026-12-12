@@ -96,6 +96,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <future>
@@ -351,9 +352,34 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	if (fastcoin_bitcoin_service_impl)
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
-		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this] {
+		auto historical_claim_backfill_started = std::make_shared<std::atomic_bool> (false);
+		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this, historical_claim_backfill_started] {
 			if (!fastcoin_bitcoin_service_impl->is_synchronized ())
 				return;
+			// An upgraded ledger can have cemented claims but no persisted Bitcoin proof
+			// records. Reuse the normal SPV claim verifier once the header view is ready,
+			// so evidence providers can serve those historical claims to peers.
+			if (!config.fastcoin_bitcoin_spv_servers.empty () && !historical_claim_backfill_started->exchange (true))
+			{
+				auto transaction = ledger.tx_begin_read ();
+				auto const genesis = nano::fastcoin::bitcoin_genesis (config.fastcoin_bitcoin_network);
+				std::size_t queued = 0;
+				for (auto const & claim : store.fastcoin_outpoint.claims (transaction))
+				{
+					auto const block = ledger.any.block_get (transaction, claim.claim_block);
+					if (!block || block->type () != nano::block_type::state)
+						continue;
+					auto const link = block->link_field ().value_or (0);
+					nano::bitcoin::hash_bytes txid{};
+					std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
+					if (link.is_zero () || store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid))
+						continue;
+					fastcoin_bitcoin_service_impl->verify_state_claim (claim.account, link);
+					++queued;
+				}
+				if (queued > 0)
+					logger.info (nano::log::type::node, "Queued {} existing Bitcoin claims for SPV evidence backfill", queued);
+			}
 			// Repopulate evicted verdict keys from Nano's bounded unchecked queue on view changes.
 			auto transaction = ledger.tx_begin_read ();
 			unchecked.for_each ([this, &transaction] (nano::unchecked_key const &, nano::unchecked_info const & info) {

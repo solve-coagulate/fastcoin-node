@@ -50,6 +50,9 @@ nano::store::ledger::fastcoin_bitcoin_evidence const &, uint32_t required_confir
 bool parse_bitcoin_transaction (
 std::vector<uint8_t> const &, nano::bitcoin::hash_bytes & txid, std::vector<bitcoin_transaction_output> & outputs);
 
+/** Match a Fastcoin account's exact OP_0 or OP_RETURN burn script. */
+bool matches_burn_script (std::vector<uint8_t> const &, nano::account const &);
+
 /** Electrum script hashes are SHA256(script) with the digest bytes reversed for display. */
 nano::bitcoin::hash_bytes electrum_script_hash (std::vector<uint8_t> const & script);
 
