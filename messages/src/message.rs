@@ -5,6 +5,10 @@ use rsnano_utils::stats::DetailType;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    BitcoinEvidenceReq(BitcoinEvidenceReq),
+    BitcoinEvidenceAck(BitcoinEvidenceAck),
+    BitcoinHeadersReq(BitcoinHeadersReq),
+    BitcoinHeadersAck(BitcoinHeadersAck),
     Keepalive(Keepalive),
     Publish(Publish),
     AscPullAck(AscPullAck),
@@ -92,6 +96,18 @@ impl From<&ParseMessageError> for DetailType {
             ParseMessageError::InvalidMessage(MessageType::AscPullAck) => {
                 Self::InvalidAscPullAckMessage
             }
+            ParseMessageError::InvalidMessage(MessageType::BitcoinHeadersReq) => {
+                Self::InvalidBitcoinHeadersReqMessage
+            }
+            ParseMessageError::InvalidMessage(MessageType::BitcoinHeadersAck) => {
+                Self::InvalidBitcoinHeadersAckMessage
+            }
+            ParseMessageError::InvalidMessage(MessageType::BitcoinEvidenceReq) => {
+                Self::InvalidBitcoinEvidenceReqMessage
+            }
+            ParseMessageError::InvalidMessage(MessageType::BitcoinEvidenceAck) => {
+                Self::InvalidBitcoinEvidenceAckMessage
+            }
             ParseMessageError::InvalidMessage(MessageType::BulkPush) => Self::InvalidMessageType,
             #[cfg(feature = "ledger_snapshots")]
             ParseMessageError::InvalidMessage(MessageType::Preproposal) => todo!(),
@@ -129,6 +145,10 @@ impl Message {
 
     pub fn message_type(&self) -> MessageType {
         match &self {
+            Message::BitcoinEvidenceReq(_) => MessageType::BitcoinEvidenceReq,
+            Message::BitcoinEvidenceAck(_) => MessageType::BitcoinEvidenceAck,
+            Message::BitcoinHeadersReq(_) => MessageType::BitcoinHeadersReq,
+            Message::BitcoinHeadersAck(_) => MessageType::BitcoinHeadersAck,
             Message::Keepalive(_) => MessageType::Keepalive,
             Message::Publish(_) => MessageType::Publish,
             Message::AscPullAck(_) => MessageType::AscPullAck,
@@ -153,6 +173,10 @@ impl Message {
 
     pub fn as_message_variant(&self) -> Option<&dyn MessageVariant> {
         match &self {
+            Message::BitcoinEvidenceReq(x) => Some(x),
+            Message::BitcoinEvidenceAck(x) => Some(x),
+            Message::BitcoinHeadersReq(x) => Some(x),
+            Message::BitcoinHeadersAck(x) => Some(x),
             Message::Keepalive(x) => Some(x),
             Message::Publish(x) => Some(x),
             Message::AscPullAck(x) => Some(x),
@@ -186,6 +210,10 @@ impl Message {
         T: std::io::Write,
     {
         match self {
+            Message::BitcoinEvidenceReq(m) => m.serialize(writer),
+            Message::BitcoinEvidenceAck(m) => m.serialize(writer),
+            Message::BitcoinHeadersReq(m) => m.serialize(writer),
+            Message::BitcoinHeadersAck(m) => m.serialize(writer),
             Message::Keepalive(m) => m.serialize(writer),
             Message::Publish(m) => m.serialize(writer),
             Message::AscPullAck(m) => m.serialize(writer),
@@ -213,6 +241,18 @@ impl Message {
         digest: u128,
     ) -> Result<Self, DeserializationError> {
         let msg = match header.message_type {
+            MessageType::BitcoinEvidenceReq => {
+                Message::BitcoinEvidenceReq(BitcoinEvidenceReq::deserialize(payload)?)
+            }
+            MessageType::BitcoinEvidenceAck => {
+                Message::BitcoinEvidenceAck(BitcoinEvidenceAck::deserialize(payload)?)
+            }
+            MessageType::BitcoinHeadersReq => {
+                Message::BitcoinHeadersReq(BitcoinHeadersReq::deserialize(payload)?)
+            }
+            MessageType::BitcoinHeadersAck => {
+                Message::BitcoinHeadersAck(BitcoinHeadersAck::deserialize(payload)?)
+            }
             MessageType::Keepalive => Message::Keepalive(Keepalive::deserialize(payload)?),
             MessageType::Publish => {
                 Message::Publish(Publish::deserialize(payload, header.extensions, digest)?)
@@ -358,6 +398,7 @@ mod tests {
             query: Some(HandshakeQuery { cookie: [1; 32] }),
             response: None,
             is_v2: true,
+            is_v3: true,
         });
         assert_deserializable(&message);
     }

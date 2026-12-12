@@ -2,7 +2,11 @@ mod reenqueuer;
 
 pub use reenqueuer::UncheckedBlockReenqueuer;
 
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{
+    cmp::Ordering,
+    collections::BTreeMap,
+    ops::Bound::{Excluded, Unbounded},
+};
 
 use rsnano_nullable_clock::Timestamp;
 use rsnano_types::{Block, BlockHash};
@@ -123,6 +127,54 @@ impl UncheckedMap {
         self.by_key
             .range(UncheckedKey::new(start_dependency, BlockHash::ZERO)..)
             .map(|(key, id)| (&key.dependency_hash, &self.by_id.get(id).unwrap().block))
+    }
+
+    /// Copy one bounded page of entries after an opaque dependency/block cursor.
+    /// When the cursor reaches the end, scanning wraps to the first entry.
+    pub(crate) fn scan_after(
+        &self,
+        cursor: Option<(BlockHash, BlockHash)>,
+        limit: usize,
+    ) -> Vec<(BlockHash, BlockHash, Block)> {
+        if limit == 0 || self.by_key.is_empty() {
+            return Vec::new();
+        }
+
+        let mut result = Vec::with_capacity(limit.min(self.by_key.len()));
+        if let Some((dependency_hash, unchecked_hash)) = cursor {
+            let key = UncheckedKey::new(dependency_hash, unchecked_hash);
+            result.extend(
+                self.by_key
+                    .range((Excluded(key), Unbounded))
+                    .take(limit)
+                    .map(|(key, id)| {
+                        (
+                            key.dependency_hash,
+                            key.unchecked_hash,
+                            self.by_id.get(id).unwrap().block.clone(),
+                        )
+                    }),
+            );
+        } else {
+            result.extend(self.by_key.iter().take(limit).map(|(key, id)| {
+                (
+                    key.dependency_hash,
+                    key.unchecked_hash,
+                    self.by_id.get(id).unwrap().block.clone(),
+                )
+            }));
+        }
+
+        if result.is_empty() {
+            result.extend(self.by_key.iter().take(limit).map(|(key, id)| {
+                (
+                    key.dependency_hash,
+                    key.unchecked_hash,
+                    self.by_id.get(id).unwrap().block.clone(),
+                )
+            }));
+        }
+        result
     }
 
     pub fn discard_old_entries(&mut self, cutoff: Timestamp) {

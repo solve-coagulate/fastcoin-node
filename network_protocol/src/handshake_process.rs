@@ -22,6 +22,7 @@ pub enum HandshakeStatus {
 pub struct HandshakeProcess {
     genesis_hash: BlockHash,
     node_id_key: PrivateKey,
+    capabilities: u64,
     syn_cookies: Arc<SynCookies>,
     handshake_received: bool,
     stats: Arc<HandshakeStats>,
@@ -31,12 +32,14 @@ impl HandshakeProcess {
     pub fn new(
         genesis_hash: BlockHash,
         node_id_key: PrivateKey,
+        capabilities: u64,
         syn_cookies: Arc<SynCookies>,
         stats: Arc<HandshakeStats>,
     ) -> Self {
         Self {
             genesis_hash,
             node_id_key,
+            capabilities,
             syn_cookies,
             handshake_received: false,
             stats,
@@ -54,6 +57,7 @@ impl HandshakeProcess {
             query,
             response: None,
             is_v2: true,
+            is_v3: true,
         })
     }
 
@@ -86,7 +90,7 @@ impl HandshakeProcess {
         let our_response = message
             .query
             .as_ref()
-            .map(|query| self.create_response(query, message.is_v2, peer));
+            .map(|query| self.create_response(query, message.is_v2, message.is_v3, peer));
 
         if let Some(their_response) = &message.response {
             match self.verify_response(their_response, peer) {
@@ -110,12 +114,22 @@ impl HandshakeProcess {
         Ok((None, our_response))
     }
 
-    fn create_response(&self, query: &HandshakeQuery, v2: bool, peer: SocketAddrV6) -> Handshake {
-        let response = self.prepare_response(query, v2);
+    fn create_response(
+        &self,
+        query: &HandshakeQuery,
+        v2: bool,
+        v3: bool,
+        peer: SocketAddrV6,
+    ) -> Handshake {
         let own_query = self.prepare_query(peer);
+        // A combined message has one set of extension flags for both payloads. Our
+        // outbound query advertises v3, so select a v3 response in the same message.
+        let v3 = v3 || own_query.is_some();
+        let response = self.prepare_response(query, v2 || own_query.is_some(), v3);
 
         Handshake {
             is_v2: own_query.is_some() || response.v2.is_some(),
+            is_v3: own_query.is_some() || response.v3.is_some(),
             query: own_query,
             response: Some(response),
         }
@@ -128,12 +142,23 @@ impl HandshakeProcess {
     ) -> Result<(), HandshakeError> {
         // Prevent connection with ourselves
         if response.node_id == self.node_id_key.public_key().into() {
+            tracing::warn!(
+                peer = %peer_addr,
+                local_node_id = %NodeId::from(&self.node_id_key),
+                received_node_id = %response.node_id,
+                "Received own node ID in handshake response"
+            );
             return Err(HandshakeError::OwnNodeId);
         }
 
         // Prevent mismatched genesis
         if let Some(v2) = &response.v2
             && v2.genesis != self.genesis_hash
+        {
+            return Err(HandshakeError::InvalidGenesis);
+        }
+        if let Some(v3) = &response.v3
+            && v3.genesis != self.genesis_hash
         {
             return Err(HandshakeError::InvalidGenesis);
         }
@@ -149,8 +174,15 @@ impl HandshakeProcess {
         Ok(())
     }
 
-    fn prepare_response(&self, query: &HandshakeQuery, v2: bool) -> HandshakeResponse {
-        if v2 {
+    fn prepare_response(&self, query: &HandshakeQuery, v2: bool, v3: bool) -> HandshakeResponse {
+        if v3 {
+            HandshakeResponse::new_v3(
+                &query.cookie,
+                &self.node_id_key,
+                self.genesis_hash,
+                self.capabilities,
+            )
+        } else if v2 {
             HandshakeResponse::new_v2(&query.cookie, &self.node_id_key, self.genesis_hash)
         } else {
             HandshakeResponse::new_v1(&query.cookie, &self.node_id_key)
@@ -345,6 +377,7 @@ mod tests {
         let mut process = HandshakeProcess::new(
             genesis,
             PrivateKey::from(1),
+            0,
             Arc::new(SynCookies::new(10)),
             stats,
         );
@@ -384,6 +417,7 @@ mod tests {
         let process = HandshakeProcess::new(
             BlockHash::default(),
             key,
+            0,
             Arc::new(SynCookies::new(10)),
             stats.clone(),
         );
@@ -403,6 +437,7 @@ mod tests {
             query: None,
             response: None,
             is_v2: true,
+            is_v3: false,
         }
     }
 
@@ -411,6 +446,7 @@ mod tests {
             query: Some(HandshakeQuery { cookie: [42; 32] }),
             response: None,
             is_v2: true,
+            is_v3: false,
         }
     }
 
@@ -419,6 +455,7 @@ mod tests {
             query: None,
             response: Some(response),
             is_v2: true,
+            is_v3: false,
         }
     }
 }

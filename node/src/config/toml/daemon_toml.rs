@@ -13,6 +13,15 @@ impl DaemonConfig {
     pub fn merge_toml(&mut self, toml: &DaemonToml) {
         if let Some(node_toml) = &toml.node {
             self.node.merge_toml(node_toml);
+            if let Some(bitcoin_spv) = &node_toml.bitcoin_spv {
+                if let Some(config) = &mut self.bitcoin_spv {
+                    bitcoin_spv.merge_into(config);
+                } else {
+                    let mut config = fastcoin_bitcoin_spv::BitcoinSpvConfig::default();
+                    bitcoin_spv.merge_into(&mut config);
+                    self.bitcoin_spv = Some(config);
+                }
+            }
         }
         if let Some(opencl) = &toml.opencl {
             if let Some(enable) = opencl.enable {
@@ -38,8 +47,13 @@ impl DaemonConfig {
 
 impl From<&DaemonConfig> for DaemonToml {
     fn from(config: &DaemonConfig) -> Self {
+        let mut node: NodeToml = (&config.node).into();
+        node.bitcoin_spv = config
+            .bitcoin_spv
+            .as_ref()
+            .map(crate::config::toml::BitcoinSpvToml::from);
         Self {
-            node: Some((&config.node).into()),
+            node: Some(node),
             rpc: Some(config.into()),
             opencl: Some(config.into()),
         }

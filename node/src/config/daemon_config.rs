@@ -1,4 +1,5 @@
 use super::{DaemonToml, NetworkParams, NodeConfig, get_node_toml_config_path, read_toml_file};
+use fastcoin_bitcoin_spv::{BitcoinSpvConfig, FastcoinProfile};
 use rsnano_types::NetworkType;
 use std::path::Path;
 
@@ -6,6 +7,7 @@ use std::path::Path;
 pub struct DaemonConfig {
     pub rpc_enable: bool,
     pub node: NodeConfig,
+    pub bitcoin_spv: Option<BitcoinSpvConfig>,
 }
 
 impl DaemonConfig {
@@ -17,6 +19,7 @@ impl DaemonConfig {
                 network_params,
                 parallelism,
             ),
+            bitcoin_spv: bitcoin_spv_config(network_params.network.current_network),
         }
     }
 
@@ -24,6 +27,7 @@ impl DaemonConfig {
         Self {
             rpc_enable: false,
             node: NodeConfig::default_for(network, parallelism),
+            bitcoin_spv: bitcoin_spv_config(network),
         }
     }
 
@@ -40,4 +44,14 @@ impl DaemonConfig {
         }
         Ok(result)
     }
+}
+
+fn bitcoin_spv_config(network: NetworkType) -> Option<BitcoinSpvConfig> {
+    let profile = match network {
+        NetworkType::FastcoinDevNetwork => FastcoinProfile::Dev,
+        NetworkType::FastcoinTestNetwork => FastcoinProfile::Test,
+        NetworkType::FastcoinLiveNetwork => FastcoinProfile::Live,
+        _ => return None,
+    };
+    Some(BitcoinSpvConfig::for_fastcoin_profile(profile))
 }

@@ -38,12 +38,36 @@ impl<'a> BlockCementer<'a> {
         let mut stack = VecDeque::new();
         stack.push_back(target_hash);
         while let Some(&hash) = stack.back() {
-            let block = self.store.block.get(&txn, &hash).unwrap();
+            let Some(block) = self.store.block.get(&txn, &hash) else {
+                // The target can be rolled back after an election queues it.
+                // Leave it unconfirmed instead of panicking the cementer thread.
+                return (txn, result);
+            };
 
             let dependents =
                 block.dependent_blocks(&self.constants.epochs, &self.constants.genesis_account);
+            let external_claim_link = if !self.constants.has_ledger_genesis
+                && self
+                    .store
+                    .bitcoin_spv
+                    .has_claims_for_block(&txn, block.hash().as_bytes())
+                    .unwrap_or(false)
+            {
+                Some(block.source_or_link())
+            } else {
+                None
+            };
             for dependent in dependents.iter() {
+                if external_claim_link.as_ref() == Some(dependent) {
+                    // A verified Fastcoin claim links to a Bitcoin txid, which
+                    // is evidence outside the Fastcoin ledger, not a block hash.
+                    continue;
+                }
                 if !dependent.is_zero() && !self.is_confirmed(&txn, dependent) {
+                    if !self.store.block.exists(&txn, dependent) {
+                        // Never cement a block whose ledger dependency is absent.
+                        return (txn, result);
+                    }
                     self.stats.inc(
                         StatType::ConfirmationHeight,
                         DetailType::DependentUnconfirmed,

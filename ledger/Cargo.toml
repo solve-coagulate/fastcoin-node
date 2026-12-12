@@ -14,8 +14,10 @@ banano = [
 
 [dev-dependencies]
 rsnano_store_lmdb = { path = "../store_lmdb", features=["output_tracking"]}
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 
 [dependencies]
+fastcoin_bitcoin_spv = { path = "../bitcoin_spv" }
 rsnano_types = { path = "../types" }
 rsnano_work = { path = "../work" }
 rsnano_utils = { path = "../utils" }

@@ -151,6 +151,9 @@ impl NodeConfig {
             NetworkType::NanoDevNetwork => {
                 enable_voting = true;
             }
+            NetworkType::FastcoinDevNetwork => {
+                enable_voting = true;
+            }
             NetworkType::NanoBetaNetwork => {
                 preconfigured_peers.extend(
                     PRECONFIGURED_PEERS_BETA
@@ -172,7 +175,15 @@ impl NodeConfig {
                         .map(|p| Peer::new(*p, default_port)),
                 );
             }
+            NetworkType::FastcoinTestNetwork => {
+                preconfigured_peers.extend(
+                    PRECONFIGURED_PEERS_TEST
+                        .iter()
+                        .map(|p| Peer::new(*p, default_port)),
+                );
+            }
             NetworkType::Invalid => panic!("invalid network"),
+            NetworkType::FastcoinLiveNetwork => {}
         }
 
         let block_processor_cfg = ProcessQueueConfig::default();
@@ -195,7 +206,11 @@ impl NodeConfig {
             bootstrap_fraction_numerator: 1,
             receive_minimum: Amount::micronano(1),
             online_weight_minimum: DEFAULT_ONLINE_WEIGHT_MINIMUM,
-            representative_vote_weight_minimum: Amount::nano(10),
+            representative_vote_weight_minimum: if network_params.network.is_fastcoin_network() {
+                Amount::ZERO
+            } else {
+                Amount::nano(10)
+            },
             password_fanout: 1024,
             io_threads: max(parallelism, 4),
             network_threads: max(parallelism, 4) as u32,
@@ -357,6 +372,11 @@ mod tests {
         assert_eq!(
             config.bootstrap_stale_threshold,
             BootstrapStaleElections::DEFAULT_STALE_THRESHOLD
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::FastcoinTestNetwork, 2)
+                .representative_vote_weight_minimum,
+            Amount::ZERO
         );
     }
 }

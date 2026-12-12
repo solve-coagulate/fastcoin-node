@@ -37,6 +37,10 @@ pub enum MessageType {
     Proposal = 0x11,
     #[cfg(feature = "ledger_snapshots")]
     ProposalVote = 0x12,
+    BitcoinHeadersReq = 0x13,
+    BitcoinHeadersAck = 0x14,
+    BitcoinEvidenceReq = 0x15,
+    BitcoinEvidenceAck = 0x16,
 }
 
 impl MessageType {
@@ -63,18 +67,15 @@ impl MessageType {
             MessageType::Proposal => "proposal",
             #[cfg(feature = "ledger_snapshots")]
             MessageType::ProposalVote => "proposal_vote",
+            MessageType::BitcoinHeadersReq => "bitcoin_headers_req",
+            MessageType::BitcoinHeadersAck => "bitcoin_headers_ack",
+            MessageType::BitcoinEvidenceReq => "bitcoin_evidence_req",
+            MessageType::BitcoinEvidenceAck => "bitcoin_evidence_ack",
         }
     }
 
     pub const fn max_id() -> usize {
-        #[cfg(feature = "ledger_snapshots")]
-        {
-            Self::ProposalVote as usize
-        }
-        #[cfg(not(feature = "ledger_snapshots"))]
-        {
-            Self::AscPullAck as usize
-        }
+        Self::BitcoinEvidenceAck as usize
     }
 }
 
@@ -191,6 +192,10 @@ impl MessageHeader {
             MessageType::TelemetryAck => TelemetryAck::serialized_size(self.extensions),
             MessageType::AscPullReq => AscPullReq::serialized_size(self.extensions),
             MessageType::AscPullAck => AscPullAck::serialized_size(self.extensions),
+            MessageType::BitcoinHeadersReq => self.extensions.data as usize,
+            MessageType::BitcoinHeadersAck => self.extensions.data as usize,
+            MessageType::BitcoinEvidenceReq => BitcoinEvidenceReq::SERIALIZED_SIZE,
+            MessageType::BitcoinEvidenceAck => self.extensions.data as usize,
             #[cfg(feature = "ledger_snapshots")]
             MessageType::Preproposal => Preproposal::serialized_size(self.extensions),
             #[cfg(feature = "ledger_snapshots")]
@@ -262,6 +267,10 @@ impl From<MessageType> for DetailType {
             MessageType::Proposal => DetailType::Proposal,
             #[cfg(feature = "ledger_snapshots")]
             MessageType::ProposalVote => DetailType::ProposalVote,
+            MessageType::BitcoinHeadersReq => DetailType::BitcoinHeadersReq,
+            MessageType::BitcoinHeadersAck => DetailType::BitcoinHeadersAck,
+            MessageType::BitcoinEvidenceReq => DetailType::BitcoinEvidenceReq,
+            MessageType::BitcoinEvidenceAck => DetailType::BitcoinEvidenceAck,
         }
     }
 }

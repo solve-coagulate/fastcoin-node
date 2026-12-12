@@ -18,6 +18,7 @@ pub(crate) struct FrontierScanStats {
     pub nothing_new: AtomicU64,
     pub invalid: AtomicU64,
     pub outdated_accounts_found: AtomicU64,
+    pub new_accounts_found: AtomicU64,
     last: Mutex<VecDeque<Account>>,
 }
 
@@ -45,5 +46,6 @@ impl StatsSource for FrontierScanStats {
         result.insert(KEY, "invalid", self.invalid.load(Relaxed));
         result.insert(KEY, "frontiers", self.processed_frontiers.load(Relaxed));
         result.insert(KEY, "outdated", self.outdated_accounts_found.load(Relaxed));
+        result.insert(KEY, "new_accounts", self.new_accounts_found.load(Relaxed));
     }
 }

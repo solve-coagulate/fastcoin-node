@@ -2,7 +2,7 @@ use crate::{
     AnySet, ConfirmedSet, DEV_GENESIS_HASH, Ledger, LedgerSet,
     ledger_constants::LEDGER_CONSTANTS_STUB,
 };
-use rsnano_types::{Account, Amount, BlockType, UnixTimestamp};
+use rsnano_types::{Account, Amount, BlockType, NetworkType, UnixTimestamp};
 
 #[test]
 fn account_balance_is_none_for_unknown_account() {
@@ -65,6 +65,24 @@ fn empty_ledger_cache() {
     assert_eq!(ledger.account_count(), 1);
     assert_eq!(ledger.block_count(), 1);
     assert_eq!(ledger.confirmed_count(), 1);
+}
+
+#[test]
+fn random_blocks_returns_empty_for_empty_block_store() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+
+    assert!(ledger.any().random_blocks(32).is_empty());
+}
+
+#[test]
+fn confirming_unknown_block_is_ignored() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+
+    assert!(
+        ledger
+            .confirm(rsnano_types::BlockHash::from(123))
+            .is_empty()
+    );
 }
 
 #[test]

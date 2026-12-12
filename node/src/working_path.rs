@@ -18,6 +18,9 @@ pub fn working_path_for(network: NetworkType) -> Option<PathBuf> {
             NetworkType::NanoBetaNetwork => concatcp!(WORKING_PATH_PREFIX, "Beta"),
             NetworkType::NanoLiveNetwork => WORKING_PATH_PREFIX,
             NetworkType::NanoTestNetwork => concatcp!(WORKING_PATH_PREFIX, "Test"),
+            NetworkType::FastcoinDevNetwork => "FastcoinDev",
+            NetworkType::FastcoinTestNetwork => "FastcoinTest",
+            NetworkType::FastcoinLiveNetwork => "Fastcoin",
         };
         path.push(subdir);
         Some(path)

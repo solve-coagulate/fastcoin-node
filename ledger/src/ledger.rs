@@ -1,5 +1,6 @@
+use fastcoin_bitcoin_spv::VerifiedClaim;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::SocketAddrV6,
     ops::{Deref, DerefMut},
     sync::{
@@ -15,11 +16,13 @@ use rsnano_nullable_lmdb::{LmdbEnvironment, Transaction, WriteTransaction};
 #[cfg(feature = "ledger_snapshots")]
 use rsnano_store_lmdb::forks_store::ConfiguredForksDatabaseBuilder;
 use rsnano_store_lmdb::{
-    ConfiguredAccountDatabaseBuilder, ConfiguredBlockDatabaseBuilder,
-    ConfiguredConfirmationHeightDatabaseBuilder, ConfiguredPeersDatabaseBuilder,
-    ConfiguredPendingDatabaseBuilder, ConfiguredRepWeightDatabaseBuilder, LedgerCache, LmdbStore,
-    MemoryStats,
+    BitcoinOutpointKey, ClaimOutpointInsert, ConfiguredAccountDatabaseBuilder,
+    ConfiguredBlockDatabaseBuilder, ConfiguredConfirmationHeightDatabaseBuilder,
+    ConfiguredPeersDatabaseBuilder, ConfiguredPendingDatabaseBuilder,
+    ConfiguredRepWeightDatabaseBuilder, LedgerCache, LmdbStore, MemoryStats,
 };
+#[cfg(test)]
+use rsnano_types::NetworkType;
 #[cfg(feature = "ledger_snapshots")]
 use rsnano_types::SnapshotNumber;
 use rsnano_types::{
@@ -271,6 +274,19 @@ impl Ledger {
         .unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_null_for(network: NetworkType) -> Self {
+        Self::new(
+            LmdbEnvironment::new_null(),
+            LedgerConstants::new(WorkThresholds::none(), network),
+            Arc::new(RepWeightCache::default()),
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap()
+    }
+
     pub fn new_null_builder() -> NullLedgerBuilder {
         NullLedgerBuilder::new()
     }
@@ -311,7 +327,7 @@ impl Ledger {
             self.store_version = self.store.version.get(&txn).unwrap_or_default() as u32;
 
             // Add genesis block to new ledger
-            if self.store.account.iter(&txn).next().is_none() {
+            if self.store.account.iter(&txn).next().is_none() && self.constants.has_ledger_genesis {
                 let mut txn = self.store.begin_write();
                 self.add_genesis_block(&mut txn);
                 txn.commit();
@@ -402,7 +418,11 @@ impl Ledger {
 
             assert_eq!(
                 total_account_balances.wrapping_add(total_pending),
-                Amount::MAX,
+                if self.constants.has_ledger_genesis {
+                    Amount::MAX
+                } else {
+                    self.bitcoin_claimed_supply(&txn)?
+                },
                 "account balances and pending balances don't add up to max supply!"
             );
             info!("Ledger balance consistency verified");
@@ -413,6 +433,38 @@ impl Ledger {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn bitcoin_claimed_supply(&self, txn: &dyn Transaction) -> anyhow::Result<Amount> {
+        let mut total = Amount::ZERO;
+        for block in self.store.block.iter(txn) {
+            if !self
+                .store
+                .bitcoin_spv
+                .has_claims_for_block(txn, block.hash().as_bytes())?
+            {
+                continue;
+            }
+
+            let previous_balance = if block.previous().is_zero() {
+                Amount::ZERO
+            } else {
+                self.store
+                    .block
+                    .get(txn, &block.previous())
+                    .map(|previous| previous.balance())
+                    .unwrap_or(Amount::ZERO)
+            };
+            let claimed_amount = block
+                .balance()
+                .number()
+                .checked_sub(previous_balance.number())
+                .expect("verified Bitcoin claim must increase the account balance");
+            total = total
+                .checked_add(Amount::raw(claimed_amount))
+                .expect("total Bitcoin claimed supply should never overflow");
+        }
+        Ok(total)
     }
 
     fn add_genesis_block(&self, txn: &mut WriteTransaction) {
@@ -626,6 +678,26 @@ impl Ledger {
         &self,
         batch: impl IntoIterator<Item = (&'a Block, BlockSource)>,
     ) -> Vec<ProcessResult> {
+        self.process_batch_inner(batch, None)
+            .expect("ordinary ledger batch processing must not fail")
+    }
+
+    /// Process blocks with explicit locally verified Bitcoin claims. A token is
+    /// considered only for a source-less State receive with no source block or
+    /// pending entry; generic Nano processing remains on the unchanged path.
+    pub fn process_batch_with_claims<'a>(
+        &self,
+        batch: impl IntoIterator<Item = (&'a Block, BlockSource)>,
+        claims: &HashMap<BlockHash, VerifiedClaim>,
+    ) -> anyhow::Result<Vec<ProcessResult>> {
+        self.process_batch_inner(batch, Some(claims))
+    }
+
+    fn process_batch_inner<'a>(
+        &self,
+        batch: impl IntoIterator<Item = (&'a Block, BlockSource)>,
+        claims: Option<&HashMap<BlockHash, VerifiedClaim>>,
+    ) -> anyhow::Result<Vec<ProcessResult>> {
         let mut validation_results = Vec::new();
 
         // Validate blocks
@@ -637,10 +709,15 @@ impl Ledger {
                     store: &self.store,
                     tx: &tx,
                 };
-                let validator =
-                    BlockValidatorFactory::new(&any, &self.constants, block).create_validator();
+                let claim = claims.and_then(|claims| claims.get(&block.hash()));
+                let factory = BlockValidatorFactory::new(&any, &self.constants, block);
+                let validator = match claim {
+                    Some(claim) => factory.with_verified_claim(claim).create_validator(),
+                    None => factory.create_validator(),
+                };
+                let verified_claim = validator.is_verified_claim().then_some(claim).flatten();
                 let result = validator.validate();
-                validation_results.push((result, block, source));
+                validation_results.push((result, block, source, verified_claim));
             }
         }
 
@@ -648,12 +725,81 @@ impl Ledger {
         let mut processed = Vec::with_capacity(validation_results.len());
         {
             let mut txn = self.store.begin_write();
-            for (result, block, source) in validation_results {
+            for (result, block, source, verified_claim) in validation_results {
                 match result {
                     Ok(instructions) => {
+                        if let Some(claim) = verified_claim {
+                            let claim_link = block.source_or_link();
+                            let claim_account = block
+                                .account_field()
+                                .expect("verified Bitcoin claim is a State block");
+                            if self.store.block.exists(&txn, &claim_link)
+                                || self
+                                    .store
+                                    .pending
+                                    .exists(&txn, &PendingKey::new(claim_account, claim_link))
+                            {
+                                processed.push(ProcessResult {
+                                    block: block.clone(),
+                                    source,
+                                    status: Err(BlockError::Conflict),
+                                    saved_block: None,
+                                    priority: BlockPriority::default(),
+                                });
+                                continue;
+                            }
+                            let mut already_claimed = false;
+                            for (genesis, txid, vout) in claim.outpoint_keys() {
+                                let outpoint = BitcoinOutpointKey {
+                                    bitcoin_genesis_hash: genesis,
+                                    transaction_id: txid,
+                                    output_index: vout,
+                                };
+                                if self
+                                    .store
+                                    .bitcoin_spv
+                                    .get_claim_for_outpoint(&txn, outpoint)?
+                                    .is_some()
+                                {
+                                    already_claimed = true;
+                                    break;
+                                }
+                            }
+                            if already_claimed {
+                                processed.push(ProcessResult {
+                                    block: block.clone(),
+                                    source,
+                                    status: Err(BlockError::Conflict),
+                                    saved_block: None,
+                                    priority: BlockPriority::default(),
+                                });
+                                continue;
+                            }
+                        }
                         if let Some((saved_block, priority)) =
                             BlockInserter::new(self, &mut txn, block, &instructions).insert()
                         {
+                            if let Some(claim) = verified_claim {
+                                for (genesis, txid, vout) in claim.outpoint_keys() {
+                                    let outpoint = BitcoinOutpointKey {
+                                        bitcoin_genesis_hash: genesis,
+                                        transaction_id: txid,
+                                        output_index: vout,
+                                    };
+                                    match self.store.bitcoin_spv.insert_claim_for_outpoint(
+                                        &mut txn,
+                                        outpoint,
+                                        block.hash().as_bytes(),
+                                    )? {
+                                        ClaimOutpointInsert::Inserted => {}
+                                        ClaimOutpointInsert::AlreadyClaimedBy(_) => {
+                                            bail!(
+                                                "Bitcoin claim outpoint changed during ledger insertion"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             processed.push(ProcessResult {
                                 block: block.clone(),
                                 source,
@@ -690,7 +836,7 @@ impl Ledger {
             self.notify(LedgerEvent::BlocksProcessed(processed.clone()));
         }
 
-        processed
+        Ok(processed)
     }
 
     pub fn roll_back_competitors<'a, T>(&self, blocks: T)

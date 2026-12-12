@@ -1,5 +1,6 @@
 mod active_elections_toml;
 mod backlog_scan_toml;
+mod bitcoin_spv_toml;
 mod block_processor_toml;
 mod bootstrap_server_toml;
 mod bounded_backlog_toml;
@@ -27,6 +28,7 @@ mod websocket_toml;
 
 pub use active_elections_toml::*;
 pub use backlog_scan_toml::*;
+pub use bitcoin_spv_toml::*;
 pub use block_processor_toml::*;
 pub use bootstrap_server_toml::*;
 pub use daemon_toml::*;

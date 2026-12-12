@@ -21,6 +21,21 @@ impl KeepaliveMessageFactory {
         }
     }
 
+    pub fn external_endpoint(&self) -> Option<SocketAddrV6> {
+        if self.external_addr.address == Ipv6Addr::UNSPECIFIED.to_string()
+            || self.external_addr.port == 0
+        {
+            return None;
+        }
+
+        Some(SocketAddrV6::new(
+            self.external_addr.address.parse().ok()?,
+            self.external_addr.port,
+            0,
+            0,
+        ))
+    }
+
     pub fn create_keepalive_self(&self) -> Message {
         let mut result = Keepalive::default();
         let network = self.network.read().unwrap();

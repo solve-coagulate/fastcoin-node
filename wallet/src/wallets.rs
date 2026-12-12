@@ -1299,6 +1299,88 @@ impl Wallets {
         block_promise
     }
 
+    /// Build and queue a claim receive block after the node has verified the
+    /// cached Bitcoin evidence for this account, transaction, and exact amount.
+    /// Callers must perform that verification before invoking this method.
+    pub fn receive_verified_claim(
+        &self,
+        wallet_id: WalletId,
+        account: Account,
+        claim: fastcoin_bitcoin_spv::VerifiedClaim,
+        work: WorkNonce,
+        generate_work: bool,
+    ) -> BlockPromise {
+        let txid = BlockHash::from_bytes(claim.link_bytes());
+        let amount = Amount::raw(claim.balance_increase());
+        if claim.account_public_key() != *account.as_bytes() || amount.is_zero() {
+            return BlockPromise::new_failed(WalletsError::Generic);
+        }
+        let wallet = {
+            let guard = self.wallets.lock().unwrap();
+            match Wallets::get_wallet_guard(&guard, &wallet_id) {
+                Ok(wallet) => wallet.clone(),
+                Err(e) => return BlockPromise::new_failed(e),
+            }
+        };
+        if amount.is_zero() {
+            return BlockPromise::new_failed(WalletsError::Generic);
+        }
+
+        let any = self.ledger.any();
+        let txn = self.env.begin_read();
+        let Some(raw_key) = wallet.store.fetch(&txn, &account.into()).ok() else {
+            return BlockPromise::new_failed(WalletsError::AccountNotFound);
+        };
+        let previous = any.get_account(&account);
+        let Some(balance) = previous
+            .as_ref()
+            .map(|info| info.balance.number())
+            .unwrap_or_default()
+            .checked_add(amount.number())
+        else {
+            return BlockPromise::new_failed(WalletsError::Generic);
+        };
+        let representative = previous
+            .as_ref()
+            .map(|info| info.representative)
+            .unwrap_or_else(|| wallet.store.representative(&txn));
+        let epoch = previous
+            .as_ref()
+            .map(|info| info.epoch)
+            .unwrap_or(Epoch::Epoch0);
+        let work = if work.is_zero() {
+            wallet
+                .store
+                .work_get(&txn, &account.into())
+                .unwrap_or_default()
+        } else {
+            work
+        };
+        let key = PrivateKey::from(raw_key);
+        let block: Block = StateBlockArgs {
+            key: &key,
+            previous: previous.map(|info| info.head).unwrap_or(BlockHash::ZERO),
+            representative,
+            balance: Amount::raw(balance),
+            link: txid.into(),
+            work,
+        }
+        .into();
+        txn.commit();
+
+        let details = BlockDetails::new(epoch, false, true, false);
+        let promise = BlockPromise::new();
+        self.action_complete(
+            wallet,
+            block,
+            account,
+            generate_work,
+            &details,
+            promise.clone(),
+        );
+        promise
+    }
+
     pub fn create(&self, wallet_id: WalletId) {
         let mut guard = self.wallets.lock().unwrap();
         debug_assert!(!guard.contains_key(&wallet_id));

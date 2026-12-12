@@ -100,6 +100,7 @@ pub(crate) struct BootstrapQueueLogic {
     downloading: FxHashSet<Account>,
     block_processing: BlockHandoffQueue,
     blocked: BlockedAccounts,
+    satisfied_external_dependencies: FxHashSet<BlockHash>,
     safe_accounts: FxHashSet<Account>,
     revision: u64,
     discarded_blocks: usize,
@@ -115,6 +116,7 @@ impl BootstrapQueueLogic {
             fails: Default::default(),
             download_queue: Default::default(),
             blocked: Default::default(),
+            satisfied_external_dependencies: Default::default(),
             downloading: Default::default(),
             block_processing: Default::default(),
             safe_accounts: Default::default(),
@@ -197,6 +199,12 @@ impl BootstrapQueueLogic {
     }
 
     pub fn block(&mut self, block_hash: &BlockHash, dependency: BlockHash, now: Timestamp) -> bool {
+        if self.satisfied_external_dependencies.remove(&dependency)
+            && self.block_processing.reprocess(block_hash)
+        {
+            self.revision += 1;
+            return true;
+        }
         if let Some(account) = self.block_processing.processing_failed(&block_hash) {
             self.blocked.insert(account, dependency, now);
             self.revision += 1;
@@ -222,6 +230,23 @@ impl BootstrapQueueLogic {
 
         self.revision += 1;
         true
+    }
+
+    /// Wake a dependency which was obtained from an external source, such as
+    /// a Bitcoin SPV provider. Remember it when the matching downloaded block
+    /// is still being handed to block processing; the response can race the
+    /// ledger observer that parks the block.
+    pub fn unblock_external_dependency(&mut self, dependency_hash: &BlockHash) -> bool {
+        if self.unblock_hash(dependency_hash) {
+            return true;
+        }
+        if self.block_processing.processing_waits_for(dependency_hash) {
+            self.satisfied_external_dependencies
+                .insert(*dependency_hash);
+            self.revision += 1;
+            return true;
+        }
+        false
     }
 
     pub fn unblock(&mut self, account: Account) -> bool {
@@ -804,6 +829,36 @@ mod tests {
         let blocked = queue.block(&hash, BlockHash::from(2), Timestamp::new_test_instance());
         assert!(!blocked);
         assert_eq!(queue.info().blocked, 0);
+    }
+
+    #[test]
+    fn external_dependency_satisfied_during_processing_requeues_instead_of_blocking() {
+        let mut queue = BootstrapQueueLogic::default();
+        let key = PrivateKey::from(42);
+        let account = key.account();
+        let dependency = BlockHash::from(555);
+        let block: Block = StateBlockArgs {
+            key: &key,
+            link: dependency.into(),
+            ..StateBlockArgs::new_test_instance()
+        }
+        .into();
+        let hash = block.hash();
+
+        queue.insert(account, Priority::INITIAL);
+        queue.download_started(&account);
+        queue.download_finished(&account, [block].into(), false, ChannelId::from(1));
+        assert_eq!(queue.take_next_block_for_processing().unwrap().hash(), hash);
+
+        // A Bitcoin provider can finish after block processing starts but
+        // before the ledger observer parks the account for its missing link.
+        assert!(queue.unblock_external_dependency(&dependency));
+        assert!(queue.block(&hash, dependency, Timestamp::new_test_instance()));
+
+        assert!(!queue.blocked(&account));
+        assert_eq!(queue.info().blocked, 0);
+        assert_eq!(queue.info().ready_to_process, 1);
+        assert_eq!(queue.info().processing, 0);
     }
 
     /*

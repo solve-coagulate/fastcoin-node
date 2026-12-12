@@ -15,6 +15,12 @@ use rsnano_types::{
 use super::MessageVariant;
 use crate::Cookie;
 
+/// Fastcoin's v3 handshake capability bits, kept wire-compatible with C++ Fastcoin.
+pub const CAPABILITY_BITCOIN_EVIDENCE: u64 = 1 << 3;
+pub const CAPABILITY_BITCOIN_HEADERS: u64 = 1 << 4;
+pub const FASTCOIN_BITCOIN_CAPABILITIES: u64 =
+    CAPABILITY_BITCOIN_EVIDENCE | CAPABILITY_BITCOIN_HEADERS;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HandshakeQuery {
     pub cookie: [u8; 32],
@@ -41,6 +47,7 @@ pub struct HandshakeResponse {
     pub node_id: NodeId,
     pub signature: Signature,
     pub v2: Option<V2Payload>,
+    pub v3: Option<V3Payload>,
 }
 
 impl HandshakeResponse {
@@ -49,6 +56,7 @@ impl HandshakeResponse {
             node_id: node_id.public_key().into(),
             signature: Signature::default(),
             v2: None,
+            v3: None,
         };
         response.sign(cookie, node_id);
         response
@@ -62,6 +70,30 @@ impl HandshakeResponse {
             node_id: node_id.public_key().into(),
             signature: Signature::default(),
             v2: Some(V2Payload { salt, genesis }),
+            v3: None,
+        };
+        response.sign(cookie, node_id);
+        response
+    }
+
+    pub fn new_v3(
+        cookie: &Cookie,
+        node_id: &PrivateKey,
+        genesis: BlockHash,
+        capabilities: u64,
+    ) -> Self {
+        let mut salt = [0; 32];
+        rand::rng().fill(&mut salt);
+        let mut response = Self {
+            node_id: node_id.public_key().into(),
+            signature: Signature::default(),
+            v2: None,
+            v3: Some(V3Payload {
+                salt,
+                genesis,
+                capabilities,
+                reserved: 0,
+            }),
         };
         response.sign(cookie, node_id);
         response
@@ -84,21 +116,37 @@ impl HandshakeResponse {
 
     fn data_to_sign(&self, cookie: &Cookie) -> Vec<u8> {
         let mut buffer = Vec::new();
-        match &self.v2 {
-            Some(v2) => {
+        match (&self.v2, &self.v3) {
+            (_, Some(v3)) => {
+                buffer.extend_from_slice(cookie);
+                buffer.extend_from_slice(&v3.salt);
+                v3.genesis
+                    .serialize(&mut buffer)
+                    .expect("Should serialize genesis block");
+                buffer.extend_from_slice(&v3.capabilities.to_be_bytes());
+                buffer.extend_from_slice(&v3.reserved.to_be_bytes());
+            }
+            (Some(v2), None) => {
                 buffer.extend_from_slice(cookie);
                 buffer.extend_from_slice(&v2.salt);
                 v2.genesis
                     .serialize(&mut buffer)
                     .expect("Should serialize genesis block");
             }
-            None => buffer.extend_from_slice(cookie),
+            (None, None) => buffer.extend_from_slice(cookie),
         }
         buffer
     }
 
     pub fn serialized_size(extensions: BitArray<u16>) -> usize {
-        if Handshake::has_v2_flag(extensions) {
+        if Handshake::has_v3_flag(extensions) {
+            Account::SERIALIZED_SIZE
+                + 32
+                + BlockHash::SERIALIZED_SIZE
+                + 8
+                + 8
+                + Signature::SERIALIZED_SIZE
+        } else if Handshake::has_v2_flag(extensions) {
             Account::SERIALIZED_SIZE
                 + 32 // salt
                 + BlockHash::SERIALIZED_SIZE
@@ -112,14 +160,22 @@ impl HandshakeResponse {
     where
         T: std::io::Write,
     {
-        match &self.v2 {
-            Some(v2) => {
+        match (&self.v2, &self.v3) {
+            (_, Some(v3)) => {
+                writer.write_all(self.node_id.as_bytes())?;
+                writer.write_all(&v3.salt)?;
+                v3.genesis.serialize(writer)?;
+                writer.write_all(&v3.capabilities.to_be_bytes())?;
+                writer.write_all(&v3.reserved.to_be_bytes())?;
+                self.signature.serialize(writer)
+            }
+            (Some(v2), None) => {
                 writer.write_all(self.node_id.as_bytes())?;
                 writer.write_all(&v2.salt)?;
                 v2.genesis.serialize(writer)?;
                 self.signature.serialize(writer)
             }
-            None => {
+            (None, None) => {
                 writer.write_all(self.node_id.as_bytes())?;
                 self.signature.serialize(writer)
             }
@@ -130,7 +186,29 @@ impl HandshakeResponse {
         mut bytes: &[u8],
         extensions: BitArray<u16>,
     ) -> Result<Self, DeserializationError> {
-        if Handshake::has_v2_flag(extensions) {
+        if Handshake::has_v3_flag(extensions) {
+            let node_id = NodeId::deserialize(&mut bytes)?;
+            let mut salt = [0u8; 32];
+            bytes.read_exact(&mut salt)?;
+            let genesis = BlockHash::deserialize(&mut bytes)?;
+            let mut b = [0; 8];
+            bytes.read_exact(&mut b)?;
+            let capabilities = u64::from_be_bytes(b);
+            bytes.read_exact(&mut b)?;
+            let reserved = u64::from_be_bytes(b);
+            let signature = Signature::deserialize(&mut bytes)?;
+            Ok(Self {
+                node_id,
+                signature,
+                v2: None,
+                v3: Some(V3Payload {
+                    salt,
+                    genesis,
+                    capabilities,
+                    reserved,
+                }),
+            })
+        } else if Handshake::has_v2_flag(extensions) {
             let node_id = NodeId::deserialize(&mut bytes)?;
             let mut salt = [0u8; 32];
             bytes.read_exact(&mut salt)?;
@@ -140,6 +218,7 @@ impl HandshakeResponse {
                 node_id,
                 signature,
                 v2: Some(V2Payload { salt, genesis }),
+                v3: None,
             })
         } else {
             let node_id = NodeId::deserialize(&mut bytes)?;
@@ -148,9 +227,18 @@ impl HandshakeResponse {
                 node_id,
                 signature,
                 v2: None,
+                v3: None,
             })
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize)]
+pub struct V3Payload {
+    pub salt: [u8; 32],
+    pub genesis: BlockHash,
+    pub capabilities: u64,
+    pub reserved: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -181,12 +269,14 @@ pub struct Handshake {
     pub query: Option<HandshakeQuery>,
     pub response: Option<HandshakeResponse>,
     pub is_v2: bool,
+    pub is_v3: bool,
 }
 
 impl Handshake {
     pub const QUERY_FLAG: usize = 0;
     pub const RESPONSE_FLAG: usize = 1;
     pub const V2_FLAG: usize = 2;
+    pub const V3_FLAG: usize = 3;
 
     pub fn is_query(extensions: BitArray<u16>) -> bool {
         extensions[Handshake::QUERY_FLAG]
@@ -199,6 +289,9 @@ impl Handshake {
     pub fn has_v2_flag(extensions: BitArray<u16>) -> bool {
         extensions[Handshake::V2_FLAG]
     }
+    pub fn has_v3_flag(extensions: BitArray<u16>) -> bool {
+        extensions[Self::V3_FLAG]
+    }
 
     pub fn new_test_query() -> Self {
         let query = HandshakeQuery { cookie: [42; 32] };
@@ -206,6 +299,7 @@ impl Handshake {
             query: Some(query),
             response: None,
             is_v2: true,
+            is_v3: true,
         }
     }
 
@@ -214,11 +308,13 @@ impl Handshake {
             node_id: NodeId::from(1),
             signature: Signature::from_bytes([42; 64]),
             v2: None,
+            v3: None,
         };
         Self {
             query: None,
             response: Some(response),
             is_v2: false,
+            is_v3: false,
         }
     }
 
@@ -230,11 +326,13 @@ impl Handshake {
                 salt: [7; 32],
                 genesis: BlockHash::from(3),
             }),
+            v3: None,
         };
         Self {
             query: None,
             response: Some(response),
             is_v2: true,
+            is_v3: false,
         }
     }
 
@@ -282,6 +380,7 @@ impl Handshake {
             query,
             response,
             is_v2: Self::has_v2_flag(extensions),
+            is_v3: Self::has_v3_flag(extensions),
         })
     }
 }
@@ -292,6 +391,7 @@ impl MessageVariant for Handshake {
         extensions.set(Handshake::QUERY_FLAG, self.query.is_some());
         extensions.set(Handshake::RESPONSE_FLAG, self.response.is_some());
         extensions.set(Self::V2_FLAG, self.is_v2);
+        extensions.set(Self::V3_FLAG, self.is_v3);
         extensions
     }
 }
@@ -346,6 +446,7 @@ mod tests {
             node_id: key.public_key().into(),
             signature: Signature::default(),
             v2: None,
+            v3: None,
         };
         let cookie = [42; 32];
 
@@ -372,6 +473,7 @@ mod tests {
                 salt: [1; 32],
                 genesis: BlockHash::from(3),
             }),
+            v3: None,
         };
         let cookie = [42; 32];
 

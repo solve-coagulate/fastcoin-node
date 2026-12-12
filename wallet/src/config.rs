@@ -26,6 +26,10 @@ impl WalletsConfig {
             NetworkType::NanoBetaNetwork => Self::defaults_beta(),
             NetworkType::NanoLiveNetwork => Self::defaults_live(),
             NetworkType::NanoTestNetwork => Self::defaults_test(),
+            NetworkType::FastcoinDevNetwork => Self::defaults_fastcoin_dev(),
+            NetworkType::FastcoinTestNetwork | NetworkType::FastcoinLiveNetwork => {
+                Self::defaults_fastcoin()
+            }
         }
     }
 
@@ -67,6 +71,23 @@ impl WalletsConfig {
         Self {
             preconfigured_representatives: Vec::new(),
             ..Self::defaults_live()
+        }
+    }
+
+    fn defaults_fastcoin() -> Self {
+        Self {
+            preconfigured_representatives: Vec::new(),
+            vote_minimum: Amount::ZERO,
+            ..Self::defaults_live()
+        }
+    }
+
+    fn defaults_fastcoin_dev() -> Self {
+        Self {
+            voting_enabled: true,
+            cached_work_generation_delay: Duration::from_secs(1),
+            kdf_work: 8,
+            ..Self::defaults_fastcoin()
         }
     }
 }

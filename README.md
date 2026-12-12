@@ -1,159 +1,57 @@
-<p style="text-align:center;"><img src="/doc/images/logo.svg" width"300px" height="auto" alt="Logo"></p>
+# Fastcoin Rust node
 
+This repository is a Rust implementation of Fastcoin based on the full RsNano node. It retains RsNano's peer network, Nano-style account ledger, representative voting, RPC, wallet, and work-generation components, then adds Fastcoin-specific behavior in stages.
 
-![GitHub Release](https://img.shields.io/github/v/release/rsnano-node/rsnano-node)
-![GitHub last commit](https://img.shields.io/github/last-commit/rsnano-node/rsnano-node)
-![GitHub commit activity](https://img.shields.io/github/commit-activity/m/rsnano-node/rsnano-node)
-[![Unit Tests](https://github.com/simpago/rsnano-node/actions/workflows/unit_tests.yml/badge.svg)](https://github.com/simpago/rsnano-node/actions/workflows/unit_tests.yml)
-[![codecov](https://codecov.io/gh/rsnano-node/rsnano-node/graph/badge.svg?token=LIATNV5NBP)](https://codecov.io/gh/rsnano-node/rsnano-node)
-[![Discord](https://img.shields.io/badge/discord-join%20chat-orange.svg)](https://discord.gg/kBwvAyxEWE)
+## Status
 
+This is early development. The current node has distinct Fastcoin network profiles, an empty-ledger startup path, and Fastcoin Bitcoin SPV configuration in `config-node.toml`. It validates and persists Bitcoin headers from peers and optional Rust Electrum-compatible providers, retrieves and exchanges bounded claim evidence, verifies claims locally before ledger admission, and records claim outpoints atomically in LMDB. A wallet RPC can submit a claim after local verification; automatic deposit discovery and network bootstrap are still pending. The live profile remains reserved. **Do not use this node for deposits or production funds.**
 
-### What is RsNano?
+See [the implementation plan and recorded decisions](docs/fastcoin-rust-plan.md) for scope and progress.
 
-RsNano is a full Nano/Banano node written in Rust.
+## Build the Fastcoin node
 
-### What is Nano?
+Install the stable Rust toolchain, then build the Fastcoin binary:
 
-Nano is a digital payment protocol designed to be accessible and lightweight, 
-with a focus on removing inefficiencies present in other cryptocurrencies. 
-With ultrafast transactions and zero fees on a secure, green and decentralized 
-network, this makes Nano ideal for everyday transactions.
-
-### Links & Resources
-
-* [RsNano Website](https://rsnano.com)
-* [Discord Chat](https://discord.gg/kBwvAyxEWE)
-* [Twitter](https://twitter.com/gschauwecker)
-
-### Installation
-
-## Option 1: Run the official docker image
-
-    docker run -p 7075:7075 -v ~/Nano:/home/nanocurrency/Nano rsnano/rsnano:latest node run
-
-## Option 2: Build your own docker image
-
-    docker build -f tools/scripts/docker/nano/Dockerfile -t rsnano https://github.com/simpago/rsnano-node.git#develop
-    docker run -p 7075:7075 -v ~/Nano:/home/nanocurrency/Nano rsnano:latest node run
-
-## Option 3: Build from source
-
-Currently you can only build RsNano on Linux and on Mac.
-
-To just build and run the rsnano_node:
-
-    git clone https://github.com/simpago/rsnano-node.git
-    cd rsnano-node
-    cargo run --release --bin rsnano -- node run
-
-To install and run the rsnano_node executable:
-
-    git clone https://github.com/simpago/rsnano-node.git
-    cd rsnano-node
-    cargo install --path cli
-    rsnano node run
-
-## Running it with a GUI
-
-You can even run an RsNano node with a GUI that looks like this:
-![RsNano Insight App](https://raw.githubusercontent.com/rsnano-node/rsnano-node/refs/heads/develop/doc/insight_app.png)
-
-Run this command:
-
-    cargo run --release --bin rsnano-insight
-
-### Running a Banano node
-
-RsNano can be compiled to be a Banano node too! Use the feature "banano" like this:
-
-    cargo run --release --features banano --bin rsban -- node run
-
-Or run it with the graphical interface:
-
-    cargo run --release --features banano --bin rsban-insight
-
-Or run it with the official docker image:
-
-    docker run -p 7071:7071 -v ~/Banano:/home/bananocurrency/Banano rsnano/rsban:latest node run
-
-Or create a docker image:
-
-    docker build -f tools/scripts/docker/banano/Dockerfile -t rsban https://github.com/simpago/rsnano-node.git#develop
-    docker run -p 7071:7071 -v ~/Banano:/home/bananocurrency/Banano rsban:latest node run
-
-
-### Contact us
-
-We want to hear about any trouble, success, delight, or pain you experience when
-using RsNano. Let us know by [filing an issue](https://github.com/simpago/rsnano-node/issues), or joining us on [Discord](https://discord.gg/kBwvAyxEWE).
-
-# The codebase
-
-Have a look at the [AI generated documentation of the codebase](https://deepwiki.com/rsnano-node/rsnano-node).
-
-The Rust code is structured according to A-frame architecture and is built with nullable infrastructure. 
-This design and testing approach is [extensively documented on James Shore's website](http://www.jamesshore.com/v2/projects/nullables/testing-without-mocks)
-
-Watch James Shore's presentation of nullables on YouTube: [Testing Without Mocks - James Shore | Craft Conference 2024](https://www.youtube.com/watch?v=GjZg6lDBKkk)
-
-The following diagram shows how the crates are organized. The crates will be split up more when the codebase grows.
-
-```mermaid
-flowchart TD
-    main --> daemon
-    daemon --> node
-    daemon --> rpc_server
-    daemon --> websocket_server
-    rpc_server --> node
-    rpc_server --> rpc_messages
-    rpc_client --> rpc_messages
-    rpc_messages --> types
-    node --> ledger
-    node --> network_protocol
-    node --> wallet
-    network_protocol --> messages
-    network_protocol --> network
-    websocket_server --> websocket_messages
-    websocket_server --> node
-    websocket_messages --> types
-    websocket_client --> websocket_messages
-    messages --> work
-    messages --> utils
-    network --> utils
-    ledger --> store_lmdb
-    ledger --> work
-    ledger --> utils
-    store_lmdb --> types
-    work --> types
-    work --> utils
-    wallet --> ledger
-
-    subgraph rpc
-        rpc_messages
-        rpc_server
-        rpc_client
-    end
-
-    subgraph websocket
-        websocket_messages
-        websocket_server
-        websocket_client
-    end
+```sh
+cargo build -p rsnano_cli --features fastcoin --bin fastcoin_node
 ```
 
-* `main`: The node executable.
-* `daemon`: Starts the node and optionally the RPC server.
-* `node`:The node implementation.
-* `rpc_server`: Implemenation of the RPC server.
-* `websocket_server`: Implemenation of the websocket server.
-* `wallet`: Wallet implementation. It manages multiple wallets which can each have multiple accounts.
-* `ledger`: Ledger implementation. It is responsible for the consinstency of the data stores.
-* `store_lmdb`: LMDB implementation of the data stores.
-* `messages`: Message types that nodes use for communication.
-* `network`: Manage outbound/inbound TCP channels to/from other nodes.
-* `work`: Proof of work generation via CPU or GPU
-* `types`: Contains the basic types like `BlockHash`, `Account`, `KeyPair`,...
-* `utils`: Contains utilities like stats
-* `nullables`: Nullable wrappers for infrastructure libraries.
+Run a local development profile:
 
+```sh
+cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-dev node run
+```
+
+Print a test-profile node config (Testnet4 with six local confirmations):
+
+```sh
+cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test config default --node --use-defaults
+```
+
+Run the Fastcoin test profile:
+
+```sh
+cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test node run
+```
+
+For an isolated test node with its own data directory, generate the profile config into that directory and start the node with the same profile:
+
+```sh
+mkdir -p ./fastcoin-test-data
+cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test config default --node --use-defaults > ./fastcoin-test-data/config-node.toml
+cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test --data-path ./fastcoin-test-data node run
+```
+
+The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin `provider_endpoints` empty; configure one or more Rust Electrum-compatible endpoints under `[node.bitcoin_spv]` when direct Bitcoin data is wanted. The Fastcoin seed does not relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
+
+The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile remains disabled until its genesis and network bootstrap settings are finalized and exercised. The ledger starts with no accounts and no premine.
+
+## Bitcoin verification design
+
+Every node verifies Bitcoin evidence against its own header chain and configured confirmation threshold before admitting a claim for voting. Direct connections to Bitcoin SPV providers are optional: a node can obtain headers from configured providers and claim evidence from providers or Fastcoin peers. Provider and peer responses are untrusted inputs and must pass the same local checks.
+
+The initial implementation is in [`bitcoin_spv`](bitcoin_spv/src/lib.rs). It supports Testnet4, regtest, and mainnet headers, checks proof of work, median time past, difficulty transitions and best-work chain selection, verifies Merkle inclusion and the exact account burn scripts, and exposes an Electrum-compatible provider with endpoint failover. The provider is an optional Rust client; no Electrum or Python verifier process runs alongside the node. Nodes without direct Bitcoin providers can receive headers from Fastcoin peers and validate them locally. Configured providers sync headers and probe backward for a shared ancestor to discover reorgs; they can also fetch candidate transaction evidence for claim-like blocks. All Bitcoin candidates still pass local verification before admission. The node config includes operator-local confirmation defaults (1 for dev, 6 for test, and 1008 for live). Claim-like incoming blocks can request cached evidence from their publishing peer, and wallet claim submissions can request evidence from up to two connected peers; responses are bounded, peer/request matched, reassembled, and cached as untrusted candidates. The evidence cache is capped at 128 MiB and evicts candidates in deterministic key order when full. Block processing verifies cached evidence locally before using the ledger's atomic claim path, which records outpoint ownership and removes it on rollback. A bounded ticker retries unchecked claim blocks when evidence arrives or local confirmations advance. The `submit_bitcoin_claim` wallet RPC verifies cached evidence locally, derives the issuance amount, and submits a signed receive block. On a cache miss it requests candidate evidence from connected peers and any configured provider, then asks the caller to retry. Automatic wallet deposit discovery and public live-network readiness remain pending.
+
+## Upstream
+
+The Rust node is based on [RsNano](https://github.com/rsnano-node/rsnano-node). The `upstream` Git remote tracks RsNano; the local branch is `fastcoin/develop`.

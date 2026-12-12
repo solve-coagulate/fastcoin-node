@@ -7,6 +7,7 @@ edition = "2024"
 ledger_snapshots = ["rsnano_rpc_messages/ledger_snapshots"]
 
 [dependencies]
+bitcoin = { version = "0.32", default-features = false, features = ["serde", "std"] }
 rsnano_types = { path = "../../types" }
 rsnano_utils = { path = "../../utils" }
 rsnano_messages = { path = "../../messages" }

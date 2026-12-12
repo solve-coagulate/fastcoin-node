@@ -134,6 +134,24 @@ impl BootstrapQueue {
         self.stats.add_trim_count(&trim_count);
     }
 
+    pub fn unblock_external_dependency(&self, dependency_hash: &BlockHash) {
+        let unblocked;
+        let trim_count;
+        {
+            let mut logic = self.logic.lock().unwrap();
+            unblocked = logic.unblock_external_dependency(dependency_hash);
+            trim_count = logic.trim_overflow();
+        }
+        if unblocked {
+            trace!(
+                dependency = dependency_hash.encode_hex(),
+                "External dependency satisfied"
+            );
+            self.stats.unblocked.fetch_add(1, Relaxed);
+        }
+        self.stats.add_trim_count(&trim_count);
+    }
+
     pub fn unblock_account(&self, account: Account) {
         let unblocked;
         let trim_count;

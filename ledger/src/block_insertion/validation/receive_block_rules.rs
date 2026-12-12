@@ -4,6 +4,23 @@ use rsnano_types::{Block, Epoch};
 
 impl<'a> BlockValidator<'a> {
     pub fn ensure_pending_receive_is_correct(&self) -> Result<(), BlockError> {
+        if self.is_verified_claim() {
+            let Some(claim) = self.verified_claim else {
+                unreachable!()
+            };
+            let link = self.block.source_or_link();
+            if !matches!(self.block, rsnano_types::Block::State(_))
+                || !claim.matches_block(
+                    *self.account.as_key().as_bytes(),
+                    *link.as_bytes(),
+                    claim.balance_increase(),
+                )
+            {
+                return Err(BlockError::Unreceivable);
+            }
+            return self.ensure_receive_block_receives_pending_amount();
+        }
+
         self.ensure_source_block_exists()?;
         self.ensure_receive_block_receives_pending_amount()?;
         self.ensure_legacy_source_is_epoch_0()

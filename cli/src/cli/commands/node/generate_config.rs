@@ -3,6 +3,7 @@ use std::io::BufRead;
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
 
+use crate::cli::GlobalArgs;
 use rsnano_node::config::{DaemonConfig, DaemonToml, NetworkParams};
 use rsnano_rpc_server::{RpcServerConfig, RpcServerToml};
 use rsnano_types::NetworkType;
@@ -25,20 +26,26 @@ pub(crate) struct GenerateConfigArgs {
 }
 
 impl GenerateConfigArgs {
-    pub(crate) fn generate_config(&self) -> Result<()> {
+    pub(crate) fn generate_config(&self, global_args: GlobalArgs) -> Result<()> {
+        let network = if cfg!(feature = "fastcoin") {
+            global_args.network
+        } else if self.node {
+            NetworkType::NanoLiveNetwork
+        } else {
+            NetworkType::NanoBetaNetwork
+        };
         let (toml_str, config_type) = if self.node {
-            let daemon_toml: DaemonToml = (&DaemonConfig::new(
-                &NetworkParams::new(NetworkType::NanoLiveNetwork),
-                get_cpu_count(),
-            ))
-                .into();
+            let daemon_toml: DaemonToml =
+                (&DaemonConfig::new(&NetworkParams::new(network), get_cpu_count())).into();
             (toml::to_string(&daemon_toml)?, "node")
         } else {
-            let rpc_server_toml: RpcServerToml =
-                (&RpcServerConfig::default_for(NetworkType::NanoBetaNetwork)).into();
+            let rpc_server_toml: RpcServerToml = (&RpcServerConfig::default_for(network)).into();
             (toml::to_string(&rpc_server_toml)?, "rpc")
         };
 
+        #[cfg(feature = "fastcoin")]
+        println!("# Fastcoin node configuration defaults.");
+        #[cfg(not(feature = "fastcoin"))]
         println!(
             "# This is an example configuration file for Nano. Visit https://docs.nano.org/running-a-node/configuration/ for more information."
         );

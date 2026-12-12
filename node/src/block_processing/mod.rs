@@ -2,6 +2,7 @@ pub mod backlog_scan;
 
 pub(crate) mod bounded_backlog;
 
+mod bitcoin_claim_reenqueuer;
 mod block_batch_processor;
 mod block_context;
 mod block_processor;
@@ -11,6 +12,7 @@ mod process_queue;
 mod process_throttler;
 mod unchecked_map;
 
+pub(crate) use bitcoin_claim_reenqueuer::BitcoinClaimReenqueuer;
 pub use block_context::*;
 pub use block_processor::*;
 pub use bounded_backlog::BoundedBacklogConfig;

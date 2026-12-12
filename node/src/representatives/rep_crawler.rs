@@ -14,7 +14,7 @@ use rsnano_ledger::{AnySet, Ledger, LedgerSet};
 use rsnano_messages::{ConfirmReq, Message};
 use rsnano_network::{Channel, ChannelEvent, ChannelId, Network, TrafficType};
 use rsnano_nullable_clock::{SteadyClock, Timestamp};
-use rsnano_types::{Account, BlockHash, Root, Vote, VoteDelivery};
+use rsnano_types::{Account, BlockHash, Root, SavedBlock, Vote, VoteDelivery};
 use rsnano_utils::{
     EventHandler,
     container_info::{ContainerInfo, ContainerInfoProvider},
@@ -342,25 +342,14 @@ impl RepCrawler {
         const MAX_ATTEMPTS: usize = 32;
         let any = self.ledger.any();
         let random_blocks = any.random_blocks(MAX_ATTEMPTS);
-
-        for block in &random_blocks {
-            // Nodes will not respond to queries for blocks that are not confirmed
-            if !any.confirmed().block_exists(&block.hash()) {
-                continue;
-            }
-
-            // Avoid blocks that could still have live votes coming in
-            if self.active_elections.was_recently_confirmed(&block.hash()) {
-                continue;
-            }
-
-            return (block.hash(), block.root());
-        }
-
-        // If no suitable block was found, query genesis
-        (
-            self.network_params.ledger.genesis_block.hash(),
-            self.network_params.ledger.genesis_block.root(),
+        select_rep_query_target(
+            &random_blocks,
+            |hash| any.confirmed().block_exists(hash),
+            |hash| self.active_elections.was_recently_confirmed(hash),
+            (
+                self.network_params.ledger.genesis_block.hash(),
+                self.network_params.ledger.genesis_block.root(),
+            ),
         )
     }
 
@@ -370,6 +359,65 @@ impl RepCrawler {
         } else {
             self.network_params.network.rep_crawler_warmup_interval
         }
+    }
+}
+
+fn select_rep_query_target(
+    blocks: &[SavedBlock],
+    mut is_confirmed: impl FnMut(&BlockHash) -> bool,
+    mut recently_confirmed: impl FnMut(&BlockHash) -> bool,
+    genesis: (BlockHash, Root),
+) -> (BlockHash, Root) {
+    let mut unconfirmed_fallback = None;
+    for block in blocks {
+        let hash = block.hash();
+        // Avoid blocks that could still have live votes coming in.
+        if recently_confirmed(&hash) {
+            continue;
+        }
+        if is_confirmed(&hash) {
+            return (hash, block.root());
+        }
+        // During bootstrap, local confirmation heights may all be zero even
+        // though the peer has cemented the downloaded blocks. Query one of
+        // those known blocks before falling back to a local genesis the peer
+        // may not recognize.
+        unconfirmed_fallback.get_or_insert((hash, block.root()));
+    }
+    unconfirmed_fallback.unwrap_or(genesis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_rep_query_target;
+    use rsnano_types::{BlockHash, Root, SavedBlock};
+
+    #[test]
+    fn uses_a_known_unconfirmed_block_when_no_local_confirmed_block_exists() {
+        let block = SavedBlock::new_test_instance();
+        let expected = (block.hash(), block.root());
+        let genesis = (BlockHash::from(100), Root::from(101));
+
+        let result = select_rep_query_target(&[block], |_| false, |_| false, genesis);
+
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn prefers_locally_confirmed_blocks_over_unconfirmed_fallbacks() {
+        let unconfirmed = SavedBlock::new_test_instance_with_key(1);
+        let confirmed = SavedBlock::new_test_instance_with_key(2);
+        let expected = (confirmed.hash(), confirmed.root());
+        let genesis = (BlockHash::from(100), Root::from(101));
+
+        let result = select_rep_query_target(
+            &[unconfirmed.clone(), confirmed.clone()],
+            |hash| *hash == confirmed.hash(),
+            |_| false,
+            genesis,
+        );
+
+        assert_eq!(result, expected);
     }
 }
 

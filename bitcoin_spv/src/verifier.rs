@@ -1,0 +1,464 @@
+use std::sync::Mutex;
+
+use bitcoin::consensus::{deserialize, encode::serialize};
+use bitcoin::hashes::Hash;
+use thiserror::Error;
+
+use crate::claim::bind_verified_claim_to_block;
+use crate::header_chain::HeaderCandidate;
+use crate::{
+    BitcoinEvidence, BitcoinSpvConfig, BitcoinSpvConfigError, ClaimBlockError, ClaimStatus,
+    HeaderAcceptance, HeaderChain, HeaderChainError, VerifiedClaim, verify_claim_evidence,
+};
+
+/// In-process Fastcoin SPV verifier. Providers and Fastcoin peers may supply
+/// headers and evidence, but this object owns the Bitcoin header rules and
+/// makes each claim decision against its local best-work chain.
+pub struct BitcoinSpvVerifier {
+    config: BitcoinSpvConfig,
+    headers: Mutex<HeaderChain>,
+}
+
+pub struct StagedBitcoinHeader {
+    base_tip: bitcoin::BlockHash,
+    hash: [u8; 32],
+    acceptance: HeaderAcceptance,
+    candidate: HeaderCandidate,
+    genesis_hash: [u8; 32],
+    tip_height: u32,
+    tip_hash: [u8; 32],
+    tip_chainwork: [u8; 32],
+}
+
+impl StagedBitcoinHeader {
+    pub fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    pub fn acceptance(&self) -> &HeaderAcceptance {
+        &self.acceptance
+    }
+
+    pub fn active_hash_bytes(&self, height: u32) -> Option<[u8; 32]> {
+        if height == 0 {
+            Some(self.genesis_hash)
+        } else {
+            self.candidate
+                .active_hash(height)
+                .map(|hash| hash.to_byte_array())
+        }
+    }
+
+    pub fn tip_height(&self) -> u32 {
+        self.tip_height
+    }
+
+    pub fn tip_hash_bytes(&self) -> [u8; 32] {
+        self.tip_hash
+    }
+
+    pub fn tip_chainwork(&self) -> [u8; 32] {
+        self.tip_chainwork
+    }
+
+    pub fn genesis_hash_bytes(&self) -> [u8; 32] {
+        self.genesis_hash
+    }
+}
+
+impl BitcoinSpvVerifier {
+    pub fn new(config: BitcoinSpvConfig) -> Result<Self, BitcoinSpvConfigError> {
+        config.validate()?;
+        Ok(Self {
+            headers: Mutex::new(HeaderChain::new(config.network)),
+            config,
+        })
+    }
+
+    pub fn config(&self) -> &BitcoinSpvConfig {
+        &self.config
+    }
+
+    pub fn accept_header(
+        &self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<HeaderAcceptance, HeaderChainError> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .accept_header(raw_header, now_seconds)
+    }
+
+    pub fn accept_header_bytes(
+        &self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<HeaderAcceptance, HeaderChainError> {
+        self.accept_header(raw_header, now_seconds)
+    }
+
+    pub fn accept_header_record(
+        &self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<(HeaderAcceptance, [u8; 32]), HeaderChainError> {
+        let header: bitcoin::block::Header = deserialize(raw_header)
+            .map_err(|error| HeaderChainError::MalformedHeader(error.to_string()))?;
+        let hash = header.block_hash().to_byte_array();
+        let acceptance = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .accept_header(raw_header, now_seconds)?;
+        Ok((acceptance, hash))
+    }
+
+    /// Validate without mutating the current chain so persistence can commit
+    /// before the candidate becomes visible to claim verification or P2P serving.
+    pub fn stage_header_record(
+        &self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<StagedBitcoinHeader, HeaderChainError> {
+        let current = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned");
+        let base_tip = current.tip_hash();
+        let header: bitcoin::block::Header = deserialize(raw_header)
+            .map_err(|error| HeaderChainError::MalformedHeader(error.to_string()))?;
+        let hash = header.block_hash().to_byte_array();
+        let candidate = current.stage_header(raw_header, now_seconds)?;
+        let acceptance = candidate.acceptance().clone();
+        let tip_height = match &acceptance {
+            HeaderAcceptance::NewBestChain { tip_height, .. } => *tip_height,
+            _ => current.tip_height(),
+        };
+        let tip_hash = match &acceptance {
+            HeaderAcceptance::NewBestChain { .. } => hash,
+            _ => current.tip_hash().to_byte_array(),
+        };
+        let tip_chainwork = candidate
+            .tip_chainwork()
+            .unwrap_or_else(|| current.tip_chainwork());
+        Ok(StagedBitcoinHeader {
+            base_tip,
+            hash,
+            acceptance,
+            candidate,
+            genesis_hash: current.genesis_hash().to_byte_array(),
+            tip_height,
+            tip_hash,
+            tip_chainwork,
+        })
+    }
+
+    /// Publish a staged header only after its LMDB writes have committed.
+    pub fn commit_staged_header(
+        &self,
+        staged: StagedBitcoinHeader,
+    ) -> Result<(), HeaderChainError> {
+        let mut current = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned");
+        if current.tip_hash() != staged.base_tip {
+            return Err(HeaderChainError::StaleHeaderUpdate);
+        }
+        current.commit_header(staged.candidate)
+    }
+
+    pub fn header_hash_bytes(&self, raw_header: &[u8]) -> Result<[u8; 32], HeaderChainError> {
+        let header: bitcoin::block::Header = deserialize(raw_header)
+            .map_err(|error| HeaderChainError::MalformedHeader(error.to_string()))?;
+        Ok(header.block_hash().to_byte_array())
+    }
+
+    pub fn tip_height(&self) -> u32 {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .tip_height()
+    }
+
+    pub fn tip_hash(&self) -> bitcoin::BlockHash {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .tip_hash()
+    }
+
+    pub fn tip_chainwork(&self) -> [u8; 32] {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .tip_chainwork()
+    }
+
+    pub fn genesis_hash(&self) -> bitcoin::BlockHash {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .genesis_hash()
+    }
+
+    pub fn active_hash(&self, height: u32) -> Option<bitcoin::BlockHash> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .active_hash(height)
+    }
+
+    pub fn active_hash_bytes(&self, height: u32) -> Option<[u8; 32]> {
+        self.active_hash(height).map(|hash| hash.to_byte_array())
+    }
+
+    pub fn tip_hash_bytes(&self) -> [u8; 32] {
+        self.tip_hash().to_byte_array()
+    }
+
+    pub fn genesis_hash_bytes(&self) -> [u8; 32] {
+        self.genesis_hash().to_byte_array()
+    }
+
+    pub fn restore_headers(
+        &self,
+        records: impl IntoIterator<Item = Vec<u8>>,
+        preferred_active_tip: Option<[u8; 32]>,
+        now_seconds: u64,
+    ) -> Result<(), HeaderChainError> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .restore_headers(
+                records,
+                preferred_active_tip.map(bitcoin::BlockHash::from_byte_array),
+                now_seconds,
+            )
+    }
+
+    pub fn active_headers(&self, start_height: u32, count: u16) -> Vec<[u8; 80]> {
+        let headers = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned");
+        (0..count)
+            .filter_map(|offset| start_height.checked_add(u32::from(offset)))
+            .filter_map(|height| headers.active_header_bytes(height))
+            .collect()
+    }
+
+    pub fn block_locator(&self) -> Vec<[u8; 32]> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .block_locator()
+    }
+
+    pub fn block_locator_with_hint(&self, hint: [u8; 32]) -> Vec<[u8; 32]> {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .block_locator_with_hint(hint)
+    }
+
+    pub fn headers_after_locator(&self, locator: &[[u8; 32]], count: u16) -> (u32, Vec<[u8; 80]>) {
+        self.headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned")
+            .headers_after_locator(locator, count)
+    }
+
+    pub fn verify_claim(
+        &self,
+        evidence: &BitcoinEvidence,
+        account_public_key: &[u8; 32],
+    ) -> ClaimStatus {
+        let headers = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned");
+        let active_header = headers.verified_active_header(evidence.merkle_proof.block_height);
+        verify_claim_evidence(
+            evidence,
+            self.config.network,
+            account_public_key,
+            headers.genesis_hash(),
+            active_header.as_ref(),
+            Some(headers.tip_height()),
+            self.config.minimum_confirmations,
+        )
+    }
+
+    /// Verify Bitcoin evidence against this node's local header chain and bind
+    /// it to the txid and balance increase in a signed Fastcoin state receive.
+    /// The returned token can only be created here and is safe to use as the
+    /// admission proof for the matching block.
+    pub fn verify_claim_for_block(
+        &self,
+        evidence: &BitcoinEvidence,
+        account_public_key: &[u8; 32],
+        block_link: bitcoin::Txid,
+        balance_increase: u128,
+    ) -> Result<VerifiedClaim, ClaimBlockError> {
+        let status = self.verify_claim(evidence, account_public_key);
+        bind_verified_claim_to_block(&status, *account_public_key, block_link, balance_increase)
+    }
+
+    /// Serialize and validate a typed header received from an untrusted source.
+    pub fn accept_typed_header(
+        &self,
+        header: &bitcoin::block::Header,
+        now_seconds: u64,
+    ) -> Result<HeaderAcceptance, HeaderChainError> {
+        self.accept_header_bytes(&serialize(header), now_seconds)
+    }
+}
+
+#[cfg(test)]
+mod claim_verification_tests {
+    use bitcoin::{
+        Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut, Txid, Witness, absolute,
+        block, consensus::encode::serialize, hashes::Hash, pow::CompactTarget, transaction,
+    };
+
+    use super::*;
+    use crate::{BitcoinNetwork, BitcoinTransaction, ClaimError, MerkleProof, SATOSHI_RAW};
+
+    const NOW: u64 = 2_000_000_000;
+
+    fn new_verifier(confirmations: u32) -> BitcoinSpvVerifier {
+        BitcoinSpvVerifier::new(BitcoinSpvConfig {
+            network: BitcoinNetwork::Regtest,
+            minimum_confirmations: confirmations,
+            provider_endpoints: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    fn transaction_for(account: [u8; 32]) -> bitcoin::Transaction {
+        let mut script = vec![0x00, 0x20];
+        script.extend_from_slice(&account);
+        bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1234),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }],
+        }
+    }
+
+    fn mine_regtest_child(verifier: &BitcoinSpvVerifier, txid: Txid) -> bitcoin::block::Header {
+        let mut header = block::Header {
+            version: block::Version::from_consensus(1),
+            prev_blockhash: verifier.genesis_hash(),
+            merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+            time: 1_296_688_603,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        loop {
+            match verifier.accept_typed_header(&header, NOW) {
+                Ok(_) => return header,
+                Err(HeaderChainError::InvalidProofOfWork) => header.nonce += 1,
+                Err(error) => panic!("unexpected regtest header error: {error}"),
+            }
+        }
+    }
+
+    fn make_evidence(
+        tx: &bitcoin::Transaction,
+        header: &bitcoin::block::Header,
+    ) -> BitcoinEvidence {
+        BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: tx.compute_txid(),
+                raw_transaction: serialize(tx),
+            },
+            merkle_proof: MerkleProof {
+                block_height: 1,
+                block_hash: header.block_hash(),
+                position: 0,
+                branch: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn claim_requires_local_spv_verification_and_account_match() {
+        let account = [0x42; 32];
+        let tx = transaction_for(account);
+        let verifier = new_verifier(1);
+        let header = mine_regtest_child(&verifier, tx.compute_txid());
+        let evidence = make_evidence(&tx, &header);
+
+        let status = verifier.verify_claim(&evidence, &account);
+        let ClaimStatus::Valid { outputs } = status else {
+            panic!("expected a locally verified claim, got {status:?}");
+        };
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].satoshis, 1234);
+        assert_eq!(outputs[0].raw_amount, 1234 * SATOSHI_RAW);
+
+        assert!(matches!(
+            verifier.verify_claim(&evidence, &[0x24; 32]),
+            ClaimStatus::Invalid(ClaimError::NoMatchingBurnOutput)
+        ));
+
+        let stricter_verifier = new_verifier(2);
+        let stricter_header = mine_regtest_child(&stricter_verifier, tx.compute_txid());
+        let stricter_evidence = make_evidence(&tx, &stricter_header);
+        assert!(matches!(
+            stricter_verifier.verify_claim(&stricter_evidence, &account),
+            ClaimStatus::Immature {
+                confirmations: 1,
+                required_confirmations: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn claim_for_block_binds_txid_and_exact_amount() {
+        let account = [0x53; 32];
+        let tx = transaction_for(account);
+        let txid = tx.compute_txid();
+        let verifier = new_verifier(1);
+        let header = mine_regtest_child(&verifier, txid);
+        let evidence = make_evidence(&tx, &header);
+
+        assert!(
+            verifier
+                .verify_claim_for_block(&evidence, &account, txid, 1234 * SATOSHI_RAW)
+                .is_ok()
+        );
+        assert_eq!(
+            verifier.verify_claim_for_block(
+                &evidence,
+                &account,
+                Txid::all_zeros(),
+                1234 * SATOSHI_RAW,
+            ),
+            Err(ClaimBlockError::TransactionIdMismatch)
+        );
+        assert_eq!(
+            verifier.verify_claim_for_block(&evidence, &account, txid, 1235 * SATOSHI_RAW),
+            Err(ClaimBlockError::AmountMismatch)
+        );
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum BitcoinSpvVerifierError {
+    #[error(transparent)]
+    Config(#[from] BitcoinSpvConfigError),
+}

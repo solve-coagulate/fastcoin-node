@@ -1,0 +1,582 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use bitcoin::{
+    BlockHash, Network, Target,
+    block::Header,
+    consensus::{Params, deserialize, encode::Error as DecodeError, serialize},
+    hashes::Hash,
+    pow::{CompactTarget, Work},
+};
+use thiserror::Error;
+
+use crate::{BitcoinNetwork, VerifiedBitcoinHeader};
+
+const HEADER_SIZE: usize = 80;
+const MAX_FUTURE_BLOCK_TIME_SECONDS: u64 = 2 * 60 * 60;
+const TESTNET4_MAX_TIMEWARP_SECONDS: u32 = 600;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderAcceptance {
+    AlreadyKnown,
+    StoredSideChain { height: u32 },
+    NewBestChain { fork_height: u32, tip_height: u32 },
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum HeaderChainError {
+    #[error("Bitcoin header must be exactly 80 bytes")]
+    InvalidHeaderSize,
+    #[error("Bitcoin header could not be decoded: {0}")]
+    MalformedHeader(String),
+    #[error("Bitcoin header references an unknown parent")]
+    UnknownParent,
+    #[error("Bitcoin header timestamp is not greater than median time past")]
+    MedianTimePast,
+    #[error("Bitcoin header timestamp is too far in the future")]
+    FutureTimestamp,
+    #[error("Bitcoin header violates Testnet4's difficulty-period timewarp rule")]
+    Timewarp,
+    #[error("Bitcoin header has an invalid proof-of-work target")]
+    InvalidTarget,
+    #[error("Bitcoin header has an unexpected difficulty target")]
+    UnexpectedTarget,
+    #[error("Bitcoin header does not satisfy proof of work")]
+    InvalidProofOfWork,
+    #[error("Bitcoin header height overflow")]
+    HeightOverflow,
+    #[error("persisted Bitcoin headers contain a missing parent or cycle")]
+    IncompletePersistedChain,
+    #[error("persisted active Bitcoin tip is not on a best-work chain")]
+    InvalidPersistedActiveTip,
+    #[error("Bitcoin header candidate was based on a stale verifier tip")]
+    StaleHeaderUpdate,
+}
+
+struct HeaderEntry {
+    header: Header,
+    height: u32,
+    chainwork: Work,
+}
+
+/// In-memory Bitcoin header DAG and best cumulative-work chain.
+///
+/// This validates header continuity, median time past, target transitions,
+/// Testnet4 BIP94, proof of work, and chainwork selection. Persistence and
+/// provider synchronization are layered on this type by the node.
+pub struct HeaderChain {
+    bitcoin_network: BitcoinNetwork,
+    params: Params,
+    entries: HashMap<BlockHash, HeaderEntry>,
+    active_chain: Vec<BlockHash>,
+}
+
+/// A validated but unpublished header. Ordinary extensions carry only the
+/// single new entry; a full active-chain vector is allocated only for a reorg.
+pub struct HeaderCandidate {
+    base_tip: BlockHash,
+    hash: BlockHash,
+    entry: Option<HeaderEntry>,
+    acceptance: HeaderAcceptance,
+    active_update: ActiveChainUpdate,
+}
+
+enum ActiveChainUpdate {
+    None,
+    Append,
+    Replace(Vec<BlockHash>),
+}
+
+impl HeaderCandidate {
+    pub fn hash(&self) -> BlockHash {
+        self.hash
+    }
+
+    pub fn acceptance(&self) -> &HeaderAcceptance {
+        &self.acceptance
+    }
+
+    pub fn active_hash(&self, height: u32) -> Option<BlockHash> {
+        match &self.active_update {
+            ActiveChainUpdate::None => None,
+            ActiveChainUpdate::Append => self
+                .entry
+                .as_ref()
+                .filter(|entry| entry.height == height)
+                .map(|_| self.hash),
+            ActiveChainUpdate::Replace(chain) => chain.get(height as usize).copied(),
+        }
+    }
+
+    pub fn tip_chainwork(&self) -> Option<[u8; 32]> {
+        self.entry
+            .as_ref()
+            .map(|entry| entry.chainwork.to_be_bytes())
+    }
+}
+
+impl HeaderChain {
+    pub fn new(bitcoin_network: BitcoinNetwork) -> Self {
+        let network = to_bitcoin_network(bitcoin_network);
+        let params = Params::new(network);
+        let genesis = bitcoin::blockdata::constants::genesis_block(&params).header;
+        let hash = genesis.block_hash();
+        let entry = HeaderEntry {
+            header: genesis,
+            height: 0,
+            chainwork: genesis.work(),
+        };
+
+        Self {
+            bitcoin_network,
+            params,
+            entries: HashMap::from([(hash, entry)]),
+            active_chain: vec![hash],
+        }
+    }
+
+    pub fn bitcoin_network(&self) -> BitcoinNetwork {
+        self.bitcoin_network
+    }
+
+    pub fn genesis_hash(&self) -> BlockHash {
+        self.active_chain[0]
+    }
+
+    pub fn tip_height(&self) -> u32 {
+        (self.active_chain.len() - 1) as u32
+    }
+
+    pub fn tip_hash(&self) -> BlockHash {
+        *self.active_chain.last().expect("genesis always exists")
+    }
+
+    pub fn tip_chainwork(&self) -> [u8; 32] {
+        let tip = self
+            .entries
+            .get(&self.tip_hash())
+            .expect("genesis always exists");
+        tip.chainwork.to_be_bytes()
+    }
+
+    pub fn header_height(&self, hash: BlockHash) -> Option<u32> {
+        self.entries.get(&hash).map(|entry| entry.height)
+    }
+
+    /// Rebuild the validated header DAG from opaque stored raw headers.
+    /// Every record is revalidated; storage alone never makes a header trusted.
+    pub fn restore_headers(
+        &mut self,
+        records: impl IntoIterator<Item = Vec<u8>>,
+        preferred_active_tip: Option<BlockHash>,
+        now_seconds: u64,
+    ) -> Result<(), HeaderChainError> {
+        let mut children = HashMap::<BlockHash, Vec<(BlockHash, Vec<u8>)>>::new();
+        let mut seen = HashSet::new();
+        for record in records {
+            let header: Header = deserialize(&record).map_err(|error: DecodeError| {
+                HeaderChainError::MalformedHeader(error.to_string())
+            })?;
+            let hash = header.block_hash();
+            if self.entries.contains_key(&hash) || !seen.insert(hash) {
+                continue;
+            }
+            children
+                .entry(header.prev_blockhash)
+                .or_default()
+                .push((hash, record));
+        }
+
+        let mut ready: VecDeque<_> = self.entries.keys().copied().collect();
+        while let Some(parent_hash) = ready.pop_front() {
+            if let Some(descendants) = children.remove(&parent_hash) {
+                for (hash, record) in descendants {
+                    self.accept_header(&record, now_seconds)?;
+                    ready.push_back(hash);
+                }
+            }
+        }
+        if !children.is_empty() {
+            return Err(HeaderChainError::IncompletePersistedChain);
+        }
+        if let Some(preferred_tip) = preferred_active_tip {
+            let preferred = self
+                .entries
+                .get(&preferred_tip)
+                .ok_or(HeaderChainError::IncompletePersistedChain)?;
+            let current = self
+                .entries
+                .get(&self.tip_hash())
+                .expect("genesis always exists");
+            if preferred.chainwork < current.chainwork {
+                return Err(HeaderChainError::InvalidPersistedActiveTip);
+            }
+            self.active_chain = self.path_to_genesis(preferred_tip)?;
+        }
+        Ok(())
+    }
+
+    pub fn active_hash(&self, height: u32) -> Option<BlockHash> {
+        self.active_chain.get(height as usize).copied()
+    }
+
+    /// Return an exponentially spaced active-chain locator, newest first, with
+    /// genesis always included so peers can recover from deep reorgs.
+    pub fn block_locator(&self) -> Vec<[u8; 32]> {
+        let mut locator = Vec::with_capacity(32);
+        let mut height = self.tip_height();
+        let mut step = 1u32;
+        loop {
+            if let Some(hash) = self.active_hash(height) {
+                locator.push(hash.to_byte_array());
+            }
+            if height == 0 || locator.len() >= 31 {
+                break;
+            }
+            if locator.len() > 10 {
+                step = step.saturating_mul(2);
+            }
+            height = height.saturating_sub(step);
+        }
+        if locator.last().copied() != Some(self.genesis_hash().to_byte_array()) {
+            locator.push(self.genesis_hash().to_byte_array());
+        }
+        locator
+    }
+
+    pub fn block_locator_with_hint(&self, hint: [u8; 32]) -> Vec<[u8; 32]> {
+        let mut locator = self.block_locator();
+        let genesis = locator.pop().expect("Bitcoin locator contains genesis");
+        if hint == genesis {
+            locator.push(genesis);
+            return locator;
+        }
+        let mut result = Vec::with_capacity(32);
+        result.push(hint);
+        for hash in locator {
+            if hash != hint && result.len() < 31 {
+                result.push(hash);
+            }
+        }
+        result.push(genesis);
+        result
+    }
+
+    /// Find the highest locator hash on this node's active chain and return the
+    /// following bounded header range.
+    pub fn headers_after_locator(&self, locator: &[[u8; 32]], count: u16) -> (u32, Vec<[u8; 80]>) {
+        let locator: HashSet<_> = locator
+            .iter()
+            .copied()
+            .map(BlockHash::from_byte_array)
+            .collect();
+        if !locator.contains(&self.genesis_hash()) {
+            return (0, Vec::new());
+        }
+        let common_height = self
+            .active_chain
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(height, hash)| locator.contains(hash).then_some(height as u32))
+            .unwrap_or(0);
+        let start_height = common_height.saturating_add(1);
+        let headers = (0..count)
+            .filter_map(|offset| start_height.checked_add(u32::from(offset)))
+            .filter_map(|height| self.active_header_bytes(height))
+            .collect();
+        (start_height, headers)
+    }
+
+    pub fn active_header_bytes(&self, height: u32) -> Option<[u8; 80]> {
+        let hash = self.active_hash(height)?;
+        let entry = self.entries.get(&hash)?;
+        Some(
+            serialize(&entry.header)
+                .try_into()
+                .expect("Bitcoin headers serialize to exactly 80 bytes"),
+        )
+    }
+
+    pub fn verified_active_header(&self, height: u32) -> Option<VerifiedBitcoinHeader> {
+        let hash = self.active_hash(height)?;
+        let entry = self.entries.get(&hash)?;
+        Some(VerifiedBitcoinHeader::new(
+            self.bitcoin_network,
+            entry.height,
+            hash,
+            entry.header.merkle_root.to_byte_array(),
+        ))
+    }
+
+    /// Add an untrusted serialized header after validating it against its parent.
+    ///
+    /// `now_seconds` is supplied by the caller to support deterministic clocks
+    /// and to keep future-time validation explicit.
+    pub fn accept_header(
+        &mut self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<HeaderAcceptance, HeaderChainError> {
+        let candidate = self.stage_header(raw_header, now_seconds)?;
+        let acceptance = candidate.acceptance.clone();
+        self.commit_header(candidate)?;
+        Ok(acceptance)
+    }
+
+    pub fn stage_header(
+        &self,
+        raw_header: &[u8],
+        now_seconds: u64,
+    ) -> Result<HeaderCandidate, HeaderChainError> {
+        if raw_header.len() != HEADER_SIZE {
+            return Err(HeaderChainError::InvalidHeaderSize);
+        }
+        let header: Header = deserialize(raw_header)
+            .map_err(|error: DecodeError| HeaderChainError::MalformedHeader(error.to_string()))?;
+        let hash = header.block_hash();
+        if self.entries.contains_key(&hash) {
+            return Ok(HeaderCandidate {
+                base_tip: self.tip_hash(),
+                hash,
+                entry: None,
+                acceptance: HeaderAcceptance::AlreadyKnown,
+                active_update: ActiveChainUpdate::None,
+            });
+        }
+
+        let parent = self
+            .entries
+            .get(&header.prev_blockhash)
+            .ok_or(HeaderChainError::UnknownParent)?;
+        let extends_active_tip = header.prev_blockhash == self.tip_hash();
+        let height = parent
+            .height
+            .checked_add(1)
+            .ok_or(HeaderChainError::HeightOverflow)?;
+
+        self.validate_timestamp(&header, parent, height, now_seconds)?;
+        let expected_bits = self.required_bits(&header, parent, height)?;
+        if header.bits != expected_bits {
+            return Err(HeaderChainError::UnexpectedTarget);
+        }
+
+        let target: Target = header.bits.into();
+        if target == Target::ZERO || target > self.params.max_attainable_target {
+            return Err(HeaderChainError::InvalidTarget);
+        }
+        header
+            .validate_pow(target)
+            .map_err(|_| HeaderChainError::InvalidProofOfWork)?;
+
+        let chainwork = parent.chainwork + header.work();
+        let best_work = self
+            .entries
+            .get(&self.tip_hash())
+            .expect("active tip is in the header map")
+            .chainwork;
+        let (acceptance, active_update) = if chainwork <= best_work {
+            (
+                HeaderAcceptance::StoredSideChain { height },
+                ActiveChainUpdate::None,
+            )
+        } else if extends_active_tip {
+            (
+                HeaderAcceptance::NewBestChain {
+                    fork_height: height - 1,
+                    tip_height: height,
+                },
+                ActiveChainUpdate::Append,
+            )
+        } else {
+            let mut replacement = self.path_to_genesis(header.prev_blockhash)?;
+            replacement.push(hash);
+            let common_prefix_len = self
+                .active_chain
+                .iter()
+                .zip(&replacement)
+                .take_while(|(old, new)| old == new)
+                .count();
+            let fork_height = common_prefix_len.saturating_sub(1) as u32;
+            (
+                HeaderAcceptance::NewBestChain {
+                    fork_height,
+                    tip_height: height,
+                },
+                ActiveChainUpdate::Replace(replacement),
+            )
+        };
+
+        Ok(HeaderCandidate {
+            base_tip: self.tip_hash(),
+            hash,
+            entry: Some(HeaderEntry {
+                header,
+                height,
+                chainwork,
+            }),
+            acceptance,
+            active_update,
+        })
+    }
+
+    pub fn commit_header(&mut self, candidate: HeaderCandidate) -> Result<(), HeaderChainError> {
+        if self.tip_hash() != candidate.base_tip {
+            return Err(HeaderChainError::StaleHeaderUpdate);
+        }
+        if let Some(entry) = candidate.entry {
+            self.entries.insert(candidate.hash, entry);
+        }
+        match candidate.active_update {
+            ActiveChainUpdate::None => {}
+            ActiveChainUpdate::Append => self.active_chain.push(candidate.hash),
+            ActiveChainUpdate::Replace(chain) => self.active_chain = chain,
+        }
+        Ok(())
+    }
+
+    fn validate_timestamp(
+        &self,
+        header: &Header,
+        parent: &HeaderEntry,
+        height: u32,
+        now_seconds: u64,
+    ) -> Result<(), HeaderChainError> {
+        let mut timestamps = Vec::with_capacity(11);
+        let mut hash = header.prev_blockhash;
+        for _ in 0..11 {
+            let Some(entry) = self.entries.get(&hash) else {
+                break;
+            };
+            timestamps.push(entry.header.time);
+            if entry.height == 0 {
+                break;
+            }
+            hash = entry.header.prev_blockhash;
+        }
+        timestamps.sort_unstable();
+        if !timestamps.is_empty() && header.time <= timestamps[timestamps.len() / 2] {
+            return Err(HeaderChainError::MedianTimePast);
+        }
+
+        if header.time as u64 > now_seconds.saturating_add(MAX_FUTURE_BLOCK_TIME_SECONDS) {
+            return Err(HeaderChainError::FutureTimestamp);
+        }
+
+        if self.bitcoin_network == BitcoinNetwork::Testnet4
+            && height as u64 % self.params.difficulty_adjustment_interval() == 0
+            && header.time
+                < parent
+                    .header
+                    .time
+                    .saturating_sub(TESTNET4_MAX_TIMEWARP_SECONDS)
+        {
+            return Err(HeaderChainError::Timewarp);
+        }
+        Ok(())
+    }
+
+    fn required_bits(
+        &self,
+        header: &Header,
+        parent: &HeaderEntry,
+        height: u32,
+    ) -> Result<CompactTarget, HeaderChainError> {
+        let interval = self.params.difficulty_adjustment_interval();
+        let height = height as u64;
+        let pow_limit_bits = self.params.max_attainable_target.to_compact_lossy();
+
+        if height % interval != 0 {
+            if self.params.allow_min_difficulty_blocks
+                && header.time as u64
+                    > parent.header.time as u64 + self.params.pow_target_spacing * 2
+            {
+                return Ok(pow_limit_bits);
+            }
+
+            if self.params.allow_min_difficulty_blocks {
+                let mut cursor = parent;
+                while cursor.height as u64 % interval != 0 && cursor.header.bits == pow_limit_bits {
+                    cursor = self
+                        .entries
+                        .get(&cursor.header.prev_blockhash)
+                        .ok_or(HeaderChainError::UnknownParent)?;
+                }
+                return Ok(cursor.header.bits);
+            }
+            return Ok(parent.header.bits);
+        }
+
+        if self.params.no_pow_retargeting {
+            return Ok(parent.header.bits);
+        }
+
+        let first_height = height
+            .checked_sub(interval)
+            .ok_or(HeaderChainError::HeightOverflow)? as u32;
+        let first_hash = self
+            .ancestor_hash(parent, first_height)
+            .ok_or(HeaderChainError::UnknownParent)?;
+        let first = self
+            .entries
+            .get(&first_hash)
+            .ok_or(HeaderChainError::UnknownParent)?;
+        let actual_timespan = (parent.header.time as i64 - first.header.time as i64).clamp(
+            (self.params.pow_target_timespan / 4) as i64,
+            (self.params.pow_target_timespan * 4) as i64,
+        ) as u64;
+
+        // Testnet4's BIP94 uses the first block of the period as the target
+        // source, preserving the period's real difficulty after min-difficulty
+        // exceptions. Mainnet uses the previous header's target.
+        let base_bits = if self.bitcoin_network == BitcoinNetwork::Testnet4 {
+            first.header.bits
+        } else {
+            parent.header.bits
+        };
+        Ok(CompactTarget::from_next_work_required(
+            base_bits,
+            actual_timespan,
+            &self.params,
+        ))
+    }
+
+    fn ancestor_hash<'a>(&'a self, mut entry: &'a HeaderEntry, height: u32) -> Option<BlockHash> {
+        if height > entry.height {
+            return None;
+        }
+        while entry.height > height {
+            entry = self.entries.get(&entry.header.prev_blockhash)?;
+        }
+        Some(entry.header.block_hash())
+    }
+
+    fn path_to_genesis(&self, mut hash: BlockHash) -> Result<Vec<BlockHash>, HeaderChainError> {
+        let mut path = Vec::new();
+        loop {
+            path.push(hash);
+            let entry = self
+                .entries
+                .get(&hash)
+                .ok_or(HeaderChainError::UnknownParent)?;
+            if entry.height == 0 {
+                break;
+            }
+            hash = entry.header.prev_blockhash;
+        }
+        path.reverse();
+        Ok(path)
+    }
+}
+
+pub fn genesis_hash(bitcoin_network: BitcoinNetwork) -> BlockHash {
+    let network = to_bitcoin_network(bitcoin_network);
+    bitcoin::blockdata::constants::genesis_block(network).block_hash()
+}
+
+fn to_bitcoin_network(bitcoin_network: BitcoinNetwork) -> Network {
+    match bitcoin_network {
+        BitcoinNetwork::Mainnet => Network::Bitcoin,
+        BitcoinNetwork::Testnet4 => Network::Testnet4,
+        BitcoinNetwork::Regtest => Network::Regtest,
+    }
+}

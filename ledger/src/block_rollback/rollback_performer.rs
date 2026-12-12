@@ -41,9 +41,20 @@ impl<'a> BlockRollbackPerformer<'a> {
     ) -> Result<(), RollbackError> {
         while let Some((target_block, head_block)) = targets.last_mut() {
             if self.any().block_exists(&target_block.hash()) {
-                let step = self.roll_back_head_block(head_block)?;
+                let is_bitcoin_claim = self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .has_claims_for_block(self.txn, head_block.hash().as_bytes())
+                    .map_err(|_| RollbackError::Rejected)?;
+                let step = self.roll_back_head_block(head_block, is_bitcoin_claim)?;
                 match step {
                     RollbackStep::RollBackBlock(instructions) => {
+                        self.ledger
+                            .store
+                            .bitcoin_spv
+                            .delete_claims_for_block(self.txn, head_block.hash().as_bytes())
+                            .map_err(|_| RollbackError::Rejected)?;
                         RollbackInstructionsExecutor::new(self.ledger, self.txn, &instructions)
                             .execute();
                         self.rolled_back.push(head_block.clone());
@@ -87,11 +98,12 @@ impl<'a> BlockRollbackPerformer<'a> {
     fn roll_back_head_block(
         &mut self,
         head_block: &SavedBlock,
+        is_bitcoin_claim: bool,
     ) -> Result<RollbackStep, RollbackError> {
         let any = self.any();
         let planner =
             RollbackPlannerFactory::new(self.ledger, &any, head_block).create_planner()?;
-        planner.roll_back_head_block()
+        planner.roll_back_head_block_for_claim(is_bitcoin_claim)
     }
 
     fn any(&self) -> BorrowingAnySet<'_> {

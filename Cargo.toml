@@ -35,6 +35,7 @@ members = [
 	"tools/signature-checker", 
 	"tools/insight", 
 	"tools/rep-weights-converter", 
+	"bitcoin_spv",
 	]
 
 resolver = "2"

@@ -8,6 +8,7 @@ use tcp_toml::TcpToml;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct NodeToml {
+    pub bitcoin_spv: Option<BitcoinSpvToml>,
     pub allow_local_peers: Option<bool>,
     pub background_threads: Option<u32>,
     pub bandwidth_limit: Option<usize>,
@@ -492,6 +493,7 @@ impl NodeConfig {
 impl From<&NodeConfig> for NodeToml {
     fn from(config: &NodeConfig) -> Self {
         Self {
+            bitcoin_spv: None,
             allow_local_peers: Some(config.allow_local_peers),
             background_threads: Some(config.background_threads),
             bandwidth_limit: Some(config.network.limiter.generic_limit),

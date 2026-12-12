@@ -7,13 +7,20 @@ use std::{
 };
 
 use strum::{EnumCount, IntoEnumIterator};
-use tracing::trace;
+use tracing::{debug, trace};
 
-use rsnano_ledger::{BlockError, BlockSource, Ledger};
+use bitcoin::hashes::Hash;
+use fastcoin_bitcoin_spv::{
+    BitcoinSpvVerifier, VerifiedClaim, decode_candidate, genesis_hash, txid_from_link_bytes,
+};
+use rsnano_ledger::{AnySet, BlockError, BlockSource, Ledger, LedgerSet, ProcessResult};
 use rsnano_nullable_clock::SteadyClock;
+use rsnano_store_lmdb::BitcoinEvidenceKey;
+use rsnano_types::{Block, BlockHash, BlockPriority, PendingKey};
 use rsnano_utils::stats::{StatsCollection, StatsSource};
 
 use super::{BlockContext, UncheckedBlockReenqueuer, UncheckedMap};
+use crate::bitcoin_provider_sync::BitcoinProviderSync;
 
 pub(crate) struct BlockBatchProcessor {
     pub ledger: Arc<Ledger>,
@@ -21,6 +28,8 @@ pub(crate) struct BlockBatchProcessor {
     pub stats: Arc<BlockBatchProcessorStats>,
     pub unchecked_reenqueuer: UncheckedBlockReenqueuer,
     pub clock: Arc<SteadyClock>,
+    pub bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
+    pub bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
 }
 
 impl BlockBatchProcessor {
@@ -32,6 +41,8 @@ impl BlockBatchProcessor {
             stats: Arc::new(BlockBatchProcessorStats::default()),
             unchecked_reenqueuer: UncheckedBlockReenqueuer::new_null(),
             clock: Arc::new(SteadyClock::new_null()),
+            bitcoin_spv: None,
+            bitcoin_provider_sync: None,
         }
     }
 
@@ -40,9 +51,31 @@ impl BlockBatchProcessor {
 
         self.roll_back_competitor_blocks(&batch);
 
-        let process_result = self
-            .ledger
-            .process_batch(batch.iter().map(|c| (&c.block, c.source)));
+        let verified_claims = self.verified_claims(&batch);
+        let process_result = if verified_claims.is_empty() {
+            self.ledger
+                .process_batch(batch.iter().map(|c| (&c.block, c.source)))
+        } else {
+            match self.ledger.process_batch_with_claims(
+                batch.iter().map(|c| (&c.block, c.source)),
+                &verified_claims,
+            ) {
+                Ok(results) => results,
+                Err(error) => {
+                    tracing::error!(%error, "Failed to atomically admit Fastcoin claim batch");
+                    batch
+                        .iter()
+                        .map(|context| ProcessResult {
+                            block: context.block.clone(),
+                            source: context.source,
+                            status: Err(BlockError::Conflict),
+                            saved_block: None,
+                            priority: BlockPriority::default(),
+                        })
+                        .collect()
+                }
+            }
+        };
 
         assert_eq!(process_result.len(), batch.len());
         let result: Vec<(Result<(), BlockError>, Arc<BlockContext>)> = process_result
@@ -127,6 +160,103 @@ impl BlockBatchProcessor {
             }
         });
         self.ledger.roll_back_competitors(fork_blocks);
+    }
+
+    fn verified_claims(
+        &self,
+        batch: &VecDeque<Arc<BlockContext>>,
+    ) -> std::collections::HashMap<BlockHash, VerifiedClaim> {
+        let mut claims = std::collections::HashMap::new();
+        let Some(verifier) = &self.bitcoin_spv else {
+            return claims;
+        };
+
+        for context in batch {
+            let Some(account) = context.block.account_field() else {
+                continue;
+            };
+            let Block::State(state) = &context.block else {
+                continue;
+            };
+            let link = context.block.source_or_link();
+            if link.is_zero() {
+                continue;
+            }
+
+            let any = self.ledger.any();
+            if any.block_exists(&link) || any.get_pending(&PendingKey::new(account, link)).is_some()
+            {
+                continue;
+            }
+            let previous_balance = any
+                .get_account(&account)
+                .map(|info| info.balance)
+                .unwrap_or_default();
+            if state.balance() <= previous_balance {
+                continue;
+            }
+            let increase = state.balance() - previous_balance;
+            let increase = u128::from_be_bytes(increase.to_be_bytes());
+            drop(any);
+
+            let txid = txid_from_link_bytes(*link.as_bytes());
+            debug!(
+                fastcoin_block_hash = %context.block.hash(),
+                account = %account,
+                fastcoin_link = %link,
+                bitcoin_txid = %txid,
+                balance_increase = increase,
+                "Looking up Bitcoin claim evidence"
+            );
+            let evidence_key = BitcoinEvidenceKey {
+                bitcoin_genesis_hash: genesis_hash(verifier.config().network).to_byte_array(),
+                transaction_id: txid.to_byte_array(),
+            };
+            let evidence = {
+                let txn = self.ledger.store.begin_read();
+                match self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .get_evidence(&txn, evidence_key)
+                {
+                    Ok(Some(payload)) => match decode_candidate(payload) {
+                        Ok(evidence)
+                            if evidence.network == verifier.config().network
+                                && evidence.transaction.claimed_txid == txid =>
+                        {
+                            Some(evidence)
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            tracing::warn!(%error, "Ignoring malformed cached Bitcoin evidence");
+                            None
+                        }
+                    },
+                    Ok(None) => None,
+                    Err(error) => {
+                        tracing::warn!(%error, "Failed to read cached Bitcoin evidence");
+                        None
+                    }
+                }
+            };
+            let Some(evidence) = evidence else {
+                if let Some(provider_sync) = &self.bitcoin_provider_sync {
+                    provider_sync.request_evidence(txid.to_byte_array(), *account.as_bytes());
+                }
+                continue;
+            };
+
+            match verifier.verify_claim_for_block(&evidence, account.as_bytes(), txid, increase) {
+                Ok(claim) => {
+                    claims.insert(context.block.hash(), claim);
+                }
+                Err(error) => {
+                    trace!(block_hash = %context.block.hash(), %error, "Bitcoin claim is not locally admissible yet");
+                }
+            }
+        }
+        claims
     }
 }
 

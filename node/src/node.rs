@@ -10,7 +10,11 @@ use std::{
     time::Duration,
 };
 
+use bitcoin::{Txid, hashes::Hash};
 use bounded_vec_deque::BoundedVecDeque;
+use fastcoin_bitcoin_spv::{
+    BitcoinSpvConfig, BitcoinSpvVerifier, ClaimStatus, decode_candidate, genesis_hash,
+};
 use num_format::{Locale, ToFormattedString};
 use tracing::{error, info, warn};
 
@@ -31,6 +35,7 @@ use rsnano_nullable_lmdb::{
     EnvironmentFlags, EnvironmentOptions, LmdbEnvironment, LmdbEnvironmentFactory,
 };
 use rsnano_output_tracker::OutputListenerMt;
+use rsnano_store_lmdb::BitcoinEvidenceKey;
 use rsnano_types::{
     Account, Amount, Block, BlockHash, NetworkType, NodeId, Peer, PrivateKey, QualifiedRoot, Root,
     SavedBlock, Vote, VoteError, WorkNonce, WorkRequest, currency_constants::CURRENCY_NAME,
@@ -51,10 +56,11 @@ use crate::ledger_snapshots::{LedgerSnapshots, fork_detector::ForkDetector};
 use crate::{
     NodeCallbacks, OnlineWeightSampler,
     aec_fact_processor::AecFactProcessor,
+    bitcoin_provider_sync::BitcoinProviderSync,
     block_processing::{
-        BlockContext, BlockProcessor, BlockProcessorQueue, LedgerPipelineEvent,
-        LocalBlockBroadcaster, LocalBlockBroadcasterExt, LocalBlockBroadcasterPlugin,
-        ProcessQueueConfig, UncheckedBlockReenqueuer, UncheckedMap,
+        BitcoinClaimReenqueuer, BlockContext, BlockProcessor, BlockProcessorQueue,
+        LedgerPipelineEvent, LocalBlockBroadcaster, LocalBlockBroadcasterExt,
+        LocalBlockBroadcasterPlugin, ProcessQueueConfig, UncheckedBlockReenqueuer, UncheckedMap,
         backlog_scan::{BacklogScan, UnconfirmedInfo},
         bounded_backlog::BoundedBacklog,
     },
@@ -109,6 +115,9 @@ pub struct Node {
     pub thread_factory: ThreadFactory,
     pub node_id: PrivateKey,
     pub config: NodeConfig,
+    pub bitcoin_spv_config: Option<BitcoinSpvConfig>,
+    bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
+    bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
     pub network_params: NetworkParams,
     pub stats: Arc<Stats>,
     workers: Arc<ThreadPool>,
@@ -140,6 +149,7 @@ pub struct Node {
     pub bootstrapper: Arc<Bootstrapper>,
     pub local_block_broadcaster: Arc<LocalBlockBroadcaster>,
     message_processor: Mutex<MessageProcessor>,
+    network_message_processor: Arc<NetworkMessageProcessor>,
     network_threads: Arc<Mutex<NetworkThreads>>,
     pub peer_connector: Arc<PeerConnector>,
     pub inbound_message_queue: Arc<InboundMessageQueue>,
@@ -168,6 +178,7 @@ pub struct Node {
 pub(crate) struct NodeArgs {
     pub data_path: PathBuf,
     pub config: NodeConfig,
+    pub bitcoin_spv_config: Option<BitcoinSpvConfig>,
     pub network_params: NetworkParams,
     pub flags: NodeFlags,
     pub callbacks: NodeCallbacks,
@@ -182,6 +193,7 @@ impl NodeArgs {
             data_path: "/home/nulled-node".into(),
             network_params,
             config,
+            bitcoin_spv_config: None,
             flags: Default::default(),
             callbacks: Default::default(),
             event_sender: None,
@@ -190,6 +202,76 @@ impl NodeArgs {
 }
 
 impl Node {
+    /// Submit a Bitcoin claim using evidence already cached by this node.
+    /// The node verifies transaction inclusion, maturity, account binding, and
+    /// the exact issued amount against its local best-work Bitcoin chain before
+    /// asking the wallet to sign and queue the receive block.
+    pub fn submit_bitcoin_claim(
+        &self,
+        wallet_id: rsnano_types::WalletId,
+        account: Account,
+        txid: Txid,
+        generate_work: bool,
+    ) -> anyhow::Result<rsnano_wallet::BlockPromise> {
+        let verifier = self
+            .bitcoin_spv
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Bitcoin SPV verification is not configured"))?;
+        let key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: genesis_hash(verifier.config().network).to_byte_array(),
+            transaction_id: txid.to_byte_array(),
+        };
+        let txn = self.ledger.store.begin_read();
+        let payload = self.ledger.store.bitcoin_spv.get_evidence(&txn, key)?;
+        let Some(payload) = payload else {
+            if self
+                .network_message_processor
+                .request_wallet_claim_evidence(txid.to_byte_array(), *account.as_bytes())
+            {
+                anyhow::bail!(
+                    "claim evidence is not cached; peer/provider evidence retrieval was initiated, retry submission after it completes"
+                );
+            }
+            anyhow::bail!(
+                "claim evidence is not cached; no connected peer or provider retrieval could be initiated, or a request is already in progress"
+            );
+        };
+        let evidence = decode_candidate(payload)?;
+        anyhow::ensure!(
+            evidence.network == verifier.config().network
+                && evidence.transaction.claimed_txid == txid,
+            "cached claim evidence does not match the requested Bitcoin network and transaction"
+        );
+
+        let status = verifier.verify_claim(&evidence, account.as_bytes());
+        let outputs = match status {
+            ClaimStatus::Valid { outputs } => outputs,
+            ClaimStatus::Immature { .. } => anyhow::bail!("Bitcoin claim has not matured"),
+            ClaimStatus::NotSynced => {
+                anyhow::bail!("Bitcoin headers are not synced for this claim")
+            }
+            ClaimStatus::Invalid(error) => anyhow::bail!("invalid Bitcoin claim evidence: {error}"),
+        };
+        let amount = outputs
+            .iter()
+            .try_fold(0u128, |total, output| total.checked_add(output.raw_amount))
+            .ok_or_else(|| anyhow::anyhow!("claim amount overflow"))?;
+        anyhow::ensure!(amount > 0, "claim has no positive issuance amount");
+
+        // Bind the locally verified evidence to the exact account, transaction
+        // ID, and balance increase before handing it to wallet signing code.
+        let verified_claim =
+            verifier.verify_claim_for_block(&evidence, account.as_bytes(), txid, amount)?;
+        drop(txn);
+        Ok(self.wallets.receive_verified_claim(
+            wallet_id,
+            account,
+            verified_claim,
+            WorkNonce::new(0),
+            generate_work,
+        ))
+    }
+
     pub fn new_null() -> Self {
         Self::new_null_with_callbacks(Default::default())
     }
@@ -225,6 +307,7 @@ impl Node {
         let current_network = network_params.network.current_network;
         let network_label = network_params.network.get_current_network_as_string();
         let application_path = args.data_path;
+        let bitcoin_spv_config = args.bitcoin_spv_config;
 
         info!("Node started");
         info!("Currency: {}", CURRENCY_NAME);
@@ -235,6 +318,10 @@ impl Node {
         info!(
             "Genesis block: {}",
             network_params.ledger.genesis_block.hash()
+        );
+        info!(
+            "Network identifier: {}",
+            network_params.network_identifier()
         );
         info!(
             "Genesis account: {}",
@@ -350,6 +437,11 @@ impl Node {
         event_queues_info.add_leaf("ledger", move || ledger_tx2.len());
 
         let ledger = Arc::new(ledger);
+        let bitcoin_spv = bitcoin_spv_config.clone().map(|config| {
+            initialize_bitcoin_spv(&ledger, config)
+                .expect("Failed to initialize persisted Fastcoin Bitcoin SPV state")
+        });
+        let header_update_lock = Arc::new(Mutex::new(()));
         info!(
             "Block count:     {}",
             ledger.block_count().to_formatted_string(&Locale::en)
@@ -441,6 +533,8 @@ impl Node {
         let mut message_sender =
             MessageSender::new(stats.clone(), network_params.network.protocol_info());
 
+        let message_publisher_l = Arc::new(Mutex::new(message_sender.clone()));
+
         if let Some(callback) = &args.callbacks.on_publish {
             message_sender.set_published_callback(callback.clone());
         }
@@ -457,6 +551,7 @@ impl Node {
         };
         let telemetry_factory = TelemetryFactory {
             ledger: ledger.clone(),
+            network_identifier: network_params.network_identifier(),
             network: network.clone(),
             node_id_key: node_id_key.clone(),
             unchecked: unchecked.clone(),
@@ -467,7 +562,7 @@ impl Node {
             telemetry_factory,
             telemetry_config,
             stats.clone(),
-            ledger.genesis().hash(),
+            network_params.network_identifier(),
             network_params.clone(),
             network.clone(),
             message_sender.clone(),
@@ -526,6 +621,29 @@ impl Node {
             steady_clock.clone(),
         );
         ticker_pool.insert(unchecked_reenqueuer.clone(), Duration::from_secs(1));
+        let bitcoin_provider_sync = match (&bitcoin_spv_config, &bitcoin_spv) {
+            (Some(config), Some(verifier)) => BitcoinProviderSync::new(
+                config,
+                verifier.clone(),
+                ledger.clone(),
+                header_update_lock.clone(),
+                unchecked_reenqueuer.clone(),
+            )
+            .expect("Failed to initialize Bitcoin SPV providers")
+            .map(Arc::new),
+            _ => None,
+        };
+        if let Some(verifier) = bitcoin_spv.clone() {
+            ticker_pool.insert(
+                BitcoinClaimReenqueuer::new(
+                    unchecked.clone(),
+                    ledger.clone(),
+                    verifier,
+                    unchecked_reenqueuer.clone(),
+                ),
+                Duration::from_secs(1),
+            );
+        }
 
         let mut wallets_path = application_path.clone();
         wallets_path.push("wallets.ldb");
@@ -614,7 +732,9 @@ impl Node {
         ));
 
         let base_latency = match current_network {
-            NetworkType::NanoDevNetwork => Duration::from_millis(25),
+            NetworkType::NanoDevNetwork | NetworkType::FastcoinDevNetwork => {
+                Duration::from_millis(25)
+            }
             _ => Duration::from_millis(1000),
         };
 
@@ -706,7 +826,12 @@ impl Node {
             syn_cookies.clone(),
             node_id_key.clone(),
             latest_keepalives.clone(),
-            network_params.ledger.genesis_block.hash(),
+            network_params.network_identifier(),
+            if network_params.network.current_network.is_fastcoin() {
+                rsnano_messages::FASTCOIN_BITCOIN_CAPABILITIES
+            } else {
+                0
+            },
             network_params.network.protocol_info(),
         ));
 
@@ -823,10 +948,16 @@ impl Node {
             message_sender.clone(),
             global_config.node_config.bootstrap.clone(),
         ));
+        if let Some(provider_sync) = &bitcoin_provider_sync {
+            provider_sync.set_bootstrapper(&bootstrapper);
+        }
         ledger_event_handlers.add(bootstrapper.clone());
 
-        // Start bootstrap from genesis account
-        bootstrapper.enqueue(network_params.ledger.genesis_account);
+        // Nano-family ledgers bootstrap from their genesis account. Fastcoin
+        // starts empty and will bootstrap claim evidence from peers.
+        if network_params.ledger.has_ledger_genesis {
+            bootstrapper.enqueue(network_params.ledger.genesis_account);
+        }
 
         let mut aec_ticker = AecTicker::new(active_elections.clone(), steady_clock.clone());
 
@@ -901,6 +1032,8 @@ impl Node {
             unchecked.clone(),
             unchecked_reenqueuer.clone(),
             steady_clock.clone(),
+            bitcoin_spv.clone(),
+            bitcoin_provider_sync.clone(),
         ));
         block_processor.set_should_throttle(should_throttle_block_processor);
 
@@ -946,6 +1079,12 @@ impl Node {
             bootstrap_responder.clone(),
             bootstrapper.clone(),
             network_params.work.clone(),
+            ledger.clone(),
+            bitcoin_spv.clone(),
+            bitcoin_provider_sync.clone(),
+            unchecked_reenqueuer.clone(),
+            header_update_lock.clone(),
+            message_publisher_l.clone(),
             #[cfg(feature = "ledger_snapshots")]
             ledger_snapshots.clone(),
         ));
@@ -992,7 +1131,6 @@ impl Node {
             config.rebroadcast_history.clone(),
         );
 
-        let message_publisher_l = Arc::new(Mutex::new(message_sender.clone()));
         channel_event_handlers.add(KeepaliveOnEstablishedHandler::new(
             Arc::downgrade(&keepalive_factory),
             Arc::downgrade(&message_publisher_l),
@@ -1304,6 +1442,9 @@ impl Node {
             data_path: application_path,
             network_params,
             config,
+            bitcoin_spv_config,
+            bitcoin_spv,
+            bitcoin_provider_sync,
             flags,
             runtime,
             bootstrap_responder,
@@ -1329,6 +1470,7 @@ impl Node {
             local_block_broadcaster,
             network_threads,
             message_processor,
+            network_message_processor,
             inbound_message_queue,
             message_sender: message_publisher_l,
             message_flooder,
@@ -1494,10 +1636,10 @@ impl Node {
     }
 
     pub fn force_confirm(&self, hash: &BlockHash) {
-        assert_eq!(
+        assert!(matches!(
             self.network_params.network.current_network,
-            NetworkType::NanoDevNetwork
-        );
+            NetworkType::NanoDevNetwork | NetworkType::FastcoinDevNetwork
+        ));
         self.aec.force_confirm(hash, self.steady_clock.now());
     }
 
@@ -1516,10 +1658,11 @@ impl Node {
             return; // TODO better nullability implementation
         }
 
-        if !self
-            .ledger
-            .any()
-            .block_exists(&self.network_params.ledger.genesis_block.hash())
+        if self.network_params.ledger.has_ledger_genesis
+            && !self
+                .ledger
+                .any()
+                .block_exists(&self.network_params.ledger.genesis_block.hash())
         {
             error!(
                 "Genesis block not found. This commonly indicates a configuration issue, check that the --network or --data_path command line arguments are correct, and also the ledger backend node config option. If using a read-only CLI command a ledger must already exist, start the node with --daemon first."
@@ -1532,6 +1675,9 @@ impl Node {
             panic!("Genesis block not found!");
         }
 
+        if let Some(provider_sync) = &self.bitcoin_provider_sync {
+            provider_sync.start(&self.runtime);
+        }
         self.network_threads.lock().unwrap().start();
         self.message_processor.lock().unwrap().start();
         self.aec_voter.start(Duration::from_millis(20));
@@ -1629,6 +1775,9 @@ impl Node {
         self.wallets.stop();
         self.local_block_broadcaster.stop();
         self.message_processor.lock().unwrap().stop();
+        if let Some(provider_sync) = &self.bitcoin_provider_sync {
+            provider_sync.stop();
+        }
         self.network_threads.lock().unwrap().stop(); // Stop network last to avoid killing in-use sockets
         // Network::stop drops its EventSender, which closes the channel and lets the
         // dispatcher thread exit. Join it before subsystems are dropped so handlers
@@ -1680,14 +1829,261 @@ impl CompositeNodeEventHandler {
     }
 }
 
+fn initialize_bitcoin_spv(
+    ledger: &Ledger,
+    config: BitcoinSpvConfig,
+) -> anyhow::Result<Arc<BitcoinSpvVerifier>> {
+    use rsnano_store_lmdb::BitcoinActiveTip;
+
+    let verifier = Arc::new(BitcoinSpvVerifier::new(config)?);
+    let store = &ledger.store.bitcoin_spv;
+    let read_txn = ledger.store.begin_read();
+    let stored_tip = store.get_active_tip(&read_txn)?;
+    let mut records = Vec::new();
+    for row in store.iter_header_records(&read_txn)? {
+        let (key, record) = row?;
+        if verifier.header_hash_bytes(&record)? != key {
+            anyhow::bail!("Persisted Bitcoin header hash does not match its database key");
+        }
+        records.push(record);
+    }
+    verifier.restore_headers(
+        records,
+        stored_tip.map(|tip| tip.block_hash),
+        unix_time_seconds(),
+    )?;
+
+    if let Some(tip) = stored_tip
+        && (tip.block_hash != verifier.tip_hash_bytes()
+            || tip.chain_work != verifier.tip_chainwork())
+    {
+        anyhow::bail!("Persisted Bitcoin active tip disagrees with validated headers");
+    }
+
+    let mut common_height = None;
+    if let Some(tip) = stored_tip {
+        let highest = tip.height.min(verifier.tip_height());
+        for height in (0..=highest).rev() {
+            if store.get_active_hash(&read_txn, height)? == verifier.active_hash_bytes(height) {
+                common_height = Some(height);
+                break;
+            }
+        }
+    }
+    drop(read_txn);
+
+    let mut write_txn = ledger.store.begin_write();
+    if let Some(old_tip) = stored_tip {
+        let delete_from = common_height.map(|height| height + 1).unwrap_or(0);
+        if common_height.is_none() {
+            for height in 0..=old_tip.height {
+                store.delete_active_hash(&mut write_txn, height)?;
+            }
+        } else if delete_from <= old_tip.height {
+            for height in delete_from..=old_tip.height {
+                store.delete_active_hash(&mut write_txn, height)?;
+            }
+        }
+    }
+
+    let insert_from = common_height.map(|height| height + 1).unwrap_or(0);
+    if insert_from <= verifier.tip_height() {
+        for height in insert_from..=verifier.tip_height() {
+            let hash = verifier.active_hash_bytes(height).ok_or_else(|| {
+                anyhow::anyhow!("Validated Bitcoin chain has a missing active height")
+            })?;
+            store.put_active_hash(&mut write_txn, height, &hash)?;
+        }
+    }
+    store.put_active_tip(
+        &mut write_txn,
+        BitcoinActiveTip {
+            height: verifier.tip_height(),
+            block_hash: verifier.tip_hash_bytes(),
+            chain_work: verifier.tip_chainwork(),
+        },
+    )?;
+    write_txn.commit();
+    Ok(verifier)
+}
+
+fn unix_time_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::consensus::{
         AecFact, AecTickerPlugin, BootstrapStaleElections, StaleElectionsStats,
     };
+    use bitcoin::{
+        Amount as BitcoinAmount, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut, Witness,
+        absolute, block, consensus::encode::serialize, pow::CompactTarget, transaction,
+    };
+    use fastcoin_bitcoin_spv::{
+        BitcoinEvidence, BitcoinNetwork, BitcoinTransaction, MerkleProof, SATOSHI_RAW,
+        encode_candidate, genesis_hash,
+    };
     use rsnano_utils::{stats::StatsSource, ticker::Tickable};
     use std::any::type_name;
+
+    const REGTEST_NOW: u64 = 2_000_000_000;
+    const CLAIM_SATOSHIS: u64 = 1234;
+
+    #[test]
+    fn bitcoin_claim_without_cached_evidence_returns_before_wallet_submission() {
+        let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
+        let args = NodeArgs {
+            config: NodeConfig::new(None, &network_params, 2),
+            network_params,
+            bitcoin_spv_config: Some(BitcoinSpvConfig::for_fastcoin_profile(
+                fastcoin_bitcoin_spv::FastcoinProfile::Test,
+            )),
+            ..NodeArgs::create_test_instance()
+        };
+        let node = Node::new(args, true, NodeIdKeyFile::new_null());
+        let account = PrivateKey::from(8103).account();
+
+        let error = match node.submit_bitcoin_claim(
+            rsnano_types::WalletId::from(1),
+            account,
+            Txid::from_byte_array([9; 32]),
+            true,
+        ) {
+            Ok(_) => panic!("claim without cached evidence must not reach wallet submission"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("claim evidence is not cached"));
+    }
+
+    #[test]
+    fn cached_regtest_claim_is_verified_signed_and_recorded_in_ledger() {
+        let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
+        let args = NodeArgs {
+            config: NodeConfig::new(None, &network_params, 2),
+            network_params,
+            bitcoin_spv_config: Some(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+            }),
+            ..NodeArgs::create_test_instance()
+        };
+        let node = Node::new(args, true, NodeIdKeyFile::new_null());
+        let key = PrivateKey::from(8104);
+        let account = key.account();
+        let wallet_id = rsnano_types::WalletId::from(1);
+        node.wallets.create(wallet_id);
+        let account_public_key = node
+            .wallets
+            .insert_adhoc2(&wallet_id, &key.raw_key(), false)
+            .unwrap();
+        assert_eq!(account_public_key, account.into());
+
+        let verifier = node.bitcoin_spv.as_ref().unwrap();
+        let mut script = vec![0x00, 0x20];
+        script.extend_from_slice(account.as_bytes());
+        let transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::from_sat(CLAIM_SATOSHIS),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let mut header = block::Header {
+            version: block::Version::from_consensus(1),
+            prev_blockhash: verifier.genesis_hash(),
+            merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+            time: 1_296_688_603,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        loop {
+            match verifier.accept_typed_header(&header, REGTEST_NOW) {
+                Ok(_) => break,
+                Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                    header.nonce += 1
+                }
+                Err(error) => panic!("unexpected regtest header error: {error}"),
+            }
+        }
+        let evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: MerkleProof {
+                block_height: 1,
+                block_hash: header.block_hash(),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+        let payload = encode_candidate(&evidence).unwrap();
+        let evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+            transaction_id: txid.to_byte_array(),
+        };
+        let mut write_txn = node.ledger.store.begin_write();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(&mut write_txn, evidence_key, &payload)
+            .unwrap();
+        write_txn.commit();
+
+        let root = node.ledger.any().latest_root(&account);
+        let details =
+            rsnano_types::BlockDetails::new(rsnano_types::Epoch::Epoch0, false, true, false);
+        let difficulty = node.network_params.work.threshold(&details);
+        let work = node
+            .work_factory
+            .generate_work(WorkRequest::new(root, difficulty))
+            .expect("local work generation should succeed");
+        node.wallets
+            .work_set(&wallet_id, &account_public_key, work)
+            .unwrap();
+
+        node.block_processor.start(1);
+        let saved = node
+            .submit_bitcoin_claim(wallet_id, account, txid, false)
+            .unwrap()
+            .wait_timeout(Duration::from_secs(5))
+            .expect("wallet receive block should reach ledger");
+        node.block_processor.stop();
+
+        let expected_amount = Amount::raw(u128::from(CLAIM_SATOSHIS) * SATOSHI_RAW);
+        let account_info = node.ledger.any().get_account(&account).unwrap();
+        assert_eq!(account_info.balance, expected_amount);
+        let outpoint = rsnano_store_lmdb::BitcoinOutpointKey {
+            bitcoin_genesis_hash: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+            transaction_id: txid.to_byte_array(),
+            output_index: 0,
+        };
+        let read_txn = node.ledger.store.begin_read();
+        assert_eq!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_claim_for_outpoint(&read_txn, outpoint)
+                .unwrap(),
+            Some(*saved.hash().as_bytes())
+        );
+    }
 
     #[test]
     fn schedule_tickers() {

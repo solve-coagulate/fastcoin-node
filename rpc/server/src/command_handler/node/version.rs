@@ -17,7 +17,7 @@ impl RpcCommandHandler {
                 .current_network
                 .as_str()
                 .to_owned(),
-            network_identifier: self.node.network_params.ledger.genesis_block.hash(),
+            network_identifier: self.node.network_params.network_identifier(),
             build_info: rsnano_build_info(),
         }
     }

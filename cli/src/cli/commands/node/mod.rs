@@ -35,7 +35,7 @@ impl NodeCommand {
         match &self.subcommand {
             Some(NodeSubcommands::Run(args)) => args.run_daemon(global_args)?,
             Some(NodeSubcommands::Initialize) => initialize(global_args)?,
-            Some(NodeSubcommands::GenerateConfig(args)) => args.generate_config()?,
+            Some(NodeSubcommands::GenerateConfig(args)) => args.generate_config(global_args)?,
             Some(NodeSubcommands::Version) => print_version(),
             None => NodeCommand::command().print_long_help()?,
         }

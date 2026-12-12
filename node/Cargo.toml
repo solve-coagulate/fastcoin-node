@@ -23,6 +23,8 @@ ledger_snapshots = [
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+bitcoin = { version = "0.32", default-features = false, features = ["serde", "std"] }
+fastcoin_bitcoin_spv = { path = "../bitcoin_spv" }
 rsnano_types = { path = "../types" }
 rsnano_work = { path = "../work" }
 rsnano_utils = { path = "../utils" }

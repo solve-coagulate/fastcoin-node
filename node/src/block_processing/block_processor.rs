@@ -7,6 +7,7 @@ use std::{
 
 use tracing::warn;
 
+use fastcoin_bitcoin_spv::BitcoinSpvVerifier;
 use rsnano_ledger::Ledger;
 use rsnano_nullable_clock::{SteadyClock, Timestamp};
 use rsnano_utils::stats::{StatsCollection, StatsSource};
@@ -15,6 +16,7 @@ use super::{
     BlockProcessorQueue, UncheckedBlockReenqueuer, UncheckedMap,
     block_batch_processor::BlockBatchProcessorStats,
 };
+use crate::bitcoin_provider_sync::BitcoinProviderSync;
 use crate::block_processing::{
     BlockContext, block_batch_processor::BlockBatchProcessor, process_throttler::ProcessThrottler,
 };
@@ -27,6 +29,8 @@ pub struct BlockProcessor {
     process_stats: Arc<BlockBatchProcessorStats>,
     unchecked_reenqueuer: UncheckedBlockReenqueuer,
     clock: Arc<SteadyClock>,
+    bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
+    bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
     throttler: Arc<ProcessThrottler>,
 }
 
@@ -37,12 +41,16 @@ impl BlockProcessor {
         unchecked: Arc<Mutex<UncheckedMap>>,
         unchecked_reenqueuer: UncheckedBlockReenqueuer,
         clock: Arc<SteadyClock>,
+        bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
+        bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
     ) -> Self {
         Self {
             process_queue,
             ledger,
             unchecked,
             unchecked_reenqueuer,
+            bitcoin_spv,
+            bitcoin_provider_sync,
             process_stats: Arc::new(BlockBatchProcessorStats::default()),
             threads: Mutex::new(Vec::new()),
             clock,
@@ -87,6 +95,8 @@ impl BlockProcessor {
             stats: self.process_stats.clone(),
             unchecked_reenqueuer: self.unchecked_reenqueuer.clone(),
             clock: self.clock.clone(),
+            bitcoin_spv: self.bitcoin_spv.clone(),
+            bitcoin_provider_sync: self.bitcoin_provider_sync.clone(),
         }
     }
 

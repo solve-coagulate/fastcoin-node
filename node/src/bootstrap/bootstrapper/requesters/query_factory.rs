@@ -72,6 +72,7 @@ impl QueryFactory {
                 self.bootstrap_queue.remove_dependency_request(&spec.hash)
             }
             AscPullReqType::Frontiers(_) => {}
+            AscPullReqType::BlocksRandom(_) | AscPullReqType::BitcoinHeaders(_) => {}
         }
     }
 

@@ -25,7 +25,9 @@ use crate::{
     channel_stats::ChannelStats,
     network_stats::NetworkStats,
     peer_exclusion::PeerExclusion,
-    utils::{is_ipv4_mapped, map_address_to_subnetwork, reserved_address},
+    utils::{
+        ipv4_address_or_ipv6_subnet, is_ipv4_mapped, map_address_to_subnetwork, reserved_address,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +59,10 @@ pub struct NetworkConfig {
 
 impl NetworkConfig {
     pub fn default_for(network: NetworkType) -> Self {
-        let is_dev = network == NetworkType::NanoDevNetwork;
+        let is_dev = matches!(
+            network,
+            NetworkType::NanoDevNetwork | NetworkType::FastcoinDevNetwork
+        );
         Self {
             peer_reachout: if is_dev {
                 Duration::from_millis(10)
@@ -69,11 +74,15 @@ impl NetworkConfig {
             max_outbound_connections: if is_dev { 128 } else { 2048 },
             allow_local_peers: true,
             max_peers_per_ip: match network {
-                NetworkType::NanoDevNetwork | NetworkType::NanoBetaNetwork => 256,
+                NetworkType::NanoDevNetwork
+                | NetworkType::NanoBetaNetwork
+                | NetworkType::FastcoinDevNetwork => 256,
                 _ => 4,
             },
             max_peers_per_subnetwork: match network {
-                NetworkType::NanoDevNetwork | NetworkType::NanoBetaNetwork => 256,
+                NetworkType::NanoDevNetwork
+                | NetworkType::NanoBetaNetwork
+                | NetworkType::FastcoinDevNetwork => 256,
                 _ => 16,
             },
             max_attempts_per_ip: if is_dev { 128 } else { 1 },
@@ -82,6 +91,9 @@ impl NetworkConfig {
                 NetworkType::NanoDevNetwork => 44000,
                 NetworkType::NanoBetaNetwork => 54000,
                 NetworkType::NanoTestNetwork => 17076,
+                NetworkType::FastcoinDevNetwork => 44100,
+                NetworkType::FastcoinTestNetwork => 28075,
+                NetworkType::FastcoinLiveNetwork => 18075,
                 _ => 7075,
             },
             limiter: BandwidthLimiterConfig::default(),
@@ -519,7 +531,13 @@ impl Network {
     }
 
     fn max_ip_connections(&self, endpoint: &SocketAddrV6) -> bool {
-        let count = self.count_by_ip(endpoint.ip()) + self.attempts.count_by_address(endpoint.ip());
+        let address = ipv4_address_or_ipv6_subnet(endpoint.ip());
+        let current_attempt = usize::from(self.attempts.contains(endpoint));
+        let count = self.count_by_ip(&address)
+            + self
+                .attempts
+                .count_by_address(&address)
+                .saturating_sub(current_attempt);
         count >= self.config.max_peers_per_ip as usize
     }
 
@@ -530,8 +548,12 @@ impl Network {
         }
 
         let subnet = map_address_to_subnetwork(peer.ip());
-        let subnet_count =
-            self.count_by_subnet(&subnet) + self.attempts.count_by_subnetwork(&subnet);
+        let current_attempt = usize::from(self.attempts.contains(peer));
+        let subnet_count = self.count_by_subnet(&subnet)
+            + self
+                .attempts
+                .count_by_subnetwork(&subnet)
+                .saturating_sub(current_attempt);
 
         subnet_count >= self.config.max_peers_per_subnetwork as usize
     }
@@ -774,6 +796,31 @@ mod tests {
 
     use super::*;
     use crate::{NULL_ENDPOINT, TEST_ENDPOINT_1, TEST_ENDPOINT_2, TEST_ENDPOINT_3};
+
+    #[test]
+    fn one_peer_per_ip_allows_the_attempt_being_validated() {
+        let mut config = NetworkConfig::default_for(NetworkType::FastcoinTestNetwork);
+        config.max_peers_per_ip = 1;
+        let mut network = Network::new(config);
+        let now = Timestamp::new_test_instance();
+
+        network.add_outbound_attempt(TEST_ENDPOINT_2, now).unwrap();
+        network
+            .add(
+                TEST_ENDPOINT_1,
+                TEST_ENDPOINT_2,
+                ChannelDirection::Outbound,
+                now,
+            )
+            .unwrap();
+
+        let another_port_same_ip =
+            SocketAddrV6::new(*TEST_ENDPOINT_2.ip(), TEST_ENDPOINT_2.port() + 1, 0, 0);
+        assert!(matches!(
+            network.add_outbound_attempt(another_port_same_ip, now),
+            Err(NetworkError::MaxConnectionsPerIp)
+        ));
+    }
 
     #[test]
     fn newly_added_channel_is_not_an_established_channel() {

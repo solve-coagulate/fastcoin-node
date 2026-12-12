@@ -183,16 +183,18 @@ impl NanoDataReceiver {
                         .process_handshake(payload, self.channel.peer_addr())
                     {
                         Ok((their_node_id, response)) => match their_node_id {
-                            Some(node_id) => (HandshakeStatus::Completed(node_id), response),
+                            Some(node_id) => {
+                                let capabilities = payload
+                                    .response
+                                    .as_ref()
+                                    .and_then(|r| r.v3.as_ref())
+                                    .map_or(0, |v3| v3.capabilities);
+                                self.channel.set_remote_capabilities(capabilities);
+                                (HandshakeStatus::Completed(node_id), response)
+                            }
                             None => (HandshakeStatus::Handshake, response),
                         },
                         Err(e) => {
-                            if matches!(e, crate::HandshakeError::OwnNodeId) {
-                                warn!(
-                                    "This node tried to connect to itself. Closing channel ({})",
-                                    self.channel.peer_addr()
-                                );
-                            }
                             debug!(
                                 peer = %self.channel.peer_addr(),
                                 error = ?e,

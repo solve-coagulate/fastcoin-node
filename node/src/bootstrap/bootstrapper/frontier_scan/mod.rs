@@ -160,6 +160,9 @@ impl FrontierScan {
             self.workers.execute(move || {
                 let any = ledger.any();
                 let mut worker = FrontierWorker::new(&any, &stats, &stats2, &bootstrap_queue);
+                worker.set_allow_unknown_accounts(
+                    !ledger.constants.has_ledger_genesis && ledger.block_count() == 0,
+                );
                 worker.process(frontiers);
             });
         }

@@ -1,5 +1,9 @@
 use std::time::Duration;
 
+/// Fastcoin protocol version that gates the new Bitcoin SPV messages.
+pub const FASTCOIN_SPV_PROTOCOL_VERSION: u8 = 0x16;
+const FASTCOIN_BASE_PROTOCOL_VERSION: u8 = 0x14;
+
 use rsnano_types::{
     NetworkType, ProtocolInfo,
     currency_constants::{DEFAULT_PORT_NODE, DEFAULT_PORT_RPC, DEFAULT_PORT_WEBSOCKET},
@@ -52,6 +56,9 @@ impl NetworkConstants {
             NetworkType::NanoBetaNetwork => Self::beta(work),
             NetworkType::NanoLiveNetwork | NetworkType::Invalid => Self::live(work),
             NetworkType::NanoTestNetwork => Self::test(work),
+            NetworkType::FastcoinDevNetwork => Self::fastcoin_dev(work),
+            NetworkType::FastcoinTestNetwork => Self::fastcoin_test(work),
+            NetworkType::FastcoinLiveNetwork => Self::fastcoin_live(work),
         }
     }
 
@@ -145,8 +152,59 @@ impl NetworkConstants {
         }
     }
 
+    fn fastcoin_dev(work: WorkThresholds) -> Self {
+        Self {
+            current_network: NetworkType::FastcoinDevNetwork,
+            protocol_version: FASTCOIN_SPV_PROTOCOL_VERSION,
+            protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            bootstrap_protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            default_node_port: 44100,
+            default_rpc_port: 45100,
+            default_websocket_port: 47100,
+            aec_loop_interval: Duration::from_millis(20),
+            keepalive_period: Duration::from_secs(1),
+            max_peers_per_ip: 256,
+            max_peers_per_subnetwork: 256,
+            telemetry_cache_cutoff_ms: 2000,
+            telemetry_request_interval_ms: 500,
+            telemetry_broadcast_interval_ms: 500,
+            rep_crawler_normal_interval: Duration::from_millis(500),
+            rep_crawler_warmup_interval: Duration::from_millis(500),
+            ..Self::live(work)
+        }
+    }
+
+    fn fastcoin_test(work: WorkThresholds) -> Self {
+        Self {
+            current_network: NetworkType::FastcoinTestNetwork,
+            protocol_version: FASTCOIN_SPV_PROTOCOL_VERSION,
+            protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            bootstrap_protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            default_node_port: 28075,
+            default_rpc_port: 28076,
+            default_websocket_port: 28078,
+            ..Self::live(work)
+        }
+    }
+
+    fn fastcoin_live(work: WorkThresholds) -> Self {
+        Self {
+            current_network: NetworkType::FastcoinLiveNetwork,
+            protocol_version: FASTCOIN_SPV_PROTOCOL_VERSION,
+            protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            bootstrap_protocol_version_min: FASTCOIN_BASE_PROTOCOL_VERSION,
+            default_node_port: 18075,
+            default_rpc_port: 18076,
+            default_websocket_port: 18078,
+            ..Self::live(work)
+        }
+    }
+
     pub fn is_live_network(&self) -> bool {
-        self.current_network == NetworkType::NanoLiveNetwork
+        matches!(
+            self.current_network,
+            NetworkType::NanoLiveNetwork | NetworkType::FastcoinLiveNetwork
+        )
     }
 
     pub fn is_beta_network(&self) -> bool {
@@ -154,11 +212,26 @@ impl NetworkConstants {
     }
 
     pub fn is_dev_network(&self) -> bool {
-        self.current_network == NetworkType::NanoDevNetwork
+        matches!(
+            self.current_network,
+            NetworkType::NanoDevNetwork | NetworkType::FastcoinDevNetwork
+        )
     }
 
     pub fn is_test_network(&self) -> bool {
-        self.current_network == NetworkType::NanoTestNetwork
+        matches!(
+            self.current_network,
+            NetworkType::NanoTestNetwork | NetworkType::FastcoinTestNetwork
+        )
+    }
+
+    pub fn is_fastcoin_network(&self) -> bool {
+        matches!(
+            self.current_network,
+            NetworkType::FastcoinDevNetwork
+                | NetworkType::FastcoinTestNetwork
+                | NetworkType::FastcoinLiveNetwork
+        )
     }
 
     pub fn get_current_network_as_string(&self) -> &str {
@@ -167,6 +240,9 @@ impl NetworkConstants {
             NetworkType::NanoBetaNetwork => "beta",
             NetworkType::NanoLiveNetwork => "live",
             NetworkType::NanoTestNetwork => "test",
+            NetworkType::FastcoinDevNetwork => "fastcoin-dev",
+            NetworkType::FastcoinTestNetwork => "fastcoin-test",
+            NetworkType::FastcoinLiveNetwork => "fastcoin",
             NetworkType::Invalid => panic!("invalid network"),
         }
     }
@@ -189,6 +265,18 @@ impl NetworkConstants {
             NetworkType::NanoTestNetwork => Self::new(
                 WorkThresholds::publish_test().clone(),
                 NetworkType::NanoTestNetwork,
+            ),
+            NetworkType::FastcoinDevNetwork => Self::new(
+                WorkThresholds::publish_dev().clone(),
+                NetworkType::FastcoinDevNetwork,
+            ),
+            NetworkType::FastcoinTestNetwork => Self::new(
+                WorkThresholds::publish_dev().clone(),
+                NetworkType::FastcoinTestNetwork,
+            ),
+            NetworkType::FastcoinLiveNetwork => Self::new(
+                WorkThresholds::default_for(NetworkType::FastcoinLiveNetwork),
+                NetworkType::FastcoinLiveNetwork,
             ),
         }
     }

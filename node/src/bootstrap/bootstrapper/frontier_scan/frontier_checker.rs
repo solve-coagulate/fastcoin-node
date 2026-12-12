@@ -9,6 +9,8 @@ use super::{
 pub(crate) enum FrontierCheckResult {
     /// Account doesn't exist in the ledger and has no pending blocks, can't be prioritized right now
     UnknownAccount,
+    /// Account is unknown locally but should be bootstrapped from an empty ledger
+    NewAccount,
     /// Account exists and frontier is up-to-date
     UpToDate,
     /// Account exists but is outdated
@@ -22,6 +24,7 @@ pub(crate) struct FrontierChecker<'a> {
     any: &'a OwningAnySet<'a>,
     account_crawler: DatabaseCrawler<'a, AccountCrawlSource<'a>>,
     pending_crawler: DatabaseCrawler<'a, PendingCrawlSource<'a>>,
+    allow_unknown_accounts: bool,
 }
 
 impl<'a> FrontierChecker<'a> {
@@ -30,7 +33,12 @@ impl<'a> FrontierChecker<'a> {
             any,
             account_crawler: DatabaseCrawler::new(AccountCrawlSource::new(any)),
             pending_crawler: DatabaseCrawler::new(PendingCrawlSource::new(any)),
+            allow_unknown_accounts: false,
         }
+    }
+
+    pub(crate) fn set_allow_unknown_accounts(&mut self, allow: bool) {
+        self.allow_unknown_accounts = allow;
     }
 
     pub fn get_outdated_accounts(&mut self, frontiers: &[Frontier]) -> OutdatedAccounts {
@@ -40,6 +48,7 @@ impl<'a> FrontierChecker<'a> {
 
         let mut outdated = 0;
         let mut pending = 0;
+        let mut new_accounts = 0;
         let mut accounts = Vec::new();
         self.initialize(frontiers[0].account);
 
@@ -53,6 +62,10 @@ impl<'a> FrontierChecker<'a> {
                     pending += 1;
                     accounts.push(frontier.account);
                 }
+                FrontierCheckResult::NewAccount => {
+                    new_accounts += 1;
+                    accounts.push(frontier.account);
+                }
                 FrontierCheckResult::UnknownAccount | FrontierCheckResult::UpToDate => {}
             }
         }
@@ -61,6 +74,7 @@ impl<'a> FrontierChecker<'a> {
             accounts,
             outdated,
             pending,
+            new_accounts,
             frontiers_received: frontiers.len(),
         }
     }
@@ -86,7 +100,11 @@ impl<'a> FrontierChecker<'a> {
             return FrontierCheckResult::Pending;
         }
 
-        FrontierCheckResult::UnknownAccount
+        if self.allow_unknown_accounts {
+            FrontierCheckResult::NewAccount
+        } else {
+            FrontierCheckResult::UnknownAccount
+        }
     }
 
     fn initialize(&mut self, start: Account) {
@@ -121,9 +139,25 @@ mod tests {
                 accounts: Vec::new(),
                 outdated: 0,
                 pending: 0,
+                new_accounts: 0,
                 frontiers_received: 1,
             },
         );
+    }
+
+    #[test]
+    fn unknown_account_is_selected_for_empty_fastcoin_bootstrap() {
+        let ledger = build_ledger(LedgerSpec::default());
+        let any = ledger.any();
+        let mut checker = FrontierChecker::new(&any);
+        checker.set_allow_unknown_accounts(true);
+        let account = Account::from(7);
+
+        let result = checker.get_outdated_accounts(&[Frontier::new(account, BlockHash::from(9))]);
+
+        assert_eq!(result.accounts, [account]);
+        assert_eq!(result.new_accounts, 1);
+        assert_eq!(result.outdated, 0);
     }
 
     #[test]
@@ -138,6 +172,7 @@ mod tests {
             accounts: vec![account],
             outdated: 1,
             pending: 0,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &frontiers, expected);
@@ -154,6 +189,7 @@ mod tests {
             accounts: Vec::new(),
             outdated: 0,
             pending: 0,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &[frontier], expected);
@@ -171,6 +207,7 @@ mod tests {
             accounts: vec![account],
             outdated: 0,
             pending: 1,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &frontiers, expected);
@@ -192,6 +229,7 @@ mod tests {
             accounts: Vec::new(),
             outdated: 0,
             pending: 0,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &frontiers, expected);
@@ -208,6 +246,7 @@ mod tests {
             accounts: Vec::new(),
             outdated: 0,
             pending: 0,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &frontiers, expected);
@@ -224,6 +263,7 @@ mod tests {
             accounts: Vec::new(),
             outdated: 0,
             pending: 0,
+            new_accounts: 0,
             frontiers_received: 1,
         };
         assert_frontier_check(ledger, &frontiers, expected);

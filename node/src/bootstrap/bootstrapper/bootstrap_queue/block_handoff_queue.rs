@@ -26,6 +26,15 @@ pub(super) struct BlockHandoffQueue {
 }
 
 impl BlockHandoffQueue {
+    pub fn processing_waits_for(&self, dependency: &BlockHash) -> bool {
+        self.processing.iter().any(|(_, account)| {
+            self.block_cache
+                .get(account)
+                .and_then(|blocks| blocks.front())
+                .is_some_and(|block| block.source_or_link() == *dependency)
+        })
+    }
+
     /// Stores downloaded blocks and marks the account as ready to process.
     pub fn enqueue(&mut self, account: Account, blocks: VecDeque<Block>) {
         debug_assert!(!self.block_cache.contains_key(&account));

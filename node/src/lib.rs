@@ -5,6 +5,7 @@ extern crate anyhow;
 extern crate core;
 
 mod aec_fact_processor;
+mod bitcoin_provider_sync;
 pub mod block_processing;
 pub mod block_rate_calculator;
 pub mod bootstrap;

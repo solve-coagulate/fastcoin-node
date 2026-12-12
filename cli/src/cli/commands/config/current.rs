@@ -9,7 +9,6 @@ use rsnano_node::config::{
     get_rpc_toml_config_path,
 };
 use rsnano_rpc_server::{RpcServerConfig, RpcServerToml};
-use rsnano_types::NetworkType;
 use rsnano_utils::get_cpu_count;
 
 #[derive(Parser, PartialEq, Debug)]
@@ -28,7 +27,7 @@ pub(crate) struct CurrentArgs {
 impl CurrentArgs {
     pub(crate) fn current(&self, global_args: GlobalArgs) -> anyhow::Result<()> {
         let path = global_args.data_path.clone();
-        let network = NetworkType::NanoBetaNetwork;
+        let network = global_args.network;
         let network_params = NetworkParams::new(network);
         let parallelism = get_cpu_count();
 
@@ -56,7 +55,8 @@ impl CurrentArgs {
 
                 let current_rpc_toml: RpcServerToml = from_str(&rpc_toml_str)?;
 
-                let mut default_rpc_config = RpcServerConfig::new(&NetworkConstants::for_beta());
+                let mut default_rpc_config =
+                    RpcServerConfig::new(&NetworkConstants::for_network(network));
 
                 default_rpc_config.merge_toml(&current_rpc_toml);
 
