@@ -1,7 +1,10 @@
 use async_trait::async_trait;
 use bitcoin::{BlockHash, ScriptBuf, Txid, consensus::serialize, hashes::Hash, hex::FromHex};
 use electrum_client::{Batch, Client, ConfigBuilder, ElectrumApi, GetMerkleRes, Param};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -375,11 +378,15 @@ impl BitcoinEvidenceProvider for ElectrumProvider {
 /// still untrusted and must pass the local header and claim verifiers.
 pub struct FailoverBitcoinProvider {
     providers: Vec<Arc<dyn BitcoinEvidenceProvider>>,
+    preferred_provider: AtomicUsize,
 }
 
 impl FailoverBitcoinProvider {
     pub fn new(providers: Vec<Arc<dyn BitcoinEvidenceProvider>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            preferred_provider: AtomicUsize::new(0),
+        }
     }
 }
 
@@ -435,10 +442,19 @@ impl BitcoinEvidenceProvider for FailoverBitcoinProvider {
         start_height: u32,
         count: u32,
     ) -> Result<Vec<[u8; 80]>, BitcoinProviderError> {
+        if self.providers.is_empty() {
+            return Err(BitcoinProviderError::NoEndpoints);
+        }
+        let preferred = self.preferred_provider.load(Ordering::Relaxed) % self.providers.len();
         let mut last_error = None;
-        for provider in &self.providers {
+        for offset in 0..self.providers.len() {
+            let index = (preferred + offset) % self.providers.len();
+            let provider = &self.providers[index];
             match provider.fetch_headers(network, start_height, count).await {
-                Ok(header) => return Ok(header),
+                Ok(header) => {
+                    self.preferred_provider.store(index, Ordering::Relaxed);
+                    return Ok(header);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -458,10 +474,15 @@ mod electrum_mock_tests {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread::{self, JoinHandle},
         time::Duration,
     };
 
+    use async_trait::async_trait;
     use bitcoin::{
         Amount, BlockHash, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut,
         Txid, Witness, absolute, block, consensus::encode::serialize, hashes::Hash,
@@ -469,8 +490,78 @@ mod electrum_mock_tests {
     };
     use serde_json::{Value, json};
 
-    use super::{BitcoinEvidenceProvider, BitcoinNetwork, BitcoinProviderError, ElectrumProvider};
+    use super::{
+        BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork, BitcoinProviderError,
+        ElectrumProvider, FailoverBitcoinProvider,
+    };
     use crate::genesis_hash;
+
+    struct CountingHeaderProvider {
+        calls: AtomicUsize,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl BitcoinEvidenceProvider for CountingHeaderProvider {
+        async fn fetch_evidence(
+            &self,
+            _network: BitcoinNetwork,
+            _txid: bitcoin::Txid,
+            _account_public_key: [u8; 32],
+        ) -> Result<BitcoinEvidence, BitcoinProviderError> {
+            Err(BitcoinProviderError::Unavailable(
+                "evidence is unused by failover preference test".to_owned(),
+            ))
+        }
+
+        async fn fetch_headers(
+            &self,
+            _network: BitcoinNetwork,
+            _start_height: u32,
+            _count: u32,
+        ) -> Result<Vec<[u8; 80]>, BitcoinProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                Err(BitcoinProviderError::Unavailable(
+                    "header endpoint is unavailable".to_owned(),
+                ))
+            } else {
+                Ok(vec![[0; 80]])
+            }
+        }
+    }
+
+    #[test]
+    fn header_failover_remembers_the_last_successful_endpoint() {
+        let unavailable = Arc::new(CountingHeaderProvider {
+            calls: AtomicUsize::new(0),
+            fail: true,
+        });
+        let available = Arc::new(CountingHeaderProvider {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let providers: Vec<Arc<dyn BitcoinEvidenceProvider>> =
+            vec![unavailable.clone(), available.clone()];
+        let failover = FailoverBitcoinProvider::new(providers);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            failover
+                .fetch_headers(BitcoinNetwork::Regtest, 1, 1)
+                .await
+                .unwrap();
+            failover
+                .fetch_headers(BitcoinNetwork::Regtest, 2, 1)
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(unavailable.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(available.calls.load(Ordering::SeqCst), 2);
+    }
 
     enum MockData {
         Headers(Vec<u8>),
