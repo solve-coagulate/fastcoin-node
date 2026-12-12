@@ -11,11 +11,13 @@
 
 namespace
 {
-std::vector<uint8_t> key (nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid)
+std::vector<uint8_t> key (nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, uint8_t purpose)
 {
 	std::vector<uint8_t> result;
-	result.reserve (genesis.size () + txid.size ());
+	result.reserve (genesis.size () + txid.size () + (purpose == 0 ? 0 : 1));
 	result.insert (result.end (), genesis.begin (), genesis.end ());
+	if (purpose != 0)
+		result.push_back (purpose);
 	result.insert (result.end (), txid.begin (), txid.end ());
 	return result;
 }
@@ -38,21 +40,37 @@ fastcoin_bitcoin_peer_replay_view::fastcoin_bitcoin_peer_replay_view (nano::stor
 }
 
 bool fastcoin_bitcoin_peer_replay_view::try_record (nano::store::write_transaction const & txn, nano::bitcoin::hash_bytes const & genesis,
-nano::bitcoin::hash_bytes const & txid, uint64_t now, uint64_t suppression_seconds, size_t max_records)
+nano::bitcoin::hash_bytes const & txid, uint64_t now, uint64_t suppression_seconds, size_t max_records, uint8_t purpose)
 {
 	if (max_records == 0)
 		return false;
-	auto const key_bytes = ::key (genesis, txid);
+	auto const key_bytes = ::key (genesis, txid, purpose);
 	auto const db_key = nano::store::db_val{ key_bytes.size (), key_bytes.data () };
 	nano::store::db_val current;
-	auto const status = backend.get (txn, nano::store::table::fastcoin_bitcoin_peer_replays, db_key, current);
+	auto status = backend.get (txn, nano::store::table::fastcoin_bitcoin_peer_replays, db_key, current);
 	if (!backend.not_found (status))
 	{
 		backend.release_assert_success (status);
 		if (decode_expiry (current) >= now)
 			return false;
 	}
-	else if (backend.count (txn, nano::store::table::fastcoin_bitcoin_peer_replays) >= max_records)
+	else if (purpose == 1)
+	{
+		// Migrate the original unscoped candidate-replay key without allowing old entries to renew a lease.
+		auto legacy_key = ::key (genesis, txid, 0);
+		status = backend.get (txn, nano::store::table::fastcoin_bitcoin_peer_replays,
+		nano::store::db_val{ legacy_key.size (), legacy_key.data () }, current);
+		if (!backend.not_found (status))
+		{
+			backend.release_assert_success (status);
+			if (decode_expiry (current) >= now)
+				return false;
+			backend.release_assert_success (backend.del (txn, nano::store::table::fastcoin_bitcoin_peer_replays,
+			nano::store::db_val{ legacy_key.size (), legacy_key.data () }));
+		}
+	}
+	if (backend.count (txn, nano::store::table::fastcoin_bitcoin_peer_replays) >= max_records
+	&& backend.not_found (backend.get (txn, nano::store::table::fastcoin_bitcoin_peer_replays, db_key, current)))
 	{
 		std::vector<uint8_t> oldest_key;
 		uint64_t oldest_expiry = std::numeric_limits<uint64_t>::max ();

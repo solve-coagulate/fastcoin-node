@@ -47,6 +47,12 @@ void nano::bootstrap_service::gossip_bitcoin_evidence (nano::store::ledger::fast
 	ctx.gossip_bitcoin_evidence (evidence);
 }
 
+void nano::bootstrap_service::gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const & genesis,
+nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
+{
+	ctx.gossip_bitcoin_spend_alert (genesis, txid, raw_transaction);
+}
+
 void nano::bootstrap_service::reset ()
 {
 	ctx.reset ();

@@ -677,8 +677,41 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 						continue;
 					nano::bitcoin::hash_bytes parsed_txid{};
 					std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
-					if (!nano::fastcoin::parse_bitcoin_transaction (*raw, parsed_txid, outputs) || parsed_txid != txid
-					|| std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return nano::fastcoin::matches_burn_script (output.script, account); }))
+					std::vector<nano::fastcoin::bitcoin_transaction_input> inputs;
+					if (!nano::fastcoin::parse_bitcoin_transaction (*raw, parsed_txid, outputs, &inputs) || parsed_txid != txid)
+						continue;
+					std::vector<nano::fastcoin::bitcoin_op0_spend_match> spend_matches;
+					bool first_spend_observation{};
+					{
+						auto transaction = store.tx_begin_read ();
+						spend_matches = nano::fastcoin::detect_op0_witness_preimages (store, transaction, genesis, inputs);
+					}
+					if (!spend_matches.empty ())
+					{
+						auto transaction = store.tx_begin_write ();
+						first_spend_observation = store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
+						nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 2);
+					}
+					if (first_spend_observation)
+					{
+						nano::link spender_link{};
+						std::reverse_copy (txid.begin (), txid.end (), spender_link.bytes.begin ());
+						for (auto const & match : spend_matches)
+						{
+							nano::link previous_link{};
+							std::reverse_copy (match.previous_txid.begin (), match.previous_txid.end (), previous_link.bytes.begin ());
+							logger.warn (nano::log::type::node, "Potential Fastcoin OP_0 spend: Bitcoin transaction {} reveals a P2WSH script preimage for account {} outpoint {}:{}; script execution and chain inclusion are not checked",
+							spender_link.to_string (), match.account.to_account (), previous_link.to_string (), match.previous_output_index);
+						}
+						std::function<void (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &)> broadcast;
+						{
+							std::lock_guard guard{ mutex };
+							broadcast = spend_alert_broadcast_trigger;
+						}
+						if (broadcast)
+							broadcast (genesis, txid, *raw);
+					}
+					if (std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return nano::fastcoin::matches_burn_script (output.script, account); }))
 						continue;
 					nano::store::ledger::fastcoin_bitcoin_candidate candidate;
 					candidate.bitcoin_genesis = genesis;
@@ -1218,6 +1251,13 @@ void nano::fastcoin::bitcoin_service::set_candidate_broadcast_trigger (std::func
 {
 	std::lock_guard guard{ mutex };
 	candidate_broadcast_trigger = std::move (trigger);
+}
+
+void nano::fastcoin::bitcoin_service::set_spend_alert_broadcast_trigger (
+std::function<void (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &)> trigger)
+{
+	std::lock_guard guard{ mutex };
+	spend_alert_broadcast_trigger = std::move (trigger);
 }
 
 void nano::fastcoin::bitcoin_service::set_evidence_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)> trigger)

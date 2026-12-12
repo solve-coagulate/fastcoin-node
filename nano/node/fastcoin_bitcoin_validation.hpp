@@ -37,6 +37,21 @@ struct bitcoin_transaction_output
 	std::vector<uint8_t> script;
 };
 
+struct bitcoin_transaction_input
+{
+	nano::bitcoin::hash_bytes previous_txid{};
+	uint32_t previous_output_index{};
+	std::vector<uint8_t> script_sig;
+	std::vector<std::vector<uint8_t>> witness;
+};
+
+struct bitcoin_op0_spend_match
+{
+	nano::account account{};
+	nano::bitcoin::hash_bytes previous_txid{};
+	uint32_t previous_output_index{};
+};
+
 /** Validate a candidate header, persist its cumulative work, and update the best-work chain. */
 bitcoin_header_result validate_bitcoin_header (
 nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
@@ -49,7 +64,13 @@ nano::store::ledger::fastcoin_bitcoin_evidence const &, uint32_t required_confir
 
 /** Parse a serialized Bitcoin transaction and return its non-witness txid and outputs. */
 bool parse_bitcoin_transaction (
-std::vector<uint8_t> const &, nano::bitcoin::hash_bytes & txid, std::vector<bitcoin_transaction_output> & outputs);
+std::vector<uint8_t> const &, nano::bitcoin::hash_bytes & txid, std::vector<bitcoin_transaction_output> & outputs,
+std::vector<bitcoin_transaction_input> * inputs = nullptr);
+
+/** Find known OP_0 outputs whose witness reveals a P2WSH script preimage. This does not execute the script. */
+std::vector<bitcoin_op0_spend_match> detect_op0_witness_preimages (
+nano::store::ledger_store &, nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis,
+std::vector<bitcoin_transaction_input> const & inputs);
 
 /** Match a Fastcoin account's exact OP_0 or OP_RETURN burn script. */
 bool matches_burn_script (std::vector<uint8_t> const &, nano::account const &);

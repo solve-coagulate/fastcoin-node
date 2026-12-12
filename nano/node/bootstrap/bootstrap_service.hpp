@@ -26,6 +26,7 @@ public:
 	void process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
 	void gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
 	void gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
+	void gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
 
 	/**
 	 * Clears priority and blocking accounts state

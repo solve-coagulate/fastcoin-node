@@ -45,6 +45,7 @@ constexpr std::size_t max_queued_peer_evidence_requests = 256;
 constexpr uint8_t bitcoin_gossip_version = 1;
 constexpr uint8_t bitcoin_gossip_candidate = 1;
 constexpr uint8_t bitcoin_gossip_proof = 2;
+constexpr uint8_t bitcoin_gossip_spend_alert = 3;
 constexpr std::size_t bitcoin_gossip_header_size = 1 + 1 + 32 + 32 + 32 + 4 + 4;
 constexpr std::size_t bitcoin_gossip_chunk_size = nano::messages::asc_pull_ack::blocks_random_evidence_payload::max_evidence_record_size - bitcoin_gossip_header_size;
 constexpr std::size_t max_gossip_transfers = 64;
@@ -81,7 +82,7 @@ std::optional<bitcoin_gossip_chunk> decode_gossip_chunk (std::vector<uint8_t> co
 		nano::read (stream, result.block_hash);
 		nano::read_big_endian (stream, result.total_size);
 		nano::read_big_endian (stream, result.offset);
-		if (version != bitcoin_gossip_version || (result.kind != bitcoin_gossip_candidate && result.kind != bitcoin_gossip_proof)
+		if (version != bitcoin_gossip_version || (result.kind != bitcoin_gossip_candidate && result.kind != bitcoin_gossip_proof && result.kind != bitcoin_gossip_spend_alert)
 		|| result.total_size == 0 || result.total_size > nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size + 2048
 		|| result.offset > result.total_size || record.size () - bitcoin_gossip_header_size > result.total_size - result.offset)
 			return std::nullopt;
@@ -240,6 +241,12 @@ void topo_strategy::gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evide
 	send_gossip_record (bitcoin_gossip_proof, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash, body);
 }
 
+void topo_strategy::gossip_spend_alert (nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
+{
+	if (genesis == ctx.bitcoin_genesis && !raw_transaction.empty ())
+		send_gossip_record (bitcoin_gossip_spend_alert, genesis, txid, {}, raw_transaction);
+}
+
 bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & payload, std::shared_ptr<nano::transport::channel> const & source)
 {
 	if (!source || !payload.blocks.empty () || payload.evidence_records.empty () || payload.evidence_records.size () > nano::messages::asc_pull_ack::blocks_random_evidence_payload::max_evidence_records)
@@ -362,7 +369,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 				relevant_accounts.push_back (*account);
 			}
 			if (!relevant_accounts.empty () && ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
-			nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds))
+			nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 1))
 			{
 				for (auto const & account : relevant_accounts)
 				{
@@ -384,6 +391,38 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		if (inserted)
 			send_gossip_record (bitcoin_gossip_candidate, genesis, txid, {}, body, source);
 		return inserted;
+	}
+	if (kind == bitcoin_gossip_spend_alert)
+	{
+		if (block_hash != nano::bitcoin::hash_bytes{})
+			return false;
+		nano::bitcoin::hash_bytes parsed_txid{};
+		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+		std::vector<nano::fastcoin::bitcoin_transaction_input> inputs;
+		if (!nano::fastcoin::parse_bitcoin_transaction (body, parsed_txid, outputs, &inputs) || parsed_txid != txid)
+			return false;
+		std::vector<nano::fastcoin::bitcoin_op0_spend_match> matches;
+		{
+			auto transaction = ctx.ledger.store.tx_begin_read ();
+			matches = nano::fastcoin::detect_op0_witness_preimages (ctx.ledger.store, transaction, genesis, inputs);
+		}
+		if (matches.empty ())
+			return false;
+		auto transaction = ctx.ledger.store.tx_begin_write ();
+		if (!ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
+		nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 2))
+			return false;
+		nano::link spender_link{};
+		std::reverse_copy (txid.begin (), txid.end (), spender_link.bytes.begin ());
+		for (auto const & match : matches)
+		{
+			nano::link previous_link{};
+			std::reverse_copy (match.previous_txid.begin (), match.previous_txid.end (), previous_link.bytes.begin ());
+			ctx.logger.warn (nano::log::type::node, "Potential Fastcoin OP_0 spend: Bitcoin transaction {} reveals a P2WSH script preimage for account {} outpoint {}:{}; script execution and chain inclusion are not checked",
+			spender_link.to_string (), match.account.to_account (), previous_link.to_string (), match.previous_output_index);
+		}
+		send_gossip_record (bitcoin_gossip_spend_alert, genesis, txid, {}, body, source);
+		return true;
 	}
 	if (kind != bitcoin_gossip_proof)
 		return false;

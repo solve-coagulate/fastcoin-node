@@ -27,6 +27,7 @@
 
 #include <boost/asio.hpp>
 #include <boost/property_tree/json_parser.hpp>
+#include <cryptopp/sha.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -92,12 +93,12 @@ std::vector<uint8_t> make_burn_transaction (nano::account const & account, uint6
 }
 
 nano::messages::asc_pull_ack::blocks_random_evidence_payload candidate_gossip_chunk (
-nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw, uint32_t offset, uint32_t length)
+nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw, uint32_t offset, uint32_t length, uint8_t kind = 1)
 {
 	std::vector<uint8_t> record;
 	nano::vectorstream stream{ record };
 	nano::write (stream, uint8_t{ 1 }); // Gossip envelope version
-	nano::write (stream, uint8_t{ 1 }); // Raw candidate
+	nano::write (stream, kind);
 	nano::write (stream, genesis);
 	nano::write (stream, txid);
 	nano::write (stream, nano::bitcoin::hash_bytes{}); // No inclusion block for a raw candidate
@@ -109,6 +110,22 @@ nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txi
 	nano::messages::asc_pull_ack::blocks_random_evidence_payload result;
 	result.evidence_records.push_back (std::move (record));
 	return result;
+}
+
+std::vector<uint8_t> make_witness_spend (nano::bitcoin::hash_bytes const & parent_txid, uint32_t output_index, std::vector<uint8_t> const & witness_script)
+{
+	std::vector<uint8_t> raw{ 2, 0, 0, 0, 0, 1, 1 };
+	raw.insert (raw.end (), parent_txid.begin (), parent_txid.end ());
+	for (size_t i = 0; i < 4; ++i)
+		raw.push_back (static_cast<uint8_t> (output_index >> (i * 8)));
+	raw.insert (raw.end (), { 0, 0xff, 0xff, 0xff, 0xff }); // empty scriptSig, final sequence
+	raw.push_back (1); // one zero-value OP_RETURN output
+	write_le64 (raw, 0);
+	raw.insert (raw.end (), { 1, 0x6a });
+	raw.insert (raw.end (), { 1, static_cast<uint8_t> (witness_script.size ()) });
+	raw.insert (raw.end (), witness_script.begin (), witness_script.end ());
+	raw.insert (raw.end (), { 0, 0, 0, 0 });
+	return raw;
 }
 
 nano::messages::asc_pull_ack::blocks_random_evidence_payload evidence_gossip_message (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
@@ -469,6 +486,36 @@ TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed
 		auto const candidate = target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
 		ASSERT_TRUE (candidate);
 		EXPECT_EQ (candidate->raw_transaction, raw);
+	}
+	std::vector<uint8_t> witness_script{ 0x51 };
+	nano::account witness_account;
+	CryptoPP::SHA256{}.CalculateDigest (witness_account.bytes.data (), witness_script.data (), witness_script.size ());
+	{
+		auto transaction = target->store.tx_begin_write ();
+		target->store.account.put (transaction, witness_account, nano::account_info{});
+	}
+	auto const parent_raw = make_burn_transaction (witness_account, 42);
+	nano::bitcoin::hash_bytes parent_txid{};
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (parent_raw, parent_txid, outputs));
+	auto parent_payload = candidate_gossip_chunk (genesis, parent_txid, parent_raw, 0, static_cast<uint32_t> (parent_raw.size ()));
+	nano::messages::asc_pull_ack parent_message{ target->network_params.network };
+	parent_message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+	parent_message.payload = std::move (parent_payload);
+	target->bootstrap.process (parent_message, channel);
+	for (auto const & witness : { std::vector<uint8_t>{ 0x52 }, witness_script })
+	{
+		auto const spend_raw = make_witness_spend (parent_txid, 0, witness);
+		nano::bitcoin::hash_bytes spend_txid{};
+		ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (spend_raw, spend_txid, outputs));
+		auto spend_payload = candidate_gossip_chunk (genesis, spend_txid, spend_raw, 0, static_cast<uint32_t> (spend_raw.size ()), 3);
+		nano::messages::asc_pull_ack spend_message{ target->network_params.network };
+		spend_message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+		spend_message.payload = std::move (spend_payload);
+		target->bootstrap.process (spend_message, channel);
+		auto transaction = target->store.tx_begin_write ();
+		auto const first_observation = target->store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, spend_txid,
+		nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 2);
+		EXPECT_EQ (first_observation, witness != witness_script);
 	}
 	// Zero-value OP_RETURN deposits are still relevant candidates.
 	auto op_return_raw = make_burn_transaction (owner.pub, 0);

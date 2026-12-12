@@ -843,6 +843,12 @@ void bootstrap_context::gossip_bitcoin_evidence (nano::store::ledger::fastcoin_b
 	topo_strat.gossip_evidence (evidence);
 }
 
+void bootstrap_context::gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const & genesis,
+nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
+{
+	topo_strat.gossip_spend_alert (genesis, txid, raw_transaction);
+}
+
 bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag)
 {
 	debug_assert (!mutex.try_lock ());

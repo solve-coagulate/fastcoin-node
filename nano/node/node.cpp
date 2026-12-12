@@ -353,6 +353,7 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
 		fastcoin_bitcoin_service_impl->set_candidate_broadcast_trigger ([this] (auto const & candidate) { bootstrap.gossip_bitcoin_candidate (candidate); });
+		fastcoin_bitcoin_service_impl->set_spend_alert_broadcast_trigger ([this] (auto const & genesis, auto const & txid, auto const & raw) { bootstrap.gossip_bitcoin_spend_alert (genesis, txid, raw); });
 		fastcoin_bitcoin_service_impl->set_evidence_broadcast_trigger ([this] (auto const & evidence) {
 			bootstrap.gossip_bitcoin_evidence (evidence);
 			retry_deferred_bitcoin_claims ();

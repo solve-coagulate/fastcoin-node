@@ -174,6 +174,7 @@ TEST (fastcoin_bitcoin_peer_replay, suppresses_replays_until_expiry_and_is_bound
 	{
 		auto tx = store->tx_begin_write ();
 		EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 120, 50, 1));
+		EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 120, 50, 10, 1)); // Legacy candidate replay key
 	}
 	{
 		auto tx = store->tx_begin_write ();
@@ -184,4 +185,15 @@ TEST (fastcoin_bitcoin_peer_replay, suppresses_replays_until_expiry_and_is_bound
 		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 151, 50, 1));
 		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, second.bitcoin_genesis, second.txid, 151, 50, 1));
 	}
+}
+
+TEST (fastcoin_bitcoin_peer_replay, candidate_and_spend_alert_replays_are_scoped_separately)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto evidence = sample_evidence (0x11, 0x22);
+	auto tx = store->tx_begin_write ();
+	EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, evidence.bitcoin_genesis, evidence.txid, 100, 50, 10, 1));
+	EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, evidence.bitcoin_genesis, evidence.txid, 100, 50, 10, 2));
+	EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, evidence.bitcoin_genesis, evidence.txid, 120, 50, 10, 1));
+	EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, evidence.bitcoin_genesis, evidence.txid, 120, 50, 10, 2));
 }

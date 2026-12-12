@@ -6,7 +6,9 @@
 #include <nano/lib/numbers.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger/account.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
+#include <nano/secure/account_info.hpp>
 #include <nano/test_common/make_store.hpp>
 
 #include <gtest/gtest.h>
@@ -380,8 +382,52 @@ TEST (fastcoin_bitcoin_transaction, strips_witness_for_txid_and_rejects_unknown_
 	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (legacy, legacy_txid, outputs));
 	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (witness, witness_txid, outputs));
 	EXPECT_EQ (legacy_txid, witness_txid);
+	std::vector<nano::fastcoin::bitcoin_transaction_input> inputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (witness, witness_txid, outputs, &inputs));
+	ASSERT_EQ (inputs.size (), 1);
+	EXPECT_EQ (inputs.front ().previous_output_index, 0xffffffff);
+	EXPECT_EQ (inputs.front ().witness, (std::vector<std::vector<uint8_t>>{ { 0x42 } }));
 
 	auto invalid_witness = witness;
 	invalid_witness[5] = 2;
 	EXPECT_FALSE (nano::fastcoin::parse_bitcoin_transaction (invalid_witness, witness_txid, outputs));
+}
+
+TEST (fastcoin_bitcoin_transaction, detects_known_op0_witness_script_preimages)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto const witness_script = std::vector<uint8_t>{ 0x51 }; // OP_TRUE; script execution is intentionally outside this alert check.
+	nano::account account;
+	CryptoPP::SHA256{}.CalculateDigest (account.bytes.data (), witness_script.data (), witness_script.size ());
+	auto const raw_parent = make_burn_transaction (account);
+	nano::bitcoin::hash_bytes parent_txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> parent_outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw_parent, parent_txid, parent_outputs));
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	{
+		auto txn = store->tx_begin_write ();
+		store->account.put (txn, account, nano::account_info{});
+		nano::store::ledger::fastcoin_bitcoin_candidate candidate;
+		candidate.bitcoin_genesis = genesis;
+		candidate.account = account;
+		candidate.txid = parent_txid;
+		candidate.raw_transaction = raw_parent;
+		store->fastcoin_bitcoin_candidate.put (txn, candidate, 10);
+	}
+	nano::fastcoin::bitcoin_transaction_input input;
+	input.previous_txid = parent_txid;
+	input.previous_output_index = 0;
+	input.witness = { witness_script };
+	{
+		auto txn = store->tx_begin_read ();
+		auto const matches = nano::fastcoin::detect_op0_witness_preimages (*store, txn, genesis, { input });
+		ASSERT_EQ (matches.size (), 1);
+		EXPECT_EQ (matches.front ().account, account);
+		EXPECT_EQ (matches.front ().previous_output_index, 0);
+	}
+	input.witness.front ()[0] ^= 1;
+	{
+		auto txn = store->tx_begin_read ();
+		EXPECT_TRUE (nano::fastcoin::detect_op0_witness_preimages (*store, txn, genesis, { input }).empty ());
+	}
 }

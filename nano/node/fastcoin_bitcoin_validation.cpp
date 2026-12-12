@@ -5,6 +5,7 @@
 #include <nano/secure/fastcoin_amount.hpp>
 
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger/account.hpp>
 
 #include <boost/multiprecision/cpp_int.hpp>
 #include <cryptopp/sha.h>
@@ -14,8 +15,10 @@
 #include <chrono>
 #include <ctime>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace
 {
@@ -250,6 +253,56 @@ bool matches_burn_script (std::vector<uint8_t> const & script, nano::account con
 	&& std::equal (account.bytes.begin (), account.bytes.end (), script.begin () + 2);
 }
 
+std::vector<bitcoin_op0_spend_match> detect_op0_witness_preimages (nano::store::ledger_store & store,
+nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis, std::vector<bitcoin_transaction_input> const & inputs)
+{
+	std::map<nano::bitcoin::hash_bytes, std::vector<uint8_t>> parents;
+	std::vector<bitcoin_op0_spend_match> result;
+	for (auto const & input : inputs)
+	{
+		if (!input.script_sig.empty () || input.witness.empty ())
+			continue;
+		auto const & witness_script = input.witness.back ();
+		if (witness_script.empty ())
+			continue;
+		std::array<uint8_t, CryptoPP::SHA256::DIGESTSIZE> witness_hash{};
+		CryptoPP::SHA256{}.CalculateDigest (witness_hash.data (), witness_script.data (), witness_script.size ());
+		nano::account account;
+		std::copy (witness_hash.begin (), witness_hash.end (), account.bytes.begin ());
+		if (!store.account.get (txn, account))
+			continue;
+		auto parent = parents.find (input.previous_txid);
+		if (parent == parents.end ())
+		{
+			auto candidate = store.fastcoin_bitcoin_candidate.get (txn, genesis, account, input.previous_txid);
+			if (candidate)
+				parent = parents.emplace (input.previous_txid, std::move (candidate->raw_transaction)).first;
+			else
+			{
+				auto evidence = store.fastcoin_bitcoin_evidence.get_all (txn, genesis, input.previous_txid);
+				if (evidence.empty ())
+					continue;
+				parent = parents.emplace (input.previous_txid, std::move (evidence.front ().raw_transaction)).first;
+			}
+		}
+		nano::bitcoin::hash_bytes parsed_parent_txid{};
+		std::vector<bitcoin_transaction_output> parent_outputs;
+		if (!parse_bitcoin_transaction (parent->second, parsed_parent_txid, parent_outputs) || parsed_parent_txid != input.previous_txid
+		|| input.previous_output_index >= parent_outputs.size ())
+			continue;
+		auto const & output_script = parent_outputs[input.previous_output_index].script;
+		if (output_script.size () != 34 || output_script[0] != 0x00 || output_script[1] != 0x20
+		|| !std::equal (witness_hash.begin (), witness_hash.end (), output_script.begin () + 2))
+			continue;
+		bitcoin_op0_spend_match match{ account, input.previous_txid, input.previous_output_index };
+		if (std::find_if (result.begin (), result.end (), [&] (auto const & existing) {
+			return existing.account == match.account && existing.previous_txid == match.previous_txid && existing.previous_output_index == match.previous_output_index;
+		}) == result.end ())
+			result.push_back (match);
+	}
+	return result;
+}
+
 hash_bytes electrum_script_hash (std::vector<uint8_t> const & script)
 {
 	hash_bytes result{};
@@ -373,9 +426,12 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	return bitcoin_header_result::valid;
 }
 
-bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin::hash_bytes & txid, std::vector<bitcoin_transaction_output> & outputs)
+bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin::hash_bytes & txid,
+std::vector<bitcoin_transaction_output> & outputs, std::vector<bitcoin_transaction_input> * inputs)
 {
 	outputs.clear ();
+	if (inputs)
+		inputs->clear ();
 	if (raw.size () < 10 || raw.size () > nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size)
 		return false;
 	size_t offset = 4;
@@ -390,13 +446,27 @@ bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin:
 	uint64_t input_count{};
 	if (!read_compact_size (raw, offset, input_count) || input_count == 0 || input_count > raw.size () / 41)
 		return false;
+	if (inputs)
+		inputs->reserve (static_cast<size_t> (input_count));
 	for (uint64_t i = 0; i < input_count; ++i)
 	{
-		if (!skip_bytes (raw, offset, 36))
+		if (raw.size () - offset < 36)
 			return false;
+		bitcoin_transaction_input input;
+		std::copy_n (raw.begin () + offset, input.previous_txid.size (), input.previous_txid.begin ());
+		offset += input.previous_txid.size ();
+		input.previous_output_index = read_le32 (raw.data () + offset);
+		offset += 4;
 		uint64_t script_size{};
-		if (!read_compact_size (raw, offset, script_size) || !skip_bytes (raw, offset, script_size) || !skip_bytes (raw, offset, 4))
+		if (!read_compact_size (raw, offset, script_size) || script_size > raw.size () - offset)
 			return false;
+		if (inputs)
+			input.script_sig.assign (raw.begin () + offset, raw.begin () + offset + static_cast<size_t> (script_size));
+		offset += static_cast<size_t> (script_size);
+		if (!skip_bytes (raw, offset, 4))
+			return false;
+		if (inputs)
+			inputs->push_back (std::move (input));
 	}
 	uint64_t output_count{};
 	if (!read_compact_size (raw, offset, output_count) || output_count == 0 || output_count > raw.size () / 9)
@@ -426,11 +496,16 @@ bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin:
 			if (!read_compact_size (raw, offset, item_count) || item_count > raw.size ())
 				return false;
 			any_witness = any_witness || item_count != 0;
+			if (inputs)
+				(*inputs)[static_cast<size_t> (i)].witness.reserve (static_cast<size_t> (item_count));
 			for (uint64_t item = 0; item < item_count; ++item)
 			{
 				uint64_t item_size{};
-				if (!read_compact_size (raw, offset, item_size) || !skip_bytes (raw, offset, item_size))
+				if (!read_compact_size (raw, offset, item_size) || item_size > raw.size () - offset)
 					return false;
+				if (inputs)
+					(*inputs)[static_cast<size_t> (i)].witness.emplace_back (raw.begin () + offset, raw.begin () + offset + static_cast<size_t> (item_size));
+				offset += static_cast<size_t> (item_size);
 			}
 		}
 		if (!any_witness)

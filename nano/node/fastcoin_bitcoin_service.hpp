@@ -71,6 +71,7 @@ namespace fastcoin
 		void set_deferred_claim_trigger (std::function<void (nano::block_hash const &)>);
 		void set_claim_revalidation_trigger (std::function<void ()>);
 		void set_candidate_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_candidate const &)>);
+		void set_spend_alert_broadcast_trigger (std::function<void (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &)>);
 		void set_evidence_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
@@ -121,6 +122,7 @@ namespace fastcoin
 		std::function<void (nano::block_hash const &)> deferred_claim_trigger;
 		std::function<void ()> claim_revalidation_trigger;
 		std::function<void (nano::store::ledger::fastcoin_bitcoin_candidate const &)> candidate_broadcast_trigger;
+		std::function<void (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &)> spend_alert_broadcast_trigger;
 		std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)> evidence_broadcast_trigger;
 		nano::account account_scan_cursor{};
 		bool account_scan_cursor_set{};

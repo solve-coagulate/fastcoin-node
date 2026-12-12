@@ -57,6 +57,7 @@ public:
 	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
 	void gossip_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
 	void gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
+	void gossip_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
 	bool process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, std::shared_ptr<nano::transport::channel> const &);
 	void timeout (async_tag const & tag);
 	void failure (async_tag const & tag);
