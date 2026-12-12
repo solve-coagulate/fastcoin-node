@@ -107,6 +107,7 @@ public:
 	std::filesystem::path const & get_data_path () const;
 	nano::account get_node_id () const;
 	nano::node_capabilities_flags get_capabilities () const;
+	void retry_deferred_bitcoin_claims ();
 	std::string identifier () const;
 
 	nano::container_info container_info () const;

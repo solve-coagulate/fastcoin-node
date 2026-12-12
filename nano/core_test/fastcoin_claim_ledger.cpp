@@ -142,6 +142,29 @@ TEST (fastcoin_state_claim, ordinary_state_shape_issues_once_and_rollback_restor
 	EXPECT_EQ (ledger.store.fastcoin_outpoint.total_issued (transaction), nano::amount{ 0 });
 }
 
+TEST (fastcoin_state_claim, bitcoin_evidence_is_rechecked_before_cementing_and_can_retry)
+{
+	claim_ledger_fixture fixture;
+	nano::keypair owner;
+	nano::block_hash txid{ 1234 };
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub,
+	fixture.minted, nano::link{ txid }, owner.prv, owner.pub, fixture.work_pool.generate (owner.pub).value ());
+	nano::ledger ledger{ *fixture.store, fixture.params, fixture.stats, fixture.logger, fixture.options };
+	auto transaction = ledger.tx_begin_write ();
+	ASSERT_EQ (nano::block_status::progress, ledger.process (transaction, claim));
+	ASSERT_TRUE (ledger.store.fastcoin_outpoint.has_claim (transaction, claim->hash ()));
+	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid_immature);
+	bool bitcoin_deferred{};
+	EXPECT_TRUE (ledger.cement (transaction, claim->hash (), 10, &bitcoin_deferred).empty ());
+	EXPECT_TRUE (bitcoin_deferred);
+	EXPECT_FALSE (ledger.cemented.block_exists (transaction, claim->hash ()));
+	fixture.verifier->set_status (nano::fastcoin::claim_verification_status::valid);
+	bitcoin_deferred = false;
+	EXPECT_FALSE (ledger.cement (transaction, claim->hash (), 10, &bitcoin_deferred).empty ());
+	EXPECT_FALSE (bitcoin_deferred);
+	EXPECT_TRUE (ledger.cemented.block_exists (transaction, claim->hash ()));
+}
+
 TEST (fastcoin_state_claim, claim_on_existing_account_adds_issued_weight_without_pending_underflow)
 {
 	claim_ledger_fixture fixture;

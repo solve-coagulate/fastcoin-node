@@ -2,6 +2,8 @@
 
 #include <nano/messages/fwd.hpp>
 #include <nano/node/fwd.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <boost/property_tree/ptree_fwd.hpp>
 
@@ -22,6 +24,8 @@ public:
 	 * Process bootstrap messages coming from the network
 	 */
 	void process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	void gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
+	void gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
 
 	/**
 	 * Clears priority and blocking accounts state

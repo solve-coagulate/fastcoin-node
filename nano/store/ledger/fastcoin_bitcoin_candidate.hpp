@@ -22,6 +22,7 @@ struct fastcoin_bitcoin_candidate
 	uint32_t provider_height{};
 	uint64_t first_seen{};
 	uint64_t last_seen{};
+	bool peer_received{};
 };
 
 class fastcoin_bitcoin_candidate_view
@@ -33,7 +34,7 @@ public:
 	bool del (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &, nano::bitcoin::hash_bytes const &);
 	std::vector<fastcoin_bitcoin_candidate> all (nano::store::transaction const &) const;
 
-	static constexpr size_t max_raw_transaction_size = 400'000;
+	static constexpr size_t max_raw_transaction_size = 4'000'000;
 	static constexpr size_t max_total_raw_transaction_bytes = 64 * 1024 * 1024;
 
 private:

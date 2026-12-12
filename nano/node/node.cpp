@@ -352,10 +352,16 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	if (fastcoin_bitcoin_service_impl)
 	{
 		fastcoin_bitcoin_service_impl->set_deferred_claim_trigger ([this] (nano::block_hash const & txid) { unchecked.trigger (txid); });
+		fastcoin_bitcoin_service_impl->set_candidate_broadcast_trigger ([this] (auto const & candidate) { bootstrap.gossip_bitcoin_candidate (candidate); });
+		fastcoin_bitcoin_service_impl->set_evidence_broadcast_trigger ([this] (auto const & evidence) {
+			bootstrap.gossip_bitcoin_evidence (evidence);
+			retry_deferred_bitcoin_claims ();
+		});
 		auto historical_claim_backfill_started = std::make_shared<std::atomic_bool> (false);
 		fastcoin_bitcoin_service_impl->set_claim_revalidation_trigger ([this, historical_claim_backfill_started] {
 			if (!fastcoin_bitcoin_service_impl->is_synchronized ())
 				return;
+			retry_deferred_bitcoin_claims ();
 			// An upgraded ledger can have cemented claims but no persisted Bitcoin proof
 			// records. Reuse the normal SPV claim verifier once the header view is ready,
 			// so evidence providers can serve those historical claims to peers.
@@ -1103,7 +1109,13 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 	}
 	caps.set (nano::node_capabilities::bitcoin_evidence);
 	caps.set (nano::node_capabilities::bitcoin_headers);
+	caps.set (nano::node_capabilities::bitcoin_candidate_gossip);
 	return caps;
+}
+
+void nano::node::retry_deferred_bitcoin_claims ()
+{
+	cementing_set.retry_bitcoin_deferred ();
 }
 
 nano::bootstrap_weights nano::node::get_bootstrap_weights () const

@@ -1,6 +1,6 @@
 # Bitcoin candidate and proof gossip proposal
 
-**Status:** Proposal. Local provider-backed candidate retention is implemented; peer gossip, early proof exchange, and spend alerts are not.
+**Status:** Candidate/proof gossip, peer candidate leases, provider-history safety checks, and cement-time Bitcoin revalidation are implemented. Spend-alert gossip, persisted replay suppression, multiple retained inclusion proofs per txid, and the full adversarial/reorg test matrix remain follow-up work.
 
 ## Goal
 

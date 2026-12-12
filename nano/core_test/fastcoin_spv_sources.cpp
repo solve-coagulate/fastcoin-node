@@ -4,16 +4,21 @@
 #include <nano/lib/files.hpp>
 #include <nano/lib/keypair.hpp>
 #include <nano/lib/stats.hpp>
+#include <nano/messages/asc_pull.hpp>
 #include <nano/node/block_processor.hpp>
+#include <nano/node/bootstrap/bootstrap_service.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
 #include <nano/node/nodeconfig.hpp>
+#include <nano/node/transport/fake.hpp>
+#include <nano/secure/account_info.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/store/ledger/block.hpp>
+#include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 #include <nano/store/ledger_store.hpp>
@@ -28,6 +33,7 @@
 #include <array>
 #include <atomic>
 #include <sstream>
+#include <span>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -83,6 +89,59 @@ std::vector<uint8_t> make_burn_transaction (nano::account const & account, uint6
 	raw.insert (raw.end (), account.bytes.begin (), account.bytes.end ());
 	raw.insert (raw.end (), { 0, 0, 0, 0 });
 	return raw;
+}
+
+nano::messages::asc_pull_ack::blocks_random_evidence_payload candidate_gossip_chunk (
+nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw, uint32_t offset, uint32_t length)
+{
+	std::vector<uint8_t> record;
+	nano::vectorstream stream{ record };
+	nano::write (stream, uint8_t{ 1 }); // Gossip envelope version
+	nano::write (stream, uint8_t{ 1 }); // Raw candidate
+	nano::write (stream, genesis);
+	nano::write (stream, txid);
+	nano::write (stream, nano::bitcoin::hash_bytes{}); // No inclusion block for a raw candidate
+	nano::write_big_endian (stream, static_cast<uint32_t> (raw.size ()));
+	nano::write_big_endian (stream, offset);
+	auto const written = stream.sputn (raw.data () + offset, length);
+	release_assert (written == length);
+	release_assert (stream.pubsync () == 0);
+	nano::messages::asc_pull_ack::blocks_random_evidence_payload result;
+	result.evidence_records.push_back (std::move (record));
+	return result;
+}
+
+nano::messages::asc_pull_ack::blocks_random_evidence_payload evidence_gossip_message (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
+{
+	std::vector<uint8_t> body;
+	nano::vectorstream body_stream{ body };
+	nano::write (body_stream, uint8_t{ 1 });
+	nano::write (body_stream, evidence.bitcoin_genesis);
+	nano::write (body_stream, evidence.txid);
+	nano::write_big_endian (body_stream, static_cast<uint32_t> (evidence.raw_transaction.size ()));
+	nano::write (body_stream, evidence.raw_transaction);
+	nano::write_big_endian (body_stream, evidence.inclusion_height);
+	nano::write (body_stream, evidence.inclusion_block_hash);
+	nano::write (body_stream, static_cast<uint8_t> (evidence.merkle_branch.size ()));
+	for (auto const & hash : evidence.merkle_branch)
+		nano::write (body_stream, hash);
+	nano::write_big_endian (body_stream, evidence.transaction_position);
+	release_assert (body_stream.pubsync () == 0);
+
+	std::vector<uint8_t> record;
+	nano::vectorstream record_stream{ record };
+	nano::write (record_stream, uint8_t{ 1 });
+	nano::write (record_stream, uint8_t{ 2 });
+	nano::write (record_stream, evidence.bitcoin_genesis);
+	nano::write (record_stream, evidence.txid);
+	nano::write (record_stream, evidence.inclusion_block_hash);
+	nano::write_big_endian (record_stream, static_cast<uint32_t> (body.size ()));
+	nano::write_big_endian (record_stream, uint32_t{ 0 });
+	nano::write (record_stream, body);
+	release_assert (record_stream.pubsync () == 0);
+	nano::messages::asc_pull_ack::blocks_random_evidence_payload result;
+	result.evidence_records.push_back (std::move (record));
+	return result;
 }
 
 class electrum_fixture
@@ -365,6 +424,81 @@ TEST (fastcoin_spv_sources, no_provider_leaves_claim_verification_to_peer_eviden
 	EXPECT_EQ (nano::fastcoin::claim_verification_status::not_yet_synced, result.status);
 }
 
+TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed_accounts)
+{
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	auto target = system.make_disconnected_node (config, nano::node_flags{});
+	nano::keypair owner;
+	auto const raw = make_burn_transaction (owner.pub, 42);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw, txid, outputs));
+	{
+		auto transaction = target->store.tx_begin_write ();
+		target->store.account.put (transaction, owner.pub, nano::account_info{});
+	}
+	{
+		auto transaction = target->store.tx_begin_read ();
+		ASSERT_TRUE (target->store.account.get (transaction, owner.pub));
+	}
+	nano::transport::peer_info peer;
+	peer.capabilities.set (nano::node_capabilities::bitcoin_candidate_gossip);
+	auto channel = std::make_shared<nano::transport::fake::channel> (*target, peer);
+	ASSERT_TRUE (channel->get_flags ().test (nano::node_capabilities::bitcoin_candidate_gossip));
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	constexpr uint32_t chunk_size = 17;
+	std::vector<uint32_t> offsets;
+	for (uint32_t offset = 0; offset < raw.size (); offset += chunk_size)
+		offsets.push_back (offset);
+	std::reverse (offsets.begin (), offsets.end ());
+	for (auto const offset : offsets)
+	{
+		auto payload = candidate_gossip_chunk (genesis, txid, raw, offset,
+		static_cast<uint32_t> (std::min<std::size_t> (chunk_size, raw.size () - offset)));
+		nano::messages::asc_pull_ack message{ target->network_params.network };
+		message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+		message.payload = std::move (payload);
+		target->bootstrap.process (message, channel);
+	}
+	{
+		auto transaction = target->store.tx_begin_read ();
+		auto const candidate = target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
+		ASSERT_TRUE (candidate);
+		EXPECT_EQ (candidate->raw_transaction, raw);
+	}
+	// Zero-value OP_RETURN deposits are still relevant candidates.
+	auto op_return_raw = make_burn_transaction (owner.pub, 0);
+	op_return_raw[56] = 0x6a;
+	nano::bitcoin::hash_bytes op_return_txid{};
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (op_return_raw, op_return_txid, outputs));
+	auto op_return_payload = candidate_gossip_chunk (genesis, op_return_txid, op_return_raw, 0, static_cast<uint32_t> (op_return_raw.size ( )));
+	nano::messages::asc_pull_ack op_return_message{ target->network_params.network };
+	op_return_message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+	op_return_message.payload = std::move (op_return_payload);
+	target->bootstrap.process (op_return_message, channel);
+	{
+		auto transaction = target->store.tx_begin_read ();
+		EXPECT_TRUE (target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, op_return_txid));
+	}
+	nano::keypair unrelated;
+	auto const other_raw = make_burn_transaction (unrelated.pub, 42);
+	nano::bitcoin::hash_bytes other_txid{};
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (other_raw, other_txid, outputs));
+	auto payload = candidate_gossip_chunk (genesis, other_txid, other_raw, 0, static_cast<uint32_t> (other_raw.size ()));
+	nano::messages::asc_pull_ack message{ target->network_params.network };
+	message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+	message.payload = std::move (payload);
+	target->bootstrap.process (message, channel);
+	{
+		auto transaction = target->store.tx_begin_read ();
+		EXPECT_FALSE (target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, unrelated.pub, other_txid));
+	}
+}
+
 TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)
 {
 	nano::test::system system;
@@ -459,7 +593,6 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 	}
 	EXPECT_FALSE (target->fastcoin_bitcoin_service_impl->is_synchronized ());
 	EXPECT_GE (target->stats.count (nano::stat::type::bootstrap_request, nano::stat::detail::bitcoin_headers), 2);
-
 	// Submit a claim only after peer header sync. Its evidence request exercises the
 	// reply path that persists and promotes a proof while the claim waits in unchecked.
 	nano::block_hash link_hash{};
@@ -479,6 +612,18 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 		auto store_transaction = target->store.tx_begin_read ();
 		auto ledger_transaction = target->ledger.tx_begin_read ();
 		EXPECT_EQ (amount, target->ledger.any.account_balance (ledger_transaction, owner.pub));
+		EXPECT_TRUE (target->store.fastcoin_bitcoin_evidence.get (store_transaction, genesis, txid));
+		EXPECT_FALSE (target->store.fastcoin_pending_bitcoin_evidence.get (store_transaction, genesis, txid));
+	}
+	nano::transport::peer_info gossip_peer;
+	gossip_peer.capabilities.set (nano::node_capabilities::bitcoin_candidate_gossip);
+	auto gossip_channel = std::make_shared<nano::transport::fake::channel> (*target, gossip_peer);
+	nano::messages::asc_pull_ack proof_message{ target->network_params.network };
+	proof_message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+	proof_message.payload = evidence_gossip_message (peer_evidence);
+	target->bootstrap.process (proof_message, gossip_channel);
+	{
+		auto store_transaction = target->store.tx_begin_read ();
 		EXPECT_TRUE (target->store.fastcoin_bitcoin_evidence.get (store_transaction, genesis, txid));
 		EXPECT_FALSE (target->store.fastcoin_pending_bitcoin_evidence.get (store_transaction, genesis, txid));
 	}

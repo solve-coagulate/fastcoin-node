@@ -453,6 +453,13 @@ void asc_pull_ack::deserialize_payload (nano::stream & stream)
 			payload = std::move (pld);
 			break;
 		}
+		case asc_pull_type::bitcoin_gossip:
+		{
+			blocks_random_evidence_payload pld{};
+			pld.deserialize (stream);
+			payload = std::move (pld);
+			break;
+		}
 		case asc_pull_type::bitcoin_headers:
 		{
 			bitcoin_headers_payload pld{};
@@ -507,7 +514,7 @@ bool asc_pull_ack::verify_consistency () const
 		}
 		void operator() (blocks_random_evidence_payload) const
 		{
-			debug_assert (type == asc_pull_type::blocks_random_evidence);
+			debug_assert (type == asc_pull_type::blocks_random_evidence || type == asc_pull_type::bitcoin_gossip);
 		}
 		void operator() (account_info_payload) const
 		{

@@ -27,6 +27,7 @@ enum class bitcoin_evidence_result
 	valid,
 	immature,
 	missing_header,
+	inactive_chain,
 	invalid
 };
 

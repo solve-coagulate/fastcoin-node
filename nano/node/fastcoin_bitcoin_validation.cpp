@@ -460,8 +460,6 @@ nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin
 	if (!tip || tip->height < evidence.inclusion_height)
 		return bitcoin_evidence_result::missing_header;
 	auto const block_hash = store.fastcoin_bitcoin_header.best_active_hash (txn, genesis, evidence.inclusion_height);
-	if (!block_hash || *block_hash != evidence.inclusion_block_hash)
-		return bitcoin_evidence_result::invalid;
 	auto const header = store.fastcoin_bitcoin_header.get (txn, genesis, evidence.inclusion_block_hash);
 	if (!header || !header->chain_work)
 		return bitcoin_evidence_result::missing_header;
@@ -487,6 +485,8 @@ nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin
 	}
 	if (root.size () != 32 || !std::equal (root.begin (), root.end (), header->raw.begin () + 36))
 		return bitcoin_evidence_result::invalid;
+	if (!block_hash || *block_hash != evidence.inclusion_block_hash)
+		return bitcoin_evidence_result::inactive_chain;
 	auto const confirmations = static_cast<uint64_t> (tip->height) - evidence.inclusion_height + 1;
 	return confirmations >= required_confirmations ? bitcoin_evidence_result::valid : bitcoin_evidence_result::immature;
 }

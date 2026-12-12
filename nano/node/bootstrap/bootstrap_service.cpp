@@ -37,6 +37,16 @@ void nano::bootstrap_service::process (nano::messages::asc_pull_ack const & mess
 	ctx.process (message, channel);
 }
 
+void nano::bootstrap_service::gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const & candidate)
+{
+	ctx.gossip_bitcoin_candidate (candidate);
+}
+
+void nano::bootstrap_service::gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
+{
+	ctx.gossip_bitcoin_evidence (evidence);
+}
+
 void nano::bootstrap_service::reset ()
 {
 	ctx.reset ();

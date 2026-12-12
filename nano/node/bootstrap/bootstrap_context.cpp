@@ -1,6 +1,7 @@
 #include <nano/lib/block_type.hpp>
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/logging.hpp>
+#include <nano/lib/node_capabilities.hpp>
 #include <nano/lib/stats_enums.hpp>
 #include <nano/lib/thread_roles.hpp>
 #include <nano/messages/asc_pull.hpp>
@@ -38,6 +39,7 @@ bootstrap_context::bootstrap_context (nano::node_config const & node_config_a, n
 nano::ledger_notifications & ledger_notifications_a, nano::block_processor & block_processor_a, nano::network & network_a, nano::stats & stat_a, nano::logger & logger_a) :
 	config{ *node_config_a.bootstrap },
 	network_constants{ node_config_a.network_params.network },
+	node{ node_a },
 	ledger{ ledger_a },
 	unchecked{ node_a.unchecked },
 	ledger_notifications{ ledger_notifications_a },
@@ -741,6 +743,15 @@ void bootstrap_context::run_maintenance ()
 
 void bootstrap_context::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
 {
+	if (message.type == nano::messages::asc_pull_type::bitcoin_gossip)
+	{
+		if (!channel->get_flags ().test (nano::node_capabilities::bitcoin_candidate_gossip))
+			return;
+		if (auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload))
+			topo_strat.process_gossip (*payload, channel);
+		return;
+	}
+
 	nano::unique_lock<nano::mutex> lock{ mutex };
 
 	// Only process messages that have a known tag
@@ -820,6 +831,16 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	lock.unlock ();
 
 	condition.notify_all ();
+}
+
+void bootstrap_context::gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const & candidate)
+{
+	topo_strat.gossip_candidate (candidate);
+}
+
+void bootstrap_context::gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
+{
+	topo_strat.gossip_evidence (evidence);
 }
 
 bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag)

@@ -90,6 +90,7 @@ bool nano::bootstrap_server::verify_request_type (nano::messages::asc_pull_type 
 		case nano::messages::asc_pull_type::bitcoin_headers:
 			return true;
 		case nano::messages::asc_pull_type::blocks_random_evidence:
+		case nano::messages::asc_pull_type::bitcoin_gossip:
 			return false; // Response-only type
 	}
 	return false;
@@ -673,6 +674,8 @@ nano::stat::detail nano::to_stat_detail (nano::messages::asc_pull_type type)
 			return nano::stat::detail::blocks_random;
 		case messages::asc_pull_type::bitcoin_headers:
 			return nano::stat::detail::bitcoin_headers;
+		case messages::asc_pull_type::bitcoin_gossip:
+			return nano::stat::detail::blocks_random;
 		default:
 			return nano::stat::detail::invalid;
 	}

@@ -74,6 +74,30 @@ bool nano::cementing_set::add (nano::block_hash const & hash, std::shared_ptr<na
 	return added;
 }
 
+std::size_t nano::cementing_set::retry_bitcoin_deferred ()
+{
+	std::size_t added{};
+	{
+		std::lock_guard lock{ mutex };
+		auto & index = deferred.get<tag_sequenced> ();
+		for (auto it = index.begin (); it != index.end ();)
+		{
+			if (!it->wait_bitcoin_evidence || set.get<tag_hash> ().contains (it->hash))
+			{
+				++it;
+				continue;
+			}
+			auto entry = *it;
+			it = index.erase (it);
+			entry.wait_bitcoin_evidence = false;
+			added += set.push_back (std::move (entry)).second;
+		}
+	}
+	if (added)
+		condition.notify_all ();
+	return added;
+}
+
 void nano::cementing_set::start ()
 {
 	debug_assert (!thread.joinable ());
@@ -232,6 +256,7 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 
 			size_t cemented_count = 0;
 			bool success = false;
+			bool bitcoin_deferred = false;
 			do
 			{
 				transaction.refresh_if_needed ();
@@ -254,7 +279,7 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 					break;
 				}
 
-				auto added = ledger.cement (transaction, hash, config.max_blocks);
+				auto added = ledger.cement (transaction, hash, config.max_blocks, &bitcoin_deferred);
 				if (!added.empty ())
 				{
 					// Confirming this block may implicitly confirm more
@@ -272,6 +297,8 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 				}
 
 				success = ledger.cemented.block_exists (transaction, hash);
+				if (bitcoin_deferred)
+					break;
 			} while (!success);
 
 			if (success)
@@ -287,7 +314,9 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 				// Requeue failed blocks for processing later
 				// Add them to the deferred set while still holding the exclusive database write transaction to avoid block processor races
 				lock.lock ();
-				deferred.push_back (entry);
+				auto deferred_entry = entry;
+				deferred_entry.wait_bitcoin_evidence = bitcoin_deferred;
+				deferred.push_back (deferred_entry);
 				lock.unlock ();
 			}
 		}

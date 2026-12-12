@@ -15,6 +15,8 @@
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/throttle.hpp>
 #include <nano/secure/fastcoin_bitcoin_types.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/node/fwd.hpp>
 
 #include <boost/multi_index/hashed_index.hpp>
@@ -73,6 +75,8 @@ public:
 
 	// Process bootstrap messages coming from the network
 	void process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	void gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
+	void gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
 
 	// Waits for a condition to be satisfied with incremental backoff
 	void wait (std::function<bool ()> const & predicate) const;
@@ -164,6 +168,7 @@ private:
 public: // Dependencies
 	nano::bootstrap_config const & config;
 	nano::network_constants const & network_constants;
+	nano::node & node;
 	nano::ledger & ledger;
 	nano::unchecked_map & unchecked;
 	nano::ledger_notifications & ledger_notifications;

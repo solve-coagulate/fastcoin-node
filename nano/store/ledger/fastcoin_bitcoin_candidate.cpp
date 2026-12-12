@@ -36,12 +36,13 @@ std::vector<uint8_t> value (candidate const & record)
 		throw std::invalid_argument{ "invalid Fastcoin Bitcoin candidate bounds" };
 	std::vector<uint8_t> result;
 	nano::vectorstream stream{ result };
-	nano::write (stream, uint8_t{ 1 });
+	nano::write (stream, uint8_t{ 2 });
 	nano::write_big_endian (stream, static_cast<uint32_t> (record.raw_transaction.size ()));
 	nano::write (stream, record.raw_transaction);
 	nano::write_big_endian (stream, record.provider_height);
 	nano::write_big_endian (stream, record.first_seen);
 	nano::write_big_endian (stream, record.last_seen);
+	nano::write (stream, static_cast<uint8_t> (record.peer_received));
 	release_assert (stream.pubsync () == 0);
 	return result;
 }
@@ -56,12 +57,20 @@ candidate decode (nano::store::db_val const & data, nano::bitcoin::hash_bytes co
 	uint32_t raw_size{};
 	nano::read (stream, version);
 	nano::read_big_endian (stream, raw_size);
-	if (version != 1 || raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size)
+	if ((version != 1 && version != 2) || raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size)
 		throw std::runtime_error{ "unsupported or malformed Fastcoin Bitcoin candidate" };
 	nano::read (stream, result.raw_transaction, raw_size);
 	nano::read_big_endian (stream, result.provider_height);
 	nano::read_big_endian (stream, result.first_seen);
 	nano::read_big_endian (stream, result.last_seen);
+	if (version >= 2)
+	{
+		uint8_t peer_received{};
+		nano::read (stream, peer_received);
+		if (peer_received > 1)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate source" };
+		result.peer_received = peer_received != 0;
+	}
 	if (!nano::at_end (stream))
 		throw std::runtime_error{ "trailing bytes in Fastcoin Bitcoin candidate" };
 	result.bitcoin_genesis = genesis;

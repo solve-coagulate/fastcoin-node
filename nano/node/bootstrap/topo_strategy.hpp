@@ -10,12 +10,18 @@
 #include <nano/node/bootstrap/topo_scan.hpp>
 #include <nano/node/bootstrap/topo_skip_policy.hpp>
 #include <nano/secure/fwd.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
 #include <thread>
 #include <unordered_set>
 
@@ -49,6 +55,9 @@ public:
 	bool process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
+	void gossip_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
+	void gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
+	bool process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, std::shared_ptr<nano::transport::channel> const &);
 	void timeout (async_tag const & tag);
 	void failure (async_tag const & tag);
 
@@ -67,6 +76,10 @@ private:
 	void fetch_one ();
 	void submit_one ();
 	void promote_pending_bitcoin_evidence ();
+	void send_gossip_record (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
+	nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std::shared_ptr<nano::transport::channel> const & exclude = {});
+	bool process_gossip_complete (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
+	nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body, std::shared_ptr<nano::transport::channel> const & source);
 
 	// Route a retired page to its head class's pre-check pool (spearhead vs repair)
 	void post_precheck (topo_scan::page page);
@@ -93,6 +106,27 @@ private:
 	std::unordered_set<nano::block_hash> peer_evidence_requested;
 	std::atomic<bool> bitcoin_header_sync_requested{ false };
 	std::atomic<bool> bitcoin_evidence_promotion_requested{ false };
+	struct gossip_transfer_key
+	{
+		std::string peer;
+		uint8_t kind{};
+		nano::bitcoin::hash_bytes genesis{};
+		nano::bitcoin::hash_bytes txid{};
+		nano::bitcoin::hash_bytes block_hash{};
+		bool operator< (gossip_transfer_key const & other) const
+		{
+			return std::tie (peer, kind, genesis, txid, block_hash) < std::tie (other.peer, other.kind, other.genesis, other.txid, other.block_hash);
+		}
+	};
+	struct gossip_transfer
+	{
+		uint32_t total_size{};
+		std::vector<uint8_t> bytes;
+		std::map<uint32_t, uint32_t> ranges;
+		std::chrono::steady_clock::time_point expires;
+	};
+	std::mutex gossip_mutex;
+	std::map<gossip_transfer_key, gossip_transfer> gossip_transfers;
 
 	// Pre-check ledger reads run here, off the message thread
 	nano::thread_pool spearhead_workers;
@@ -104,5 +138,6 @@ private:
 
 	// Rate-limits the "not enough peers" warning while discovery is starved
 	nano::interval starvation_warning_interval;
+	nano::interval peer_candidate_expiry_interval;
 };
 }

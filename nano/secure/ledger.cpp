@@ -12,6 +12,7 @@
 #include <nano/node/make_store.hpp>
 #include <nano/secure/common.hpp>
 #include <nano/secure/ledger.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger_processor.hpp>
 #include <nano/secure/ledger_rollback.hpp>
 #include <nano/secure/ledger_set_any.hpp>
@@ -408,8 +409,10 @@ nano::uint128_t nano::ledger::account_receivable (secure::transaction const & tr
 
 // Both stack and result set are bounded to limit maximum memory usage
 // Due to the max_blocks limit, the target block may not be cemented in a single call. Callers should call this function multiple times until the target is cemented.
-std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_transaction & transaction, nano::block_hash const & target_hash, size_t max_blocks)
+std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_transaction & transaction, nano::block_hash const & target_hash, size_t max_blocks, bool * bitcoin_deferred)
 {
+	if (bitcoin_deferred)
+		*bitcoin_deferred = false;
 	std::deque<std::shared_ptr<nano::block>> result;
 
 	auto start_block = any.block_get (transaction, target_hash);
@@ -450,6 +453,15 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 	auto resolve = [&] (std::shared_ptr<nano::block> const & block) -> bool {
 		// We must only cement blocks that have their dependencies cemented
 		debug_assert (dependencies_cemented (transaction, *block));
+		if (bitcoin_deferred && options.fastcoin_claim_verifier && store.fastcoin_outpoint.has_claim (transaction, block->hash ()))
+		{
+			auto const * state = dynamic_cast<nano::state_block const *> (block.get ());
+			if (!state || options.fastcoin_claim_verifier->verify_state_claim (state->hashables.account, state->hashables.link).status != nano::fastcoin::claim_verification_status::valid)
+			{
+				*bitcoin_deferred = true;
+				return false;
+			}
+		}
 		cement_one (transaction, *block);
 
 		result.push_back (block);
@@ -471,10 +483,11 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 
 	// Walk the dependency tree depth-first, cementing blocks bottom-up, newly cemented blocks are collected in result
 	auto dfs_result = nano::bounded_dfs (start_block, max_blocks, is_resolved, get_dependencies, resolve);
-	debug_assert (dfs_result.resolved == result.size ());
+	if (!bitcoin_deferred)
+		debug_assert (dfs_result.resolved == result.size ());
 
 	stats.inc (nano::stat::type::ledger, dfs_result.overflow ? nano::stat::detail::cementing_overflow : nano::stat::detail::cementing);
-	stats.inc (nano::stat::type::ledger, nano::stat::detail::cemented, dfs_result.resolved);
+	stats.inc (nano::stat::type::ledger, nano::stat::detail::cemented, result.size ());
 
 	return result;
 }

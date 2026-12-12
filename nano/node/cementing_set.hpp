@@ -62,6 +62,8 @@ public:
 
 	// Adds a block to the set of blocks to be confirmed
 	bool add (nano::block_hash const & hash, std::shared_ptr<nano::election> const & election = nullptr);
+	/** Requeue a target parked on Bitcoin proof or maturity after the evidence view changes. */
+	std::size_t retry_bitcoin_deferred ();
 
 	// Added blocks will remain in this set until after ledger has them marked as confirmed.
 	bool contains (nano::block_hash const & hash) const;
@@ -97,6 +99,7 @@ private:
 		nano::block_hash hash;
 		std::shared_ptr<nano::election> election;
 		std::chrono::steady_clock::time_point timestamp{ std::chrono::steady_clock::now () };
+		bool wait_bitcoin_evidence{};
 	};
 
 	void run ();

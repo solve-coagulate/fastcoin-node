@@ -15,6 +15,7 @@ enum class node_capabilities : uint64_t
 	no_ledger = 1ULL << 2, // Set when this node does not maintain a ledger
 	bitcoin_evidence = 1ULL << 3, // Supports typed Bitcoin proof items in blocks_random replies
 	bitcoin_headers = 1ULL << 4, // Supports bounded Bitcoin header synchronization messages
+	bitcoin_candidate_gossip = 1ULL << 5, // Supports unsolicited Bitcoin candidate and proof gossip
 };
 
 std::string_view to_string (node_capabilities);

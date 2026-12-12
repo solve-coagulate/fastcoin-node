@@ -3,6 +3,7 @@
 #pragma once
 
 #include <nano/secure/fastcoin_claim_verifier.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <atomic>
@@ -69,6 +70,8 @@ namespace fastcoin
 		nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const &) const override;
 		void set_deferred_claim_trigger (std::function<void (nano::block_hash const &)>);
 		void set_claim_revalidation_trigger (std::function<void ()>);
+		void set_candidate_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_candidate const &)>);
+		void set_evidence_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
 		/** List local claims and retained candidates, with provider history discovery and local proof checks. */
@@ -117,6 +120,8 @@ namespace fastcoin
 		mutable std::list<claim_key> claim_order;
 		std::function<void (nano::block_hash const &)> deferred_claim_trigger;
 		std::function<void ()> claim_revalidation_trigger;
+		std::function<void (nano::store::ledger::fastcoin_bitcoin_candidate const &)> candidate_broadcast_trigger;
+		std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)> evidence_broadcast_trigger;
 		nano::account account_scan_cursor{};
 		bool account_scan_cursor_set{};
 		std::map<nano::account, nano::link> bitcoin_transaction_scan_cursors;
