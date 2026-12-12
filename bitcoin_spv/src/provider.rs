@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use bitcoin::{BlockHash, ScriptBuf, Txid, consensus::serialize, hashes::Hash};
-use electrum_client::{Client, ConfigBuilder, ElectrumApi, Param};
+use bitcoin::{BlockHash, ScriptBuf, Txid, consensus::serialize, hashes::Hash, hex::FromHex};
+use electrum_client::{Batch, Client, ConfigBuilder, ElectrumApi, GetMerkleRes, Param};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -223,12 +223,59 @@ impl BitcoinEvidenceProvider for ElectrumProvider {
                         ),
                     )
                 })?;
-            let raw_transaction = client
-                .transaction_get_raw(&txid)
-                .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
-            let merkle = client
-                .transaction_get_merkle(&txid, inclusion_height)
-                .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
+            let verbose_transaction = verbose
+                .as_ref()
+                .ok()
+                .and_then(|result| result.get("hex").and_then(|value| value.as_str()))
+                .map(Vec::<u8>::from_hex)
+                .transpose()
+                .map_err(|error| {
+                    BitcoinProviderError::Malformed(format!(
+                        "Electrum returned invalid transaction hex: {error}"
+                    ))
+                })?;
+            let (raw_transaction, merkle) = if let Some(raw_transaction) = verbose_transaction {
+                let merkle = client
+                    .transaction_get_merkle(&txid, inclusion_height)
+                    .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
+                (raw_transaction, merkle)
+            } else {
+                // The raw transaction and its Merkle proof are independent once
+                // the inclusion height is known. Pipeline them on one persistent
+                // Electrum connection to avoid an extra network round trip.
+                let mut batch = Batch::default();
+                batch.raw(
+                    "blockchain.transaction.get".to_owned(),
+                    vec![Param::String(txid.to_string()), Param::Bool(false)],
+                );
+                batch.transaction_get_merkle(&(txid, inclusion_height));
+                let mut responses = client
+                    .batch_call(&batch)
+                    .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?;
+                if responses.len() != 2 {
+                    return Err(BitcoinProviderError::Malformed(format!(
+                        "Electrum returned {} results for a two-request evidence batch",
+                        responses.len()
+                    )));
+                }
+                let raw_transaction_hex = responses.remove(0).as_str().map(str::to_owned).ok_or_else(|| {
+                    BitcoinProviderError::Malformed(
+                        "Electrum returned a non-string raw transaction".to_owned(),
+                    )
+                })?;
+                let raw_transaction = Vec::<u8>::from_hex(&raw_transaction_hex).map_err(|error| {
+                    BitcoinProviderError::Malformed(format!(
+                        "Electrum returned invalid raw transaction hex: {error}"
+                    ))
+                })?;
+                let merkle = serde_json::from_value::<GetMerkleRes>(responses.remove(0))
+                    .map_err(|error| {
+                        BitcoinProviderError::Malformed(format!(
+                            "Electrum returned a malformed Merkle proof: {error}"
+                        ))
+                    })?;
+                (raw_transaction, merkle)
+            };
             let block_height = u32::try_from(merkle.block_height).map_err(|_| {
                 BitcoinProviderError::Malformed("block height exceeds u32".to_owned())
             })?;
@@ -430,6 +477,7 @@ mod electrum_mock_tests {
         Evidence {
             transaction: Vec<u8>,
             header: Vec<u8>,
+            verbose_hex: bool,
         },
     }
 
@@ -476,14 +524,22 @@ mod electrum_mock_tests {
                         })
                     }
                     "blockchain.transaction.get" => {
-                        let Some(MockData::Evidence { transaction, .. }) = data.as_ref() else {
+                        let Some(MockData::Evidence {
+                            transaction,
+                            verbose_hex,
+                            ..
+                        }) = data.as_ref()
+                        else {
                             panic!("unexpected transaction request for mock scenario")
                         };
-                        if request["params"]
-                            .as_array()
-                            .is_some_and(|params| params.len() == 2)
-                        {
-                            json!({ "height": 1, "txid": request["params"][0] })
+                        if request["params"].as_array().is_some_and(|params| {
+                            params.get(1).and_then(Value::as_bool) == Some(true)
+                        }) {
+                            let mut response = json!({ "height": 1, "txid": request["params"][0] });
+                            if *verbose_hex {
+                                response["hex"] = json!(hex(transaction));
+                            }
+                            response
                         } else {
                             json!(hex(transaction))
                         }
@@ -697,6 +753,7 @@ mod electrum_mock_tests {
             Some(MockData::Evidence {
                 transaction: raw_transaction.clone(),
                 header: raw_header,
+                verbose_hex: false,
             }),
         );
         let provider = ElectrumProvider::new(endpoint).unwrap();
@@ -721,6 +778,40 @@ mod electrum_mock_tests {
                 "server.version",
                 "server.features",
                 "blockchain.transaction.get",
+                "blockchain.transaction.get",
+                "blockchain.transaction.get_merkle",
+                "blockchain.block.header"
+            ]
+        );
+    }
+
+    #[test]
+    fn fetch_evidence_reuses_verbose_transaction_hex_when_available() {
+        let (txid, raw_transaction, header, account) = evidence_fixture();
+        let (endpoint, server) = mock_server(
+            genesis_hash(BitcoinNetwork::Regtest).to_string(),
+            Some(MockData::Evidence {
+                transaction: raw_transaction.clone(),
+                header: serialize(&header),
+                verbose_hex: true,
+            }),
+        );
+        let provider = ElectrumProvider::new(endpoint).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let evidence = runtime
+            .block_on(provider.fetch_evidence(BitcoinNetwork::Regtest, txid, account))
+            .unwrap();
+
+        assert_eq!(evidence.transaction.raw_transaction, raw_transaction);
+        assert_eq!(evidence.merkle_proof.block_hash, header.block_hash());
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                "server.version",
+                "server.features",
                 "blockchain.transaction.get",
                 "blockchain.transaction.get_merkle",
                 "blockchain.block.header"
