@@ -580,3 +580,102 @@ fn to_bitcoin_network(bitcoin_network: BitcoinNetwork) -> Network {
         BitcoinNetwork::Regtest => Network::Regtest,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_testnet4_chain() -> HeaderChain {
+        let mut chain = HeaderChain::new(BitcoinNetwork::Testnet4);
+        let interval = chain.params.difficulty_adjustment_interval();
+        let target_timespan = chain.params.pow_target_timespan;
+        let pow_limit_bits = chain.params.max_attainable_target.to_compact_lossy();
+        let period_start_bits = CompactTarget::from_consensus(0x1c7f_ffff);
+
+        // Build a synthetic ancestry directly so this consensus-rule test does
+        // not need to mine thousands of testnet-difficulty headers.
+        chain.entries.clear();
+        let start_time = 1_700_000_000u32;
+        let mut previous_hash = BlockHash::all_zeros();
+        for height in 0..interval {
+            let time = start_time + (target_timespan * height / (interval - 1)) as u32;
+            let bits = if height == 0 {
+                period_start_bits
+            } else if height == interval - 1 {
+                pow_limit_bits
+            } else {
+                period_start_bits
+            };
+            let header = Header {
+                version: bitcoin::block::Version::from_consensus(1),
+                prev_blockhash: previous_hash,
+                merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+                time,
+                bits,
+                nonce: height as u32,
+            };
+            previous_hash = header.block_hash();
+            chain.entries.insert(
+                previous_hash,
+                HeaderEntry {
+                    chainwork: header.work(),
+                    header,
+                    height: height as u32,
+                },
+            );
+        }
+        chain
+    }
+
+    #[test]
+    fn testnet4_retargets_at_the_network_boundary_from_period_start_bits() {
+        let chain = synthetic_testnet4_chain();
+        let interval = chain.params.difficulty_adjustment_interval() as u32;
+        let parent = chain
+            .entries
+            .values()
+            .find(|entry| entry.height == interval - 1)
+            .unwrap();
+        let parent_hash = parent.header.block_hash();
+        let candidate = Header {
+            version: bitcoin::block::Version::from_consensus(1),
+            prev_blockhash: parent_hash,
+            merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+            time: parent.header.time + 600,
+            bits: parent.header.bits,
+            nonce: 0,
+        };
+
+        let actual_timespan = u64::from(parent.header.time - 1_700_000_000);
+        assert_eq!(actual_timespan, chain.params.pow_target_timespan);
+        let expected = CompactTarget::from_next_work_required(
+            CompactTarget::from_consensus(0x1c7f_ffff),
+            actual_timespan,
+            &chain.params,
+        );
+        assert_eq!(
+            chain.required_bits(&candidate, parent, interval).unwrap(),
+            expected
+        );
+        assert_ne!(expected, parent.header.bits);
+
+        // Before the boundary, normal timestamps restore the period's last
+        // non-minimum target after any temporary minimum-difficulty blocks.
+        assert_eq!(
+            chain
+                .required_bits(&candidate, parent, interval - 1)
+                .unwrap(),
+            CompactTarget::from_consensus(0x1c7f_ffff)
+        );
+
+        // Testnet4 still permits a minimum-difficulty block after a long delay.
+        let delayed = Header {
+            time: parent.header.time + 1_201,
+            ..candidate
+        };
+        assert_eq!(
+            chain.required_bits(&delayed, parent, interval - 1).unwrap(),
+            chain.params.max_attainable_target.to_compact_lossy()
+        );
+    }
+}
