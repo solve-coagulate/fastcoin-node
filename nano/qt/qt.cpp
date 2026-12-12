@@ -338,7 +338,7 @@ nano_qt::self_pane::self_pane (nano_qt::wallet & wallet_a, nano::account const &
 		update_bitcoin_status ();
 		if (wallet.node.config.fastcoin_bitcoin_enabled)
 		{
-			auto * show_address = new QPushButton ("Bitcoin burn address…");
+			auto * show_address = new QPushButton ("Bitcoin deposits…");
 			bitcoin_row->addWidget (show_address);
 			QObject::connect (show_address, &QPushButton::clicked, window, [this] () { show_bitcoin_address (); });
 		}
@@ -385,7 +385,7 @@ void nano_qt::self_pane::show_bitcoin_address ()
 	auto address = QString::fromStdString (nano_qt::bitcoin_burn_address (network, wallet.account.bytes));
 
 	QDialog dialog (window);
-	dialog.setWindowTitle (QString ("Bitcoin %1 burn address").arg (QString::fromStdString (bitcoin_network_label (network))));
+	dialog.setWindowTitle (QString ("Bitcoin %1 deposits").arg (QString::fromStdString (bitcoin_network_label (network))));
 	auto * content = new QVBoxLayout (&dialog);
 	auto * warning = new QLabel (network == "mainnet"
 	? "Sending real BTC to this address permanently burns it. Qt claims are currently available only on test networks."
