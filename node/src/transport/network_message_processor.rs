@@ -810,3 +810,174 @@ mod tests {
         )
     }
 }
+
+#[cfg(test)]
+mod bitcoin_header_peer_tests {
+    use super::*;
+    use bitcoin::{
+        Network as BitcoinNetworkType, TxMerkleNode,
+        block::{Header, Version},
+        consensus::{Params, encode::serialize},
+    };
+    use fastcoin_bitcoin_spv::{BitcoinNetwork, BitcoinSpvConfig};
+    use rsnano_messages::{BitcoinHeadersAckPayload, CAPABILITY_BITCOIN_HEADERS};
+
+    #[test]
+    fn full_peer_header_batch_persists_and_requests_the_next_batch() {
+        let ledger = Arc::new(Ledger::new_null());
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let source_verifier = BitcoinSpvVerifier::new(BitcoinSpvConfig {
+            network: BitcoinNetwork::Regtest,
+            minimum_confirmations: 1,
+            provider_endpoints: Vec::new(),
+        })
+        .unwrap();
+        let sender = Arc::new(Mutex::new(MessageSender::new_null()));
+        let sent = sender.lock().unwrap().track();
+        let processor = NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(Network::new_null()).into(),
+            NetworkFilter::default().into(),
+            BlockProcessorQueue::new_null().into(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::new_stub(),
+            ledger.clone(),
+            Some(verifier.clone()),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            sender,
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        );
+
+        let channel = Arc::new(Channel::new_test_instance());
+        channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
+        const REQUEST_ID: u64 = 42;
+        processor
+            .outstanding_bitcoin_requests
+            .lock()
+            .unwrap()
+            .insert(
+                REQUEST_ID,
+                OutstandingBitcoinPeerRequest {
+                    channel_id: channel.channel_id(),
+                    kind: BitcoinPeerRequestKind::Headers,
+                },
+            );
+
+        let params = Params::new(BitcoinNetworkType::Regtest);
+        let mut parent = bitcoin::blockdata::constants::genesis_block(&params).header;
+        let base_hash = source_verifier.genesis_hash_bytes();
+        let mut headers: Vec<[u8; 80]> = Vec::with_capacity(BitcoinHeadersAckPayload::MAX_HEADERS);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for _ in 0..BitcoinHeadersAckPayload::MAX_HEADERS {
+            let mut candidate = Header {
+                version: Version::from_consensus(1),
+                prev_blockhash: parent.block_hash(),
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: parent.time + 600,
+                bits: parent.bits,
+                nonce: 0,
+            };
+            let raw = loop {
+                let raw = serialize(&candidate);
+                match source_verifier.stage_header_record(&raw, now) {
+                    Ok(staged) => {
+                        source_verifier.commit_staged_header(staged).unwrap();
+                        break <[u8; 80]>::try_from(raw).unwrap();
+                    }
+                    Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                        candidate.nonce += 1;
+                    }
+                    Err(error) => panic!("unexpected regtest header error: {error}"),
+                }
+            };
+            headers.push(raw);
+            parent = bitcoin::consensus::deserialize(&raw).unwrap();
+        }
+
+        let response = AscPullAck {
+            id: REQUEST_ID,
+            pull_type: AscPullAckType::BitcoinHeaders(BitcoinHeadersAckPayload {
+                bitcoin_genesis: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+                start_height: 1,
+                base_hash,
+                tip_height: BitcoinHeadersAckPayload::MAX_HEADERS as u32,
+                tip_hash: parent.block_hash().to_byte_array(),
+                headers,
+            }),
+        };
+        assert!(processor.process_bitcoin_peer_response(response, &channel));
+        assert_eq!(
+            verifier.tip_height(),
+            BitcoinHeadersAckPayload::MAX_HEADERS as u32
+        );
+
+        let read = ledger.store.begin_read();
+        let stored_tip = ledger
+            .store
+            .bitcoin_spv
+            .get_active_tip(&read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_tip.height,
+            BitcoinHeadersAckPayload::MAX_HEADERS as u32
+        );
+        assert_eq!(stored_tip.block_hash, verifier.tip_hash_bytes());
+        assert_eq!(
+            ledger
+                .store
+                .bitcoin_spv
+                .get_active_hash(&read, stored_tip.height)
+                .unwrap(),
+            Some(stored_tip.block_hash)
+        );
+        assert_eq!(
+            ledger
+                .store
+                .bitcoin_spv
+                .iter_header_records(&read)
+                .unwrap()
+                .count(),
+            BitcoinHeadersAckPayload::MAX_HEADERS
+        );
+
+        let continuation = sent
+            .output()
+            .into_iter()
+            .find_map(|event| match event.message {
+                Message::AscPullReq(request) => match request.req_type {
+                    AscPullReqType::BitcoinHeaders(payload) => Some(payload),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let continuation =
+            continuation.expect("full response should request the next header batch");
+        assert_eq!(
+            continuation.count,
+            BitcoinHeadersAckPayload::MAX_HEADERS as u16
+        );
+        assert_eq!(
+            continuation.bitcoin_genesis,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array()
+        );
+    }
+}

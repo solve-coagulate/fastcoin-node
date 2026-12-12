@@ -1935,6 +1935,60 @@ mod tests {
     const CLAIM_SATOSHIS: u64 = 1234;
 
     #[test]
+    fn bitcoin_spv_startup_revalidates_and_restores_persisted_headers() {
+        let ledger = Ledger::new_null();
+        let config = BitcoinSpvConfig {
+            network: BitcoinNetwork::Regtest,
+            minimum_confirmations: 1,
+            provider_endpoints: Vec::new(),
+        };
+        let source_verifier = BitcoinSpvVerifier::new(config.clone()).unwrap();
+        let genesis = bitcoin::blockdata::constants::genesis_block(
+            &bitcoin::consensus::Params::new(bitcoin::Network::Regtest),
+        )
+        .header;
+        let mut header = block::Header {
+            version: block::Version::from_consensus(1),
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: genesis.time + 1,
+            bits: genesis.bits,
+            nonce: 0,
+        };
+        let raw_header = loop {
+            let raw = serialize(&header);
+            match source_verifier.stage_header_record(&raw, REGTEST_NOW) {
+                Ok(staged) => {
+                    crate::bitcoin_provider_sync::persist_header(&ledger, &staged, &raw).unwrap();
+                    source_verifier.commit_staged_header(staged).unwrap();
+                    break raw;
+                }
+                Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                    header.nonce += 1;
+                }
+                Err(error) => panic!("unexpected regtest header error: {error}"),
+            }
+        };
+
+        let restored = initialize_bitcoin_spv(&ledger, config).unwrap();
+        assert_eq!(restored.tip_height(), 1);
+        assert_eq!(restored.tip_hash_bytes(), source_verifier.tip_hash_bytes());
+        assert_eq!(
+            restored.active_headers(1, 1).first().copied(),
+            Some(raw_header.try_into().unwrap())
+        );
+        let read = ledger.store.begin_read();
+        let tip = ledger
+            .store
+            .bitcoin_spv
+            .get_active_tip(&read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tip.height, 1);
+        assert_eq!(tip.block_hash, restored.tip_hash_bytes());
+    }
+
+    #[test]
     fn bitcoin_claim_without_cached_evidence_returns_before_wallet_submission() {
         let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
         let args = NodeArgs {
