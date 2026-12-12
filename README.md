@@ -2,6 +2,8 @@
 
 This repository is a Rust implementation of Fastcoin based on the full RsNano node. It retains RsNano's peer network, Nano-style account ledger, representative voting, RPC, wallet, and work-generation components, then adds Fastcoin-specific behavior in stages.
 
+Read the [Fastcoin whitepaper](WHITEPAPER.md) for the issuance and consensus design. The run instructions below describe the current Rust node and its development status.
+
 ## Status
 
 This is early development. The current node has distinct Fastcoin network profiles, an empty-ledger startup path, and Fastcoin Bitcoin SPV configuration in `config-node.toml`. It validates and persists Bitcoin headers from peers and optional Rust Electrum-compatible providers, retrieves and exchanges bounded claim evidence, verifies claims locally before ledger admission, and records claim outpoints atomically in LMDB. A wallet RPC can submit a claim after local verification; automatic deposit discovery and network bootstrap are still pending. The live profile remains reserved. **Do not use this node for deposits or production funds.**
@@ -49,6 +51,15 @@ The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separ
 ## Bitcoin verification design
 
 Every node verifies Bitcoin evidence against its own header chain and configured confirmation threshold before admitting a claim for voting. Direct connections to Bitcoin SPV providers are optional: a node can obtain headers from configured providers and claim evidence from providers or Fastcoin peers. Provider and peer responses are untrusted inputs and must pass the same local checks.
+
+To configure a direct Electrum-compatible SPV provider, add its endpoint to the generated node config:
+
+```toml
+[node.bitcoin_spv]
+provider_endpoints = ["ssl://electrum.example:50002"]
+```
+
+The provider supplies Bitcoin data; it does not verify claims. A node with no direct provider still performs Bitcoin verification when it receives the required headers and evidence from Fastcoin peers.
 
 The initial implementation is in [`bitcoin_spv`](bitcoin_spv/src/lib.rs). It supports Testnet4, regtest, and mainnet headers, checks proof of work, median time past, difficulty transitions and best-work chain selection, verifies Merkle inclusion and the exact account burn scripts, and exposes an Electrum-compatible provider with endpoint failover. The provider is an optional Rust client; no Electrum or Python verifier process runs alongside the node. Nodes without direct Bitcoin providers can receive headers from Fastcoin peers and validate them locally. Configured providers sync headers and probe backward for a shared ancestor to discover reorgs; they can also fetch candidate transaction evidence for claim-like blocks. All Bitcoin candidates still pass local verification before admission. The node config includes operator-local confirmation defaults (1 for dev, 6 for test, and 1008 for live). Claim-like incoming blocks can request cached evidence from their publishing peer, and wallet claim submissions can request evidence from up to two connected peers; responses are bounded, peer/request matched, reassembled, and cached as untrusted candidates. The evidence cache is capped at 128 MiB and evicts candidates in deterministic key order when full. Block processing verifies cached evidence locally before using the ledger's atomic claim path, which records outpoint ownership and removes it on rollback. A bounded ticker retries unchecked claim blocks when evidence arrives or local confirmations advance. The `submit_bitcoin_claim` wallet RPC verifies cached evidence locally, derives the issuance amount, and submits a signed receive block. On a cache miss it requests candidate evidence from connected peers and any configured provider, then asks the caller to retry. Automatic wallet deposit discovery and public live-network readiness remain pending.
 
