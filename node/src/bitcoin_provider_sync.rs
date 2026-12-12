@@ -16,7 +16,11 @@ use rsnano_ledger::Ledger;
 use rsnano_store_lmdb::BitcoinActiveTip;
 use rsnano_store_lmdb::BitcoinEvidenceKey;
 use rsnano_types::BlockHash;
-use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    sync::Semaphore,
+    task::{JoinHandle, JoinSet},
+};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PROVIDER_HEADER_BATCH: u32 = 2_000;
@@ -100,10 +104,10 @@ impl BitcoinProviderSync {
                             if let Err(error) = sync_provider_batches(
                                 network,
                                 provider.clone(),
-                                &verifier,
-                                &ledger,
-                                &header_update_lock,
-                                &cancellation,
+                                verifier.clone(),
+                                ledger.clone(),
+                                header_update_lock.clone(),
+                                cancellation.clone(),
                                 MAX_PROVIDER_HEADER_BATCH,
                                 next_height,
                                 best_height,
@@ -316,45 +320,13 @@ async fn find_provider_fork(
     }
 }
 
-#[cfg(test)]
-async fn sync_provider_batch(
-    network: BitcoinNetwork,
-    provider: &dyn BitcoinEvidenceProvider,
-    verifier: &BitcoinSpvVerifier,
-    ledger: &Ledger,
-    header_update_lock: &Mutex<()>,
-    start_height: u32,
-    best_height: u32,
-) -> anyhow::Result<Option<u32>> {
-    if start_height > best_height {
-        return Ok(None);
-    }
-    let count = best_height
-        .saturating_sub(start_height)
-        .saturating_add(1)
-        .min(MAX_PROVIDER_HEADER_BATCH);
-    let last_height = start_height
-        .checked_add(count - 1)
-        .ok_or_else(|| anyhow::anyhow!("Bitcoin provider batch height overflow"))?;
-    let headers = provider.fetch_headers(network, start_height, count).await?;
-    apply_provider_headers(
-        verifier,
-        ledger,
-        header_update_lock,
-        count,
-        best_height,
-        last_height,
-        headers,
-    )
-}
-
 async fn sync_provider_batches(
     network: BitcoinNetwork,
     provider: Arc<FailoverBitcoinProvider>,
-    verifier: &BitcoinSpvVerifier,
-    ledger: &Ledger,
-    header_update_lock: &Mutex<()>,
-    cancellation: &CancellationToken,
+    verifier: Arc<BitcoinSpvVerifier>,
+    ledger: Arc<Ledger>,
+    header_update_lock: Arc<Mutex<()>>,
+    cancellation: CancellationToken,
     batch_limit: u32,
     mut start_height: u32,
     best_height: u32,
@@ -363,63 +335,61 @@ async fn sync_provider_batches(
         batch_limit > 0,
         "Bitcoin provider batch limit must be positive"
     );
-    let mut pending: Option<(
+    let mut fetches: JoinSet<(
         u32,
         u32,
-        JoinHandle<Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>>,
-    )> = None;
+        Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>,
+    )> = JoinSet::new();
 
     while start_height <= best_height && !cancellation.is_cancelled() {
-        let (batch_start, count, fetch) = match pending.take() {
-            Some(batch) => batch,
-            None => {
-                let count = provider_batch_count(start_height, best_height, batch_limit);
-                (
-                    start_height,
-                    count,
-                    spawn_provider_header_batch(provider.clone(), network, start_height, count),
-                )
-            }
+        let (batch_start, count, headers) = if fetches.is_empty() {
+            let count = provider_batch_count(start_height, best_height, batch_limit);
+            let headers = provider.fetch_headers(network, start_height, count).await?;
+            (start_height, count, headers)
+        } else {
+            let (batch_start, count, headers) = fetches
+                .join_next()
+                .await
+                .expect("non-empty header fetch set")?;
+            (batch_start, count, headers?)
         };
-        let headers = fetch.await??;
         let last_height = batch_start
             .checked_add(count - 1)
             .ok_or_else(|| anyhow::anyhow!("Bitcoin provider batch height overflow"))?;
-        let next_start = (last_height < best_height).then_some(last_height + 1);
+        let next_start = (last_height < best_height).then(|| last_height + 1);
 
         // Fetch the next batch while this one is validated and written to LMDB.
-        let mut finished = next_start.is_none() || cancellation.is_cancelled();
         if let Some(next_start) = next_start.filter(|_| !cancellation.is_cancelled()) {
             let next_count = provider_batch_count(next_start, best_height, batch_limit);
-            pending = Some((
+            spawn_provider_header_batch(
+                &mut fetches,
+                provider.clone(),
+                network,
                 next_start,
                 next_count,
-                spawn_provider_header_batch(provider.clone(), network, next_start, next_count),
-            ));
+            );
             start_height = next_start;
-            finished = false;
         }
 
-        if let Err(error) = apply_provider_headers(
-            verifier,
-            ledger,
-            header_update_lock,
-            count,
-            best_height,
-            last_height,
-            headers,
-        ) {
-            if let Some((_, _, fetch)) = pending.take() {
-                fetch.abort();
-            }
-            return Err(error);
-        }
-        if finished {
+        let apply_verifier = verifier.clone();
+        let apply_ledger = ledger.clone();
+        let apply_header_update_lock = header_update_lock.clone();
+        let apply_cancellation = cancellation.clone();
+        tokio::task::spawn_blocking(move || {
+            apply_provider_headers(
+                &apply_verifier,
+                &apply_ledger,
+                &apply_header_update_lock,
+                &apply_cancellation,
+                count,
+                headers,
+            )
+        })
+        .await??;
+
+        if next_start.is_none() || cancellation.is_cancelled() {
             break;
         }
-    }
-    if let Some((_, _, fetch)) = pending {
-        fetch.abort();
     }
     Ok(())
 }
@@ -432,23 +402,30 @@ fn provider_batch_count(start_height: u32, best_height: u32, batch_limit: u32) -
 }
 
 fn spawn_provider_header_batch(
+    fetches: &mut JoinSet<(
+        u32,
+        u32,
+        Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>,
+    )>,
     provider: Arc<FailoverBitcoinProvider>,
     network: BitcoinNetwork,
     start_height: u32,
     count: u32,
-) -> JoinHandle<Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>> {
-    tokio::spawn(async move { provider.fetch_headers(network, start_height, count).await })
+) {
+    fetches.spawn(async move {
+        let headers = provider.fetch_headers(network, start_height, count).await;
+        (start_height, count, headers)
+    });
 }
 
 fn apply_provider_headers(
     verifier: &BitcoinSpvVerifier,
     ledger: &Ledger,
     header_update_lock: &Mutex<()>,
+    cancellation: &CancellationToken,
     count: u32,
-    best_height: u32,
-    last_height: u32,
     headers: Vec<[u8; 80]>,
-) -> anyhow::Result<Option<u32>> {
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         headers.len() == count as usize,
         "Bitcoin provider returned {} headers for a requested batch of {count}",
@@ -457,6 +434,9 @@ fn apply_provider_headers(
 
     for raw_header in headers {
         let _update_guard = header_update_lock.lock().unwrap();
+        if cancellation.is_cancelled() {
+            break;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -468,7 +448,7 @@ fn apply_provider_headers(
         persist_header(ledger, &staged, &raw_header)?;
         verifier.commit_staged_header(staged)?;
     }
-    Ok((last_height < best_height).then_some(last_height + 1))
+    Ok(())
 }
 
 pub(crate) fn persist_header(
@@ -528,6 +508,7 @@ mod tests {
         consensus::serialize, hashes::Hash, pow::CompactTarget, transaction,
     };
     use fastcoin_bitcoin_spv::{BitcoinTransaction, ClaimStatus, MerkleProof, decode_candidate};
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -541,6 +522,30 @@ mod tests {
 
     struct FakeHeaderProvider {
         headers: Vec<[u8; 80]>,
+        stall_at: Option<u32>,
+        stall_started: Option<Arc<std::sync::atomic::AtomicBool>>,
+        stalled_fetch_dropped: Option<Arc<std::sync::atomic::AtomicBool>>,
+        observe_tip: Option<(Arc<Ledger>, Arc<std::sync::atomic::AtomicU32>, Arc<Notify>)>,
+    }
+
+    impl FakeHeaderProvider {
+        fn new(headers: Vec<[u8; 80]>) -> Self {
+            Self {
+                headers,
+                stall_at: None,
+                stall_started: None,
+                stalled_fetch_dropped: None,
+                observe_tip: None,
+            }
+        }
+    }
+
+    struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     #[async_trait]
@@ -562,6 +567,30 @@ mod tests {
             start_height: u32,
             count: u32,
         ) -> Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError> {
+            if start_height > 1 {
+                if let Some((ledger, observed_tip, request_started)) = &self.observe_tip {
+                    let txn = ledger.store.begin_read();
+                    let tip = ledger
+                        .store
+                        .bitcoin_spv
+                        .get_active_tip(&txn)
+                        .unwrap()
+                        .map(|tip| tip.height)
+                        .unwrap_or(0);
+                    observed_tip.store(tip, std::sync::atomic::Ordering::SeqCst);
+                    request_started.notify_one();
+                }
+            }
+            if self.stall_at == Some(start_height) {
+                if let Some(started) = &self.stall_started {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _drop_signal = self
+                    .stalled_fetch_dropped
+                    .as_ref()
+                    .map(|flag| DropSignal(flag.clone()));
+                std::future::pending::<()>().await;
+            }
             let start = usize::try_from(start_height.saturating_sub(1)).unwrap();
             let end = start.saturating_add(count as usize);
             self.headers
@@ -685,25 +714,26 @@ mod tests {
     async fn provider_header_is_locally_validated_and_persisted_as_active() {
         let header = mine_regtest_child(true);
         let raw_header: [u8; 80] = serialize(&header).try_into().unwrap();
-        let provider = FakeHeaderProvider {
-            headers: vec![raw_header],
-        };
-        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
-        let ledger = Ledger::new_null();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
+            FakeHeaderProvider::new(vec![raw_header]),
+        )]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
 
-        let next_height = sync_provider_batch(
+        sync_provider_batches(
             BitcoinNetwork::Regtest,
-            &provider,
-            &verifier,
-            &ledger,
-            &Mutex::new(()),
+            provider,
+            verifier.clone(),
+            ledger.clone(),
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            MAX_PROVIDER_HEADER_BATCH,
             1,
             1,
         )
         .await
         .unwrap();
 
-        assert_eq!(next_height, None);
         assert_eq!(verifier.tip_height(), 1);
         let header_hash = header.block_hash().to_byte_array();
         assert_eq!(verifier.active_hash_bytes(1), Some(header_hash));
@@ -725,33 +755,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_header_batches_are_fetched_ahead_and_applied_in_order() {
+    async fn next_header_batch_is_requested_before_current_batch_is_applied() {
         let first = mine_regtest_child(true);
         let second = mine_regtest_header(first.block_hash(), first.time + 600);
         let headers = [first, second]
             .into_iter()
             .map(|header| serialize(&header).try_into().unwrap())
             .collect();
-        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
-            FakeHeaderProvider { headers },
-        )]));
-        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
-        let ledger = Ledger::new_null();
+        let ledger = Arc::new(Ledger::new_null());
+        let observed_tip = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let request_started = Arc::new(Notify::new());
+        let mut fake_provider = FakeHeaderProvider::new(headers);
+        fake_provider.observe_tip = Some((
+            ledger.clone(),
+            observed_tip.clone(),
+            request_started.clone(),
+        ));
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake_provider)]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let header_update_lock = Arc::new(Mutex::new(()));
+        let (lock_held_tx, lock_held_rx) = tokio::sync::oneshot::channel();
+        let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel();
+        let lock_holder = {
+            let header_update_lock = header_update_lock.clone();
+            std::thread::spawn(move || {
+                let _guard = header_update_lock.lock().unwrap();
+                let _ = lock_held_tx.send(());
+                // Release even if a regression blocks the current-thread runtime.
+                let _ = release_lock_rx.recv_timeout(Duration::from_secs(3));
+            })
+        };
+        lock_held_rx.await.unwrap();
 
-        sync_provider_batches(
+        let sync = tokio::spawn(sync_provider_batches(
             BitcoinNetwork::Regtest,
             provider,
-            &verifier,
-            &ledger,
-            &Mutex::new(()),
-            &CancellationToken::new(),
+            verifier.clone(),
+            ledger.clone(),
+            header_update_lock.clone(),
+            CancellationToken::new(),
             1,
             1,
             2,
-        )
-        .await
-        .unwrap();
+        ));
+        tokio::time::timeout(Duration::from_secs(2), request_started.notified())
+            .await
+            .expect("second provider request should start while header application is blocked");
+        release_lock_tx.send(()).unwrap();
+        lock_holder.join().unwrap();
+        sync.await.unwrap().unwrap();
 
+        assert_eq!(
+            observed_tip.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the second request should start before the first header is persisted"
+        );
         assert_eq!(verifier.tip_height(), 2);
         let txn = ledger.store.begin_read();
         let active_tip = ledger
@@ -768,21 +826,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aborting_header_sync_drops_pending_provider_fetch() {
+        let header = mine_regtest_child(true);
+        let raw_header: [u8; 80] = serialize(&header).try_into().unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fake_provider = FakeHeaderProvider {
+            stall_at: Some(2),
+            stall_started: Some(started.clone()),
+            stalled_fetch_dropped: Some(dropped.clone()),
+            ..FakeHeaderProvider::new(vec![raw_header, raw_header])
+        };
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake_provider)]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
+        let cancellation = CancellationToken::new();
+        let sync = tokio::spawn(sync_provider_batches(
+            BitcoinNetwork::Regtest,
+            provider,
+            verifier,
+            ledger,
+            Arc::new(Mutex::new(())),
+            cancellation.clone(),
+            1,
+            1,
+            2,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second provider request should start");
+        cancellation.cancel();
+        sync.abort();
+        let _ = sync.await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping header sync should abort its pending request");
+    }
+
+    #[tokio::test]
     async fn invalid_provider_header_does_not_advance_or_persist_chain_tip() {
         let header = mine_regtest_child(false);
         let raw_header: [u8; 80] = serialize(&header).try_into().unwrap();
-        let provider = FakeHeaderProvider {
-            headers: vec![raw_header],
-        };
-        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
-        let ledger = Ledger::new_null();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
+            FakeHeaderProvider::new(vec![raw_header]),
+        )]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
 
-        let result = sync_provider_batch(
+        let result = sync_provider_batches(
             BitcoinNetwork::Regtest,
-            &provider,
-            &verifier,
-            &ledger,
-            &Mutex::new(()),
+            provider,
+            verifier.clone(),
+            ledger.clone(),
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            MAX_PROVIDER_HEADER_BATCH,
             1,
             1,
         )
