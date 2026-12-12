@@ -352,23 +352,33 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		bool inserted{};
 		{
 			auto transaction = ctx.ledger.store.tx_begin_write ();
+			std::vector<nano::account> relevant_accounts;
 			for (auto const & output : outputs)
 			{
 				auto const account = burn_script_account (output.script);
-				if (!account || !ctx.ledger.store.account.get (transaction, *account))
+				if (!account || !ctx.ledger.store.account.get (transaction, *account)
+				|| std::find (relevant_accounts.begin (), relevant_accounts.end (), *account) != relevant_accounts.end ())
 					continue;
-				auto const existing = ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, *account, txid);
-				if (existing && existing->raw_transaction == body)
-					continue;
-				nano::store::ledger::fastcoin_bitcoin_candidate candidate;
-				candidate.bitcoin_genesis = genesis;
-				candidate.account = *account;
-				candidate.txid = txid;
-				candidate.raw_transaction = body;
-				candidate.peer_received = true;
-				ctx.ledger.store.fastcoin_bitcoin_candidate.put (transaction, candidate, 1'000);
-				if (ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, *account, txid))
-					inserted = true;
+				relevant_accounts.push_back (*account);
+			}
+			if (!relevant_accounts.empty () && ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
+			nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds))
+			{
+				for (auto const & account : relevant_accounts)
+				{
+					auto const existing = ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+					if (existing && existing->raw_transaction == body)
+						continue;
+					nano::store::ledger::fastcoin_bitcoin_candidate candidate;
+					candidate.bitcoin_genesis = genesis;
+					candidate.account = account;
+					candidate.txid = txid;
+					candidate.raw_transaction = body;
+					candidate.peer_received = true;
+					ctx.ledger.store.fastcoin_bitcoin_candidate.put (transaction, candidate, 1'000);
+					if (ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid))
+						inserted = true;
+				}
 			}
 		}
 		if (inserted)
@@ -415,12 +425,12 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		ctx.condition.notify_all ();
 		return false;
 	}
-	auto const existing = ctx.ledger.store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid);
+	auto const existing = ctx.ledger.store.fastcoin_bitcoin_evidence.get_for_inclusion (transaction, genesis, txid, evidence->inclusion_block_hash);
 	if (existing && *existing == *evidence)
 		return false;
 	evidence->received_at = 0;
 	ctx.ledger.store.fastcoin_bitcoin_evidence.put (transaction, *evidence);
-	ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, genesis, txid);
+	ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, genesis, txid, evidence->inclusion_block_hash);
 	transaction.commit ();
 	nano::block_hash link{};
 	std::reverse_copy (txid.begin (), txid.end (), link.bytes.begin ());
@@ -949,7 +959,7 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidenc
 				&& info.block->link_field ().value_or (0).as_block_hash () == requested_hash;
 			});
 			if (!has_matching_claim)
-				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, stored.bitcoin_genesis, stored.txid);
+				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, stored.bitcoin_genesis, stored.txid, stored.inclusion_block_hash);
 		}
 		for (auto const & evidence : pending)
 		{
@@ -1092,7 +1102,7 @@ void topo_strategy::promote_pending_bitcoin_evidence ()
 			auto const now = nano::seconds_since_epoch ();
 			if (evidence.received_at != 0 && now > evidence.received_at && now - evidence.received_at > 24 * 60 * 60)
 			{
-				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, evidence.bitcoin_genesis, evidence.txid);
+				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
 				continue;
 			}
 			nano::block_hash link{};
@@ -1115,14 +1125,14 @@ void topo_strategy::promote_pending_bitcoin_evidence ()
 				{
 					evidence.received_at = 0;
 					ctx.ledger.store.fastcoin_bitcoin_evidence.put (transaction, evidence);
-					ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, evidence.bitcoin_genesis, evidence.txid);
+					ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
 					if (has_claim)
 						trigger.push_back (link);
 					relay.push_back (std::move (evidence));
 					break;
 				}
 				case nano::fastcoin::bitcoin_evidence_result::invalid:
-					ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, evidence.bitcoin_genesis, evidence.txid);
+					ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
 					break;
 				case nano::fastcoin::bitcoin_evidence_result::missing_header:
 				case nano::fastcoin::bitcoin_evidence_result::inactive_chain:

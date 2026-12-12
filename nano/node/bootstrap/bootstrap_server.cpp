@@ -525,9 +525,14 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 
 		nano::bitcoin::hash_bytes txid{};
 		std::reverse_copy (hash.bytes.begin (), hash.bytes.end (), txid.begin ());
-		auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, bitcoin_genesis, txid);
-		if (!evidence)
+		auto evidences = store.fastcoin_bitcoin_evidence.get_all (transaction, bitcoin_genesis, txid);
+		if (evidences.empty ())
 			continue;
+		auto evidence = std::find_if (evidences.begin (), evidences.end (), [&] (auto const & candidate) {
+			return store.fastcoin_bitcoin_header.best_active_hash (transaction, bitcoin_genesis, candidate.inclusion_height) == candidate.inclusion_block_hash;
+		});
+		if (evidence == evidences.end ())
+			evidence = evidences.begin ();
 
 		std::vector<uint8_t> record;
 		nano::vectorstream stream{ record };

@@ -35,10 +35,14 @@ class fastcoin_bitcoin_evidence_view
 public:
 	explicit fastcoin_bitcoin_evidence_view (nano::store::backend &, nano::store::table = nano::store::table::fastcoin_bitcoin_evidence);
 
-	/** Store or replace an evidence record by (Bitcoin genesis, txid). */
+	/** Store or replace one inclusion proof by (Bitcoin genesis, txid, block hash). */
 	void put (nano::store::write_transaction const &, fastcoin_bitcoin_evidence const &);
+	/** Return every retained inclusion proof for a transaction, including legacy single-proof records. */
+	std::vector<fastcoin_bitcoin_evidence> get_all (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid) const;
+	std::optional<fastcoin_bitcoin_evidence> get_for_inclusion (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, nano::bitcoin::hash_bytes const & block_hash) const;
 	std::optional<fastcoin_bitcoin_evidence> get (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid) const;
 	bool del (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid);
+	bool del_inclusion (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, nano::bitcoin::hash_bytes const & block_hash);
 	/** Insert into a bounded pending table, evicting its oldest record when full. */
 	bool put_if_capacity (nano::store::write_transaction const &, fastcoin_bitcoin_evidence const &, size_t max_records, std::optional<fastcoin_bitcoin_evidence> * evicted = nullptr);
 	std::vector<fastcoin_bitcoin_evidence> all (nano::store::transaction const &) const;

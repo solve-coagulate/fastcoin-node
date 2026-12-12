@@ -307,6 +307,8 @@ TEST (fastcoin_bitcoin_evidence_validation, checks_merkle_proof_maturity_and_bur
 		ASSERT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, inclusion), nano::fastcoin::bitcoin_header_result::valid);
 		auto const extension = mine_regtest_header (genesis.bitcoin_genesis, 2, inclusion.hash, {}, 1'296'689'802);
 		ASSERT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, extension), nano::fastcoin::bitcoin_header_result::valid);
+		auto const side_fork = mine_regtest_header (genesis.bitcoin_genesis, 1, genesis.hash, inclusion_root, 1'296'689'203);
+		ASSERT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, side_fork), nano::fastcoin::bitcoin_header_result::valid);
 
 		evidence.bitcoin_genesis = genesis.bitcoin_genesis;
 		evidence.txid = txid;
@@ -315,6 +317,11 @@ TEST (fastcoin_bitcoin_evidence_validation, checks_merkle_proof_maturity_and_bur
 		evidence.inclusion_block_hash = inclusion.hash;
 		evidence.transaction_position = 0;
 		evidence.merkle_branch = { sibling };
+		auto stale_fork_evidence = evidence;
+		stale_fork_evidence.inclusion_block_hash = side_fork.hash;
+		store->fastcoin_bitcoin_evidence.put (txn, stale_fork_evidence);
+		store->fastcoin_bitcoin_evidence.put (txn, evidence);
+		EXPECT_EQ (nano::fastcoin::validate_bitcoin_evidence (*store, txn, genesis.bitcoin_genesis, stale_fork_evidence, 1), nano::fastcoin::bitcoin_evidence_result::inactive_chain);
 		EXPECT_EQ (nano::fastcoin::validate_bitcoin_evidence (*store, txn, genesis.bitcoin_genesis, evidence, 3), nano::fastcoin::bitcoin_evidence_result::immature);
 		EXPECT_EQ (nano::fastcoin::validate_bitcoin_evidence (*store, txn, genesis.bitcoin_genesis, evidence, 2), nano::fastcoin::bitcoin_evidence_result::valid);
 
@@ -336,7 +343,7 @@ TEST (fastcoin_bitcoin_evidence_validation, checks_merkle_proof_maturity_and_bur
 	nano::fastcoin::stored_bitcoin_claim_verifier verifier{ *store, "regtest", 2, source };
 	auto const result = verifier.verify_state_claim (owner.pub, link);
 	EXPECT_EQ (result.status, nano::fastcoin::claim_verification_status::valid);
-	EXPECT_EQ (source->calls, 1);
+	EXPECT_EQ (source->calls, 0);
 	ASSERT_EQ (result.outputs.size (), 2);
 	EXPECT_EQ (result.outputs[0].vout, 0);
 	EXPECT_EQ (result.outputs[0].raw_amount, *nano::fastcoin::amount_from_satoshis (1));

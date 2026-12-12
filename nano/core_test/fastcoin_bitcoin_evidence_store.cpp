@@ -77,6 +77,37 @@ TEST (fastcoin_bitcoin_evidence_store, rejects_invalid_record_bounds)
 	EXPECT_THROW (store->fastcoin_bitcoin_evidence.put (tx, evidence), std::invalid_argument);
 }
 
+TEST (fastcoin_bitcoin_evidence_store, retains_and_deletes_each_inclusion_independently)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto first = sample_evidence (0x11, 0x22);
+	auto second = first;
+	second.inclusion_height++;
+	second.inclusion_block_hash.fill (0x66);
+	{
+		auto tx = store->tx_begin_write ();
+		store->fastcoin_bitcoin_evidence.put (tx, first);
+		store->fastcoin_bitcoin_evidence.put (tx, second);
+	}
+	{
+		auto tx = store->tx_begin_read ();
+		auto const all = store->fastcoin_bitcoin_evidence.get_all (tx, first.bitcoin_genesis, first.txid);
+		ASSERT_EQ (all.size (), 2);
+		EXPECT_TRUE (store->fastcoin_bitcoin_evidence.get_for_inclusion (tx, first.bitcoin_genesis, first.txid, first.inclusion_block_hash) == first);
+		EXPECT_TRUE (store->fastcoin_bitcoin_evidence.get_for_inclusion (tx, second.bitcoin_genesis, second.txid, second.inclusion_block_hash) == second);
+	}
+	{
+		auto tx = store->tx_begin_write ();
+		EXPECT_TRUE (store->fastcoin_bitcoin_evidence.del_inclusion (tx, first.bitcoin_genesis, first.txid, first.inclusion_block_hash));
+	}
+	{
+		auto tx = store->tx_begin_read ();
+		auto const all = store->fastcoin_bitcoin_evidence.get_all (tx, first.bitcoin_genesis, first.txid);
+		ASSERT_EQ (all.size (), 1);
+		EXPECT_EQ (all.front (), second);
+	}
+}
+
 TEST (fastcoin_pending_bitcoin_evidence, evicts_oldest_record_when_full)
 {
 	auto store = nano::test::make_store (test_store_path ());
@@ -101,5 +132,56 @@ TEST (fastcoin_pending_bitcoin_evidence, evicts_oldest_record_when_full)
 		EXPECT_TRUE (store->fastcoin_pending_bitcoin_evidence.get (tx, middle.bitcoin_genesis, middle.txid));
 		EXPECT_TRUE (store->fastcoin_pending_bitcoin_evidence.get (tx, newest.bitcoin_genesis, newest.txid));
 		EXPECT_EQ (store->fastcoin_pending_bitcoin_evidence.count (tx), 2);
+	}
+}
+
+TEST (fastcoin_pending_bitcoin_evidence, evicts_one_inclusion_without_deleting_its_sibling)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto first = sample_evidence (0x11, 0x21);
+	first.received_at = 10;
+	auto second = first;
+	second.inclusion_block_hash.fill (0x66);
+	second.received_at = 20;
+	{
+		auto tx = store->tx_begin_write ();
+		ASSERT_TRUE (store->fastcoin_pending_bitcoin_evidence.put_if_capacity (tx, first, 1));
+		std::optional<nano::store::ledger::fastcoin_bitcoin_evidence> evicted;
+		ASSERT_TRUE (store->fastcoin_pending_bitcoin_evidence.put_if_capacity (tx, second, 1, &evicted));
+		ASSERT_TRUE (evicted);
+		EXPECT_EQ (evicted->inclusion_block_hash, first.inclusion_block_hash);
+	}
+	{
+		auto tx = store->tx_begin_read ();
+		EXPECT_FALSE (store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (tx, first.bitcoin_genesis, first.txid, first.inclusion_block_hash));
+		EXPECT_EQ (store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (tx, second.bitcoin_genesis, second.txid, second.inclusion_block_hash), second);
+	}
+}
+
+TEST (fastcoin_bitcoin_peer_replay, suppresses_replays_until_expiry_and_is_bounded)
+{
+	auto const path = test_store_path ();
+	auto store = nano::test::make_store (path);
+	auto first = sample_evidence (0x11, 0x21);
+	auto second = sample_evidence (0x11, 0x22);
+	{
+		auto tx = store->tx_begin_write ();
+		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 100, 50, 1));
+		EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 120, 50, 1));
+	}
+	store.reset ();
+	store = nano::test::make_store (path);
+	{
+		auto tx = store->tx_begin_write ();
+		EXPECT_FALSE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 120, 50, 1));
+	}
+	{
+		auto tx = store->tx_begin_write ();
+		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, second.bitcoin_genesis, second.txid, 130, 50, 1));
+	}
+	{
+		auto tx = store->tx_begin_write ();
+		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, first.bitcoin_genesis, first.txid, 151, 50, 1));
+		EXPECT_TRUE (store->fastcoin_bitcoin_peer_replay.try_record (tx, second.bitcoin_genesis, second.txid, 151, 50, 1));
 	}
 }

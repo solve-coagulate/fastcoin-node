@@ -36,6 +36,7 @@ enum class table
 	fastcoin_bitcoin_headers,
 	fastcoin_bitcoin_header_chain,
 	fastcoin_bitcoin_candidates,
+	fastcoin_bitcoin_peer_replays,
 };
 
 std::string_view to_string (table);

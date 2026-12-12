@@ -620,10 +620,14 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 			bool evidence_exists{};
 			{
 				auto transaction = store.tx_begin_read ();
-				if (auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid))
+				for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, txid))
 				{
-					auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, *evidence, config.fastcoin_bitcoin_required_confirmations);
-					evidence_exists = validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature;
+					auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+					if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
+					{
+						evidence_exists = true;
+						break;
+					}
 				}
 				if (!evidence_exists)
 					existing_candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
@@ -850,10 +854,14 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 	std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
 	{
 		auto transaction = store.tx_begin_read ();
-		if (store.fastcoin_bitcoin_evidence.get (transaction, result.bitcoin_genesis, result.txid))
+		for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, result.bitcoin_genesis, result.txid))
 		{
-			result.status = claim_verification_status::valid_immature;
-			return result;
+			auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, result.bitcoin_genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+			if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
+			{
+				result.status = validation == nano::fastcoin::bitcoin_evidence_result::valid ? claim_verification_status::valid : claim_verification_status::valid_immature;
+				return result;
+			}
 		}
 	}
 	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
@@ -967,9 +975,9 @@ nano::link const & link, uint32_t expected_height, std::string const & server, s
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
 	{
 		auto transaction = store.tx_begin_read ();
-		if (auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid))
+		for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, txid))
 		{
-			auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, *evidence, config.fastcoin_bitcoin_required_confirmations);
+			auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
 			if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
 				return;
 		}
@@ -1255,8 +1263,10 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 				{
 					nano::bitcoin::hash_bytes txid{};
 					std::reverse_copy (state->hashables.link.bytes.begin (), state->hashables.link.bytes.end (), txid.begin ());
-					auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, txid);
-					auto const height = evidence ? static_cast<int64_t> (evidence->inclusion_height) : int64_t{ 0 };
+					auto const evidences = store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, txid);
+					auto const height = evidences.empty () ? int64_t{ 0 } : static_cast<int64_t> (std::max_element (evidences.begin (), evidences.end (), [] (auto const & lhs, auto const & rhs) {
+						return lhs.inclusion_height < rhs.inclusion_height;
+					})->inclusion_height);
 					candidates[state->hashables.link] = std::max (candidates[state->hashables.link], height);
 				}
 				hash = block->previous ();
@@ -1337,8 +1347,9 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		std::optional<std::vector<uint8_t>> raw;
 		{
 			auto transaction = store.tx_begin_read ();
-			if (auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, expected_txid))
-				raw = evidence->raw_transaction;
+			auto const evidences = store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, expected_txid);
+			if (!evidences.empty ())
+				raw = evidences.front ().raw_transaction;
 			else if (auto const candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, expected_txid))
 				raw = candidate->raw_transaction;
 		}
@@ -1396,9 +1407,16 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		if (deposit.proof_verified)
 		{
 			auto transaction = store.tx_begin_read ();
-			auto const evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, expected_txid);
-			if (evidence && tip && *tip >= evidence->inclusion_height)
-				deposit.confirmations = *tip - evidence->inclusion_height + 1;
+			for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, expected_txid))
+			{
+				auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+				if ((validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
+				&& tip && *tip >= evidence.inclusion_height)
+				{
+					deposit.confirmations = *tip - evidence.inclusion_height + 1;
+					break;
+				}
+			}
 		}
 		else if (hinted_height <= 0)
 		{

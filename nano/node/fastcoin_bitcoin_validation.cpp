@@ -507,11 +507,11 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 	result.bitcoin_genesis = genesis;
 	std::reverse_copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
 	result.status = claim_verification_status::not_yet_synced;
-	auto evidence = [&] {
+	auto evidences = [&] {
 		auto transaction = store.tx_begin_read ();
-		return store.fastcoin_bitcoin_evidence.get (transaction, genesis, result.txid);
+		return store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, result.txid);
 	}();
-	if (!evidence && primary)
+	if (evidences.empty () && primary)
 	{
 		// The configured source is an evidence discoverer, not a claim authority.
 		// Its positive verdict is ignored; only locally stored data can establish
@@ -532,22 +532,62 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 			// A source failure must not mask evidence that can be checked locally.
 		}
 		auto transaction = store.tx_begin_read ();
-		evidence = store.fastcoin_bitcoin_evidence.get (transaction, genesis, result.txid);
+		evidences = store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, result.txid);
 	}
-	if (!evidence)
+	if (evidences.empty ())
 		return result;
-	auto transaction = store.tx_begin_read ();
-	auto const proof = validate_bitcoin_evidence (store, transaction, genesis, *evidence, required_confirmations);
-	if (proof == bitcoin_evidence_result::missing_header)
+	std::optional<nano::store::ledger::fastcoin_bitcoin_evidence> selected;
+	bitcoin_evidence_result proof{ bitcoin_evidence_result::invalid };
+	bool has_unresolved{};
+	for (unsigned attempt = 0; attempt < 2; ++attempt)
+	{
+		selected.reset ();
+		proof = bitcoin_evidence_result::invalid;
+		has_unresolved = false;
+		auto transaction = store.tx_begin_read ();
+		for (auto const & candidate : evidences)
+		{
+			auto const candidate_result = validate_bitcoin_evidence (store, transaction, genesis, candidate, required_confirmations);
+			if (candidate_result == bitcoin_evidence_result::valid)
+			{
+				selected = candidate;
+				proof = candidate_result;
+				break;
+			}
+			if (candidate_result == bitcoin_evidence_result::immature)
+			{
+				selected = candidate;
+				proof = candidate_result;
+			}
+			else if (candidate_result == bitcoin_evidence_result::missing_header || candidate_result == bitcoin_evidence_result::inactive_chain)
+			{
+				has_unresolved = true;
+			}
+		}
+		if (selected || !has_unresolved || !primary || attempt != 0)
+			break;
+		try
+		{
+			(void) primary->verify_state_claim (account, link);
+		}
+		catch (...)
+		{
+			// The stored proof remains unresolved until headers or fresher evidence arrive.
+		}
+		auto refresh_transaction = store.tx_begin_read ();
+		evidences = store.fastcoin_bitcoin_evidence.get_all (refresh_transaction, genesis, result.txid);
+	}
+	if (!selected && has_unresolved)
 		return result;
-	if (proof == bitcoin_evidence_result::invalid)
+	if (!selected)
 	{
 		result.status = claim_verification_status::invalid;
 		return result;
 	}
+	auto const & evidence = *selected;
 	nano::bitcoin::hash_bytes parsed_txid{};
 	std::vector<bitcoin_transaction_output> parsed_outputs;
-	if (!parse_bitcoin_transaction (evidence->raw_transaction, parsed_txid, parsed_outputs) || parsed_txid != result.txid)
+	if (!parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, parsed_outputs) || parsed_txid != result.txid)
 	{
 		result.status = claim_verification_status::invalid;
 		return result;
