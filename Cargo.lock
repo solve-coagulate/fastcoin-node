@@ -4600,6 +4600,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "clap",
+ "fastcoin_bitcoin_spv",
  "rand 0.10.1",
  "rsnano_daemon",
  "rsnano_ledger",

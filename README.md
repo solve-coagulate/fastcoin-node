@@ -15,38 +15,45 @@ See [the implementation plan and recorded decisions](docs/fastcoin-rust-plan.md)
 Install the stable Rust toolchain, then build the Fastcoin binary:
 
 ```sh
-cargo build -p rsnano_cli --features fastcoin --bin fastcoin_node
+cargo build -p rsnano_cli --features fastcoin --bin rsfast
 ```
 
 Run a local development profile:
 
 ```sh
-cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-dev node run
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-dev node run
 ```
 
 Print a test-profile node config (Testnet4 with six local confirmations):
 
 ```sh
-cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test config default --node --use-defaults
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-test config default --node --use-defaults
 ```
 
 Run the Fastcoin test profile:
 
 ```sh
-cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test node run
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-test node run
 ```
 
 For an isolated test node with its own data directory, generate the profile config into that directory and start the node with the same profile:
 
 ```sh
 mkdir -p ./fastcoin-test-data
-cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test config default --node --use-defaults > ./fastcoin-test-data/config-node.toml
-cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fastcoin-test --data-path ./fastcoin-test-data node run
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-test config default --node --use-defaults > ./fastcoin-test-data/config-node.toml
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-test --data-path ./fastcoin-test-data node run
 ```
 
 The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin `provider_endpoints` empty; configure one or more Rust Electrum-compatible endpoints under `[node.bitcoin_spv]` when direct Bitcoin data is wanted. The Fastcoin seed does not relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
 
 The `fastcoin-dev`, `fastcoin-test`, and `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile uses Bitcoin mainnet and the active network's zero-valued Fastcoin identity. The reference seed `198.44.11.15` is configured for all Fastcoin profiles. The ledger starts with no accounts and no premine.
+
+Print the Bitcoin burn address for a Fastcoin account (select the matching Bitcoin network explicitly):
+
+```sh
+cargo run -p rsnano_cli --features fastcoin --bin rsfast -- utils bitcoin-burn-address \
+  --account fast_... --bitcoin-network testnet4
+```
 
 ## Bitcoin verification design
 

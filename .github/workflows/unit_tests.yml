@@ -80,9 +80,9 @@ jobs:
           shared-key: fastcoin-tests
 
       - name: Build Fastcoin binary
-        run: cargo build -p rsnano_cli --features fastcoin --bin fastcoin_node
+        run: cargo build -p rsnano_cli --features fastcoin --bin rsfast
 
       - name: Test Fastcoin CLI and SPV crate
         run: |
-          cargo test -p rsnano_cli --features fastcoin --bin fastcoin_node
+          cargo test -p rsnano_cli --features fastcoin --bin rsfast
           cargo test -p fastcoin_bitcoin_spv

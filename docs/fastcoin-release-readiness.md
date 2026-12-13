@@ -58,7 +58,7 @@ header-sync measurement. The corresponding artifact is
 
 - [x] Document Fastcoin's LMDB durability default, alternatives, and standard
   full-resync recovery path.
-- [x] Add CI that explicitly builds and tests `fastcoin_node` with the Fastcoin
+- [x] Add CI that explicitly builds and tests `rsfast` with the Fastcoin
   feature, plus the Fastcoin SPV crate.
 - [x] Refresh `docs/fastcoin-rust-plan.md` with the current testnet result and
   keep mainnet-header benchmark data separate.

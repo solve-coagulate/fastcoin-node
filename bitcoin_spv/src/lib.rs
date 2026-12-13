@@ -4,6 +4,7 @@
 //! validate it against their own Bitcoin header chain before a claim can be
 //! admitted or voted for.
 
+mod burn_address;
 mod claim;
 mod config;
 mod evidence;
@@ -13,6 +14,7 @@ mod header_chain;
 mod provider;
 mod verifier;
 
+pub use burn_address::account_burn_address;
 pub use claim::{
     ClaimBlockError, ClaimError, ClaimOutput, ClaimStatus, SATOSHI_RAW, VerifiedClaim,
     link_bytes_from_txid, txid_from_link_bytes, verify_claim_evidence, verify_claim_outputs,
