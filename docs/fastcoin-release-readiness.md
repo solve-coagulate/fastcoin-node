@@ -28,11 +28,11 @@ header-sync measurement. The corresponding artifact is
 
 ### Bitcoin claim safety and policy
 
-- [ ] Specify how nodes recover when a Bitcoin reorganization removes an
-  already cemented Fastcoin claim and descendants. Preserve the operator-local
-  Bitcoin confirmation threshold; this is not a network-wide quorum setting.
 - [x] Bind the production Fastcoin profile to Bitcoin mainnet while keeping
   provider endpoints and local confirmation thresholds operator-configurable.
+- [x] Document cemented-claim finality: cemented Fastcoin history remains that
+  node's truth across later Bitcoin reorganizations; a new node may reject it
+  against its own Bitcoin view.
 
 ### Evidence and provider operations
 
