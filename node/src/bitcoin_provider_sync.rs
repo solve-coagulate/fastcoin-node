@@ -24,7 +24,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_PROVIDER_HEADER_BATCH: u32 = 2_000;
-const MAX_CONCURRENT_PROVIDER_HEADER_FETCHES: usize = 2;
+const MAX_CONCURRENT_PROVIDER_HEADER_FETCHES: usize = 4;
 const PROVIDER_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_EVIDENCE_FETCHES: usize = 8;
 
@@ -1056,10 +1056,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn electrum_header_lanes_use_separate_connections_concurrently() {
+    async fn electrum_header_lanes_use_four_separate_connections_concurrently() {
         let first = mine_regtest_child(true);
         let second = mine_regtest_header(first.block_hash(), first.time + 600);
-        let raw_headers = [first, second]
+        let third = mine_regtest_header(second.block_hash(), second.time + 600);
+        let fourth = mine_regtest_header(third.block_hash(), third.time + 600);
+        let raw_headers = [first, second, third, fourth]
             .into_iter()
             .map(|header| serialize(&header).try_into().unwrap())
             .collect::<Vec<[u8; 80]>>();
@@ -1074,7 +1076,7 @@ mod tests {
         let server_headers = raw_headers.clone();
         let server = thread::spawn(move || {
             let mut handlers = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let deadline = std::time::Instant::now() + Duration::from_secs(3);
                 let (stream, _) = loop {
                     match listener.accept() {
@@ -1082,7 +1084,7 @@ mod tests {
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(
                                 std::time::Instant::now() < deadline,
-                                "timed out waiting for both Electrum header lanes"
+                                "timed out waiting for all four Electrum header lanes"
                             );
                             thread::sleep(Duration::from_millis(10));
                         }
@@ -1185,28 +1187,27 @@ mod tests {
             CancellationToken::new(),
             1,
             1,
-            2,
+            4,
         ));
-        let mut requested_heights = vec![
-            tokio::time::timeout(Duration::from_secs(2), requested_heights_rx.recv())
-                .await
-                .expect("first Electrum connection should request headers")
-                .unwrap(),
-            tokio::time::timeout(Duration::from_secs(2), requested_heights_rx.recv())
-                .await
-                .expect("second Electrum connection should request headers before release")
-                .unwrap(),
-        ];
+        let mut requested_heights = Vec::new();
+        for _ in 0..4 {
+            requested_heights.push(
+                tokio::time::timeout(Duration::from_secs(2), requested_heights_rx.recv())
+                    .await
+                    .expect("all four Electrum connections should request headers before release")
+                    .unwrap(),
+            );
+        }
         requested_heights.sort_unstable();
-        assert_eq!(requested_heights, [1, 2]);
+        assert_eq!(requested_heights, [1, 2, 3, 4]);
         server_guard.release();
 
         sync.await.unwrap().unwrap();
         server_guard.join();
-        assert_eq!(verifier.tip_height(), 2);
+        assert_eq!(verifier.tip_height(), 4);
         assert_eq!(
-            verifier.active_hash_bytes(2),
-            Some(second.block_hash().to_byte_array())
+            verifier.active_hash_bytes(4),
+            Some(fourth.block_hash().to_byte_array())
         );
     }
 
