@@ -37,6 +37,10 @@ header-sync measurement. The corresponding artifact is
 - [x] Document cemented-claim finality: cemented Fastcoin history remains that
   node's truth across later Bitcoin reorganizations; a new node may reject it
   against its own Bitcoin view.
+- [ ] Run a live claim acceptance test: send a Bitcoin mainnet transaction to
+  the account's burn script, wait for the live profile's 1,008 confirmations,
+  submit and publish the Fastcoin claim, set the claimant's representative to
+  an online live representative, and verify that it votes and cements.
 
 ### Evidence and provider operations
 
