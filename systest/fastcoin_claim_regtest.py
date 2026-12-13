@@ -311,9 +311,9 @@ def run(args, run_dir):
 
         def assert_raw_transaction_fetched(txid):
             count = electrum_proxy.raw_transaction_get_count(txid)
-            # Claim verification and account-history discovery can race and both
-            # request the same raw transaction. The integration contract is that
-            # the txid is fetched, not that those independent paths share a request.
+            # Claim verification can retry this request while headers and proof data
+            # are still syncing. The integration contract is that the txid is fetched,
+            # not that retries share a single provider request.
             assert count >= 1, f"expected a raw Electrum fetch for {txid}, got {count}"
 
         account = rpc("key_create")
