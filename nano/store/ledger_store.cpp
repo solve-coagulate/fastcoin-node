@@ -15,8 +15,8 @@
 #include <nano/store/ledger/extended/account_delegator_by_weight.hpp>
 #include <nano/store/ledger/extended/account_receivable_by_amount.hpp>
 #include <nano/store/ledger/extended/receive_block_by_send_block.hpp>
-#include <nano/store/ledger/final_vote.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/final_vote.hpp>
 #include <nano/store/ledger/online_weight.hpp>
 #include <nano/store/ledger/peer.hpp>
 #include <nano/store/ledger/pending.hpp>

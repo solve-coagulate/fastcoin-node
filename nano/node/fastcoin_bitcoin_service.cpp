@@ -1264,7 +1264,7 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		{
 			try
 			{
-				(void) fetch_state_claim (account, txid, {});
+				(void)fetch_state_claim (account, txid, {});
 			}
 			catch (std::exception const &)
 			{
@@ -1331,7 +1331,7 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 
 		auto const verified = local_verifier.verify_state_claim (account, txid);
 		deposit.proof_verified = verified.status == nano::fastcoin::claim_verification_status::valid
-			|| verified.status == nano::fastcoin::claim_verification_status::valid_immature;
+		|| verified.status == nano::fastcoin::claim_verification_status::valid_immature;
 		deposit.mature = verified.status == nano::fastcoin::claim_verification_status::valid;
 		if (deposit.proof_verified)
 		{

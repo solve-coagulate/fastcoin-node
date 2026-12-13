@@ -78,7 +78,8 @@ uint64_t now_seconds ()
 
 namespace nano::store::ledger
 {
-fastcoin_bitcoin_candidate_view::fastcoin_bitcoin_candidate_view (nano::store::backend & backend_a) : backend{ backend_a }
+fastcoin_bitcoin_candidate_view::fastcoin_bitcoin_candidate_view (nano::store::backend & backend_a) :
+	backend{ backend_a }
 {
 }
 
