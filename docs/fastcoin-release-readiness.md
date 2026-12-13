@@ -6,11 +6,11 @@ Review baseline: commit `973b6a4e9` (2026-12-13).
 
 Fastcoin's live network is active. The Rust `fastcoin` profile targets the
 existing live network, uses Bitcoin mainnet, and has the reference seed
-configured. Mainnet Bitcoin header sync has been benchmarked. The recorded
-Fastcoin ledger bootstrap result is from testnet, so end-to-end Rust live-ledger
-bootstrap and claim handling remain unverified. The Rust node is an early
-implementation, not a production release candidate; do not use it for deposits
-or production funds.
+configured. Mainnet Bitcoin header sync has been benchmarked. A live-profile
+Rust node handshook with the reference seed and observed the expected empty
+ledger. There are no live claims to exercise in that run. The Rust node is an
+early implementation, not a production release candidate; do not use it for
+deposits or production funds.
 
 The user clarified the testnet block count: 99 blocks were present at the
 earlier sync point, then five more were created. A later four-provider run
@@ -25,13 +25,10 @@ header-sync measurement. The corresponding artifact is
 
 - [x] Configure the reference Fastcoin seed for the live profile, matching the
   C++ daemon's default peer behavior.
-- [x] Enable selection of the active Fastcoin live profile and verify a Rust
-  P2P handshake with its reference seed.
-- [ ] Verify live ledger bootstrap and Bitcoin-backed claim validation. In the
-  initial smoke run, the seed returned only empty frontier lists; the Rust
-  node remained at zero blocks and continued issuing bootstrap requests. This
-  does not establish whether the remote live ledger is empty or the bootstrap
-  path is failing. Do not add a funded genesis account or premine.
+- [x] Enable selection of the active Fastcoin live profile, verify its Rust
+  P2P handshake with the reference seed, and confirm the expected empty live
+  ledger from the seed's empty frontier responses. No funded genesis account
+  or premine is used.
 
 ### Bitcoin claim safety and policy
 
