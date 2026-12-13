@@ -20,9 +20,11 @@ header-sync measurement. The corresponding artifact is
 
 ### Network launch and bootstrap
 
-- [ ] Finalize the Fastcoin live protocol identity, seeds, and live startup
-  checks. Do not add a funded genesis account or premine; Fastcoin starts with
-  an empty ledger.
+- [x] Configure the reference Fastcoin seed for the live profile, matching the
+  C++ daemon's default peer behavior.
+- [ ] Exercise live-profile startup and confirm its protocol identity, Bitcoin
+  mainnet binding, seed handshake, and bootstrap behavior. Do not add a funded
+  genesis account or premine; Fastcoin starts with an empty ledger.
 
 ### Bitcoin claim safety and policy
 

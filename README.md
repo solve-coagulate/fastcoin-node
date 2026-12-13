@@ -46,7 +46,7 @@ cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fas
 
 The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin `provider_endpoints` empty; configure one or more Rust Electrum-compatible endpoints under `[node.bitcoin_spv]` when direct Bitcoin data is wanted. The Fastcoin seed does not relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
 
-The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile remains disabled until its live protocol identity, peer seeds, and startup settings are finalized and exercised. The ledger starts with no accounts and no premine.
+The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile remains reserved until its live protocol identity and startup settings are finalized and exercised. The reference seed `198.44.11.15` is configured for all Fastcoin profiles. The ledger starts with no accounts and no premine.
 
 ## Bitcoin verification design
 

@@ -190,7 +190,10 @@ impl NodeConfig {
                 );
             }
             NetworkType::Invalid => panic!("invalid network"),
-            NetworkType::FastcoinLiveNetwork => {}
+            NetworkType::FastcoinLiveNetwork => {
+                // The C++ Fastcoin daemon uses this shared seed for every Fastcoin profile.
+                preconfigured_peers.push(Peer::new("198.44.11.15", default_port));
+            }
         }
 
         let block_processor_cfg = ProcessQueueConfig::default();
@@ -390,6 +393,10 @@ mod tests {
                 .lmdb_config
                 .sync,
             SyncStrategy::Always
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::FastcoinLiveNetwork, 2).preconfigured_peers,
+            vec![Peer::new("198.44.11.15", 18075)]
         );
         assert_eq!(
             NodeConfig::default_for(NetworkType::NanoLiveNetwork, 2)
