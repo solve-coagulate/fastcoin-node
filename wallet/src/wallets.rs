@@ -1307,29 +1307,31 @@ impl Wallets {
         wallet_id: WalletId,
         account: Account,
         claim: fastcoin_bitcoin_spv::VerifiedClaim,
-        work: WorkNonce,
-        generate_work: bool,
-    ) -> BlockPromise {
+        work: Option<WorkNonce>,
+    ) -> anyhow::Result<BlockPromise> {
         let txid = BlockHash::from_bytes(claim.link_bytes());
         let amount = Amount::raw(claim.balance_increase());
         if claim.account_public_key() != *account.as_bytes() || amount.is_zero() {
-            return BlockPromise::new_failed(WalletsError::Generic);
+            return Ok(BlockPromise::new_failed(WalletsError::Generic));
         }
         let wallet = {
             let guard = self.wallets.lock().unwrap();
             match Wallets::get_wallet_guard(&guard, &wallet_id) {
                 Ok(wallet) => wallet.clone(),
-                Err(e) => return BlockPromise::new_failed(e),
+                Err(e) => return Ok(BlockPromise::new_failed(e)),
             }
         };
         if amount.is_zero() {
-            return BlockPromise::new_failed(WalletsError::Generic);
+            return Ok(BlockPromise::new_failed(WalletsError::Generic));
         }
 
         let any = self.ledger.any();
         let txn = self.env.begin_read();
+        if !wallet.store.valid_password(&txn) {
+            return Ok(BlockPromise::new_failed(WalletsError::WalletLocked));
+        }
         let Some(raw_key) = wallet.store.fetch(&txn, &account.into()).ok() else {
-            return BlockPromise::new_failed(WalletsError::AccountNotFound);
+            return Ok(BlockPromise::new_failed(WalletsError::AccountNotFound));
         };
         let previous = any.get_account(&account);
         let Some(balance) = previous
@@ -1338,7 +1340,7 @@ impl Wallets {
             .unwrap_or_default()
             .checked_add(amount.number())
         else {
-            return BlockPromise::new_failed(WalletsError::Generic);
+            return Ok(BlockPromise::new_failed(WalletsError::Generic));
         };
         let representative = previous
             .as_ref()
@@ -1348,14 +1350,13 @@ impl Wallets {
             .as_ref()
             .map(|info| info.epoch)
             .unwrap_or(Epoch::Epoch0);
-        let work = if work.is_zero() {
+        let generate_work = work.is_none();
+        let work = work.unwrap_or_else(|| {
             wallet
                 .store
                 .work_get(&txn, &account.into())
                 .unwrap_or_default()
-        } else {
-            work
-        };
+        });
         let key = PrivateKey::from(raw_key);
         let block: Block = StateBlockArgs {
             key: &key,
@@ -1369,6 +1370,12 @@ impl Wallets {
         txn.commit();
 
         let details = BlockDetails::new(epoch, false, true, false);
+        if !generate_work
+            && self.work_thresholds.difficulty_block(&block)
+                < self.work_thresholds.threshold(&details)
+        {
+            anyhow::bail!("Invalid work");
+        }
         let promise = BlockPromise::new();
         self.action_complete(
             wallet,
@@ -1378,7 +1385,7 @@ impl Wallets {
             &details,
             promise.clone(),
         );
-        promise
+        Ok(promise)
     }
 
     pub fn create(&self, wallet_id: WalletId) {

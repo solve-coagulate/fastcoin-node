@@ -1,7 +1,6 @@
 use std::cmp::max;
 
 use anyhow::{anyhow, bail};
-
 use rsnano_ledger::{AnySet, LedgerSet};
 use rsnano_rpc_messages::{BlockDto, ReceiveArgs};
 use rsnano_types::{Amount, BlockDetails, PendingKey, Root, WorkNonce};
@@ -14,7 +13,27 @@ impl RpcCommandHandler {
         let any = self.node.ledger.any();
 
         if !any.block_exists(&args.block) {
-            bail!(Self::BLOCK_NOT_FOUND);
+            if !self
+                .node
+                .network_params
+                .network
+                .current_network
+                .is_fastcoin()
+            {
+                bail!(Self::BLOCK_NOT_FOUND);
+            }
+
+            let block = self
+                .node
+                .receive_bitcoin_claim(args.wallet, args.account, args.block, args.work)?
+                .wait()
+                .map_err(|error| match error {
+                    WalletsError::WalletNotFound => anyhow!("wallet not found"),
+                    WalletsError::WalletLocked => anyhow!("wallet is locked"),
+                    WalletsError::AccountNotFound => anyhow!("account not found"),
+                    _ => anyhow!("Error generating block"),
+                })?;
+            return Ok(BlockDto::new(block.hash()));
         }
 
         let Some(pending_info) = any.get_pending(&PendingKey::new(args.account, args.block)) else {

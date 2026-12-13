@@ -12,6 +12,7 @@ impl RpcCommand {
 pub struct ReceiveArgs {
     pub wallet: WalletId,
     pub account: Account,
+    /// Fastcoin send block to receive, or a Bitcoin txid for a Fastcoin claim.
     pub block: BlockHash,
     #[serde(rename = "work", skip_serializing_if = "Option::is_none")]
     pub work: Option<WorkNonce>,

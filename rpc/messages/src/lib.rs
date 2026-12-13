@@ -20,7 +20,6 @@ pub enum RpcCommand {
     Stop,
     KeyCreate,
     Receive(ReceiveArgs),
-    SubmitBitcoinClaim(SubmitBitcoinClaimArgs),
     Send(SendArgs),
     WorkPeers,
     WorkPeerAdd(AddressWithPortArgs),

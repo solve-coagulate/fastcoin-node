@@ -10,10 +10,11 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{Txid, hashes::Hash};
+use bitcoin::hashes::Hash;
 use bounded_vec_deque::BoundedVecDeque;
 use fastcoin_bitcoin_spv::{
     BitcoinSpvConfig, BitcoinSpvVerifier, ClaimStatus, decode_candidate, genesis_hash,
+    txid_from_link_bytes,
 };
 use num_format::{Locale, ToFormattedString};
 use tracing::{error, info, warn};
@@ -202,17 +203,18 @@ impl NodeArgs {
 }
 
 impl Node {
-    /// Submit a Bitcoin claim using evidence already cached by this node.
+    /// Build a receive block whose source is a Bitcoin transaction ID.
     /// The node verifies transaction inclusion, maturity, account binding, and
     /// the exact issued amount against its local best-work Bitcoin chain before
     /// asking the wallet to sign and queue the receive block.
-    pub fn submit_bitcoin_claim(
+    pub fn receive_bitcoin_claim(
         &self,
         wallet_id: rsnano_types::WalletId,
         account: Account,
-        txid: Txid,
-        generate_work: bool,
+        source: BlockHash,
+        work: Option<WorkNonce>,
     ) -> anyhow::Result<rsnano_wallet::BlockPromise> {
+        let txid = txid_from_link_bytes(*source.as_bytes());
         let verifier = self
             .bitcoin_spv
             .as_ref()
@@ -263,13 +265,15 @@ impl Node {
         let verified_claim =
             verifier.verify_claim_for_block(&evidence, account.as_bytes(), txid, amount)?;
         drop(txn);
-        Ok(self.wallets.receive_verified_claim(
-            wallet_id,
-            account,
-            verified_claim,
-            WorkNonce::new(0),
-            generate_work,
-        ))
+
+        if work.is_none() {
+            anyhow::ensure!(
+                self.work_factory.work_generation_enabled(),
+                "Work generation is disabled"
+            );
+        }
+        self.wallets
+            .receive_verified_claim(wallet_id, account, verified_claim, work)
     }
 
     pub fn new_null() -> Self {
@@ -1928,7 +1932,7 @@ mod tests {
     };
     use fastcoin_bitcoin_spv::{
         BitcoinEvidence, BitcoinNetwork, BitcoinTransaction, MerkleProof, SATOSHI_RAW,
-        encode_candidate, genesis_hash,
+        encode_candidate, genesis_hash, link_bytes_from_txid,
     };
     use rsnano_utils::{stats::StatsSource, ticker::Tickable};
     use std::any::type_name;
@@ -2006,11 +2010,11 @@ mod tests {
         let node = Node::new(args, true, NodeIdKeyFile::new_null());
         let account = PrivateKey::from(8103).account();
 
-        let error = match node.submit_bitcoin_claim(
+        let error = match node.receive_bitcoin_claim(
             rsnano_types::WalletId::from(1),
             account,
-            Txid::from_byte_array([9; 32]),
-            true,
+            BlockHash::from_bytes([9; 32]),
+            None,
         ) {
             Ok(_) => panic!("claim without cached evidence must not reach wallet submission"),
             Err(error) => error,
@@ -2118,9 +2122,30 @@ mod tests {
             .work_set(&wallet_id, &account_public_key, work)
             .unwrap();
 
+        let invalid_work = (0..100)
+            .map(WorkNonce::new)
+            .find(|work| node.network_params.work.difficulty(&root, *work) < difficulty)
+            .expect("the search should find invalid work");
+        let invalid_work_result = node.receive_bitcoin_claim(
+            wallet_id,
+            account,
+            BlockHash::from_bytes(link_bytes_from_txid(txid)),
+            Some(invalid_work),
+        );
+        let invalid_work_error = match invalid_work_result {
+            Ok(_) => panic!("invalid claim work must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(invalid_work_error.to_string(), "Invalid work");
+
         node.block_processor.start(1);
         let saved = node
-            .submit_bitcoin_claim(wallet_id, account, txid, false)
+            .receive_bitcoin_claim(
+                wallet_id,
+                account,
+                BlockHash::from_bytes(link_bytes_from_txid(txid)),
+                Some(work),
+            )
             .unwrap()
             .wait_timeout(Duration::from_secs(5))
             .expect("wallet receive block should reach ledger");

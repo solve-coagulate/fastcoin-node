@@ -11,7 +11,6 @@ mod receive_minimum;
 mod search_receivable;
 mod search_receivable_all;
 mod send;
-mod submit_bitcoin_claim;
 mod wallet_add;
 mod wallet_add_watch;
 mod wallet_balances;

@@ -68,7 +68,6 @@ impl RpcCommandHandler {
             RpcCommand::BlockAccount(args) => to_value(self.block_account(args)?),
             RpcCommand::BlockCount => to_value(self.block_count()),
             RpcCommand::Receive(args) => to_value(self.receive(args)?),
-            RpcCommand::SubmitBitcoinClaim(args) => to_value(self.submit_bitcoin_claim(args)?),
             RpcCommand::BlockCreate(args) => to_value(self.block_create(args)?),
             RpcCommand::BlockHash(args) => to_value(block_hash(args)),
             RpcCommand::Bootstrap(_)
@@ -206,7 +205,6 @@ fn requires_control(command: &RpcCommand) -> bool {
         | RpcCommand::PasswordChange(_)
         | RpcCommand::PopulateBacklog
         | RpcCommand::Receive(_)
-        | RpcCommand::SubmitBitcoinClaim(_)
         | RpcCommand::ReceiveMinimum
         | RpcCommand::ReceiveMinimumSet(_)
         | RpcCommand::SearchReceivable(_)
