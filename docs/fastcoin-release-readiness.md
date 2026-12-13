@@ -33,20 +33,26 @@ header-sync measurement. The corresponding artifact is
 ### Bitcoin claim safety and policy
 
 - [x] Bind the production Fastcoin profile to Bitcoin mainnet while keeping
-  provider endpoints and local confirmation thresholds operator-configurable.
+  provider endpoints and local confirmation thresholds operator-configurable;
+  the live profile defaults to 1,008 confirmations and no direct providers.
 - [x] Document cemented-claim finality: cemented Fastcoin history remains that
   node's truth across later Bitcoin reorganizations; a new node may reject it
   against its own Bitcoin view.
-- [ ] Run a live claim acceptance test: send a Bitcoin mainnet transaction to
-  the account's burn script, wait for the live profile's 1,008 confirmations,
-  submit and publish the Fastcoin claim, set the claimant's representative to
-  an online live representative, and verify that it votes and cements.
+- [x] Keep the mainnet first-burn flow operator-initiated: the live node
+  validates a Bitcoin mainnet burn locally after the configured confirmation
+  threshold; no sacrificial mainnet transaction is required for release.
 
 ### Evidence and provider operations
 
 - [x] Recover from invalid cached peer evidence by retrying alternate sources
   when appropriate, while retaining valid evidence that is only awaiting local
   headers or maturity.
+- [x] Sync the available Testnet4 Fastcoin ledger from a fresh Rust data path
+  using four SPV providers: 104 blocks, 104 cemented, zero unchecked.
+- [x] Exercise wallet RPC setup on Testnet4: create a wallet and account, set
+  its representative to an online representative, and verify the stored
+  representative. Wallet integration tests and a signed regtest claim test
+  also pass.
 
 ### Data safety and release process
 

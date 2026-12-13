@@ -66,6 +66,28 @@ impl Default for BitcoinSpvConfig {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_profile_defaults_to_mainnet_with_1008_confirmations() {
+        let config = BitcoinSpvConfig::for_fastcoin_profile(FastcoinProfile::Live);
+
+        assert_eq!(config.network, BitcoinNetwork::Mainnet);
+        assert_eq!(config.minimum_confirmations, 1008);
+        assert!(config.provider_endpoints.is_empty());
+    }
+
+    #[test]
+    fn test_profile_defaults_to_testnet4_with_six_confirmations() {
+        let config = BitcoinSpvConfig::for_fastcoin_profile(FastcoinProfile::Test);
+
+        assert_eq!(config.network, BitcoinNetwork::Testnet4);
+        assert_eq!(config.minimum_confirmations, 6);
+    }
+}
+
 /// The Fastcoin network profile determines an initial local Bitcoin policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastcoinProfile {

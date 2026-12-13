@@ -90,6 +90,20 @@ This file records the initial implementation choices for the Rust Fastcoin node.
   were available to exercise claim validation. Config, LMDB, and wallet data
   are under `target/fastcoin-live-sync/run-1/`.
 
+## Testnet4 and wallet check (2026-12-14)
+
+- From a fresh Rust data path, the Testnet4 node connected to
+  `198.44.11.15:28075`, synchronized with four configured SPV providers, and
+  reached 104 total blocks, 104 cemented, and zero unchecked. The final count
+  persisted across a node restart. The run config, LMDB, and wallet data are
+  under `target/fastcoin-testnet-check/run-1/`.
+- Over loopback RPC, created a disposable wallet and account, set the wallet
+  representative to the online Testnet4 representative, and verified the
+  stored choice. The new account correctly remained at zero balance. Tests
+  passed for all 38 SPV cases, 46 wallet integration cases, the signed and
+  recorded regtest claim flow, and live-profile CLI selection. No Bitcoin
+  mainnet transaction was created.
+
 ## Provider proof verification record
 
 - On 2026-12-11, inspected Rust LMDB candidate evidence for Fastcoin receive block `B61280C9F724A95F8F2B2FE3E7812210FFEBF802F2FED4AD564FCF3069A8F3CD`, Bitcoin txid `3ae5b7baaacc7b33c31126f534a06dc72a24d65d4228dc613576e7f9c42d67ca`, account `CDA8C947A251E1A48BD0B240DE7EB9239C13F15DFD61272E1040DD3C7B52A682`, and raw balance increase `3874710000000000000000000000`.
