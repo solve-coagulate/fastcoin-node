@@ -17,25 +17,27 @@
 #include <nano/secure/fastcoin_amount.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
-#include <nano/store/ledger/block.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/block.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 #include <nano/store/ledger_store.hpp>
 #include <nano/test_common/system.hpp>
 #include <nano/test_common/testutil.hpp>
 
+#include <gtest/gtest.h>
+
 #include <boost/asio.hpp>
 #include <boost/property_tree/json_parser.hpp>
-#include <cryptopp/sha.h>
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <sstream>
 #include <span>
+#include <sstream>
 #include <thread>
+
+#include <cryptopp/sha.h>
 
 using namespace std::chrono_literals;
 
@@ -522,7 +524,7 @@ TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed
 	op_return_raw[56] = 0x6a;
 	nano::bitcoin::hash_bytes op_return_txid{};
 	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (op_return_raw, op_return_txid, outputs));
-	auto op_return_payload = candidate_gossip_chunk (genesis, op_return_txid, op_return_raw, 0, static_cast<uint32_t> (op_return_raw.size ( )));
+	auto op_return_payload = candidate_gossip_chunk (genesis, op_return_txid, op_return_raw, 0, static_cast<uint32_t> (op_return_raw.size ()));
 	nano::messages::asc_pull_ack op_return_message{ target->network_params.network };
 	op_return_message.type = nano::messages::asc_pull_type::bitcoin_gossip;
 	op_return_message.payload = std::move (op_return_payload);
@@ -548,8 +550,8 @@ TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed
 
 TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)
 {
-	nano::test::system system;
 	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
 	auto make_config = [&] {
 		nano::node_config config{ params };
 		config.peering_port = system.get_available_port ();

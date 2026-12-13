@@ -2,15 +2,15 @@
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
 #pragma once
 
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 #include <nano/store/ledger_store.hpp>
-#include <nano/secure/fastcoin_claim_verifier.hpp>
 
 #include <cstdint>
 #include <optional>
-#include <string_view>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nano::fastcoin

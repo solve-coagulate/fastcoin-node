@@ -11,8 +11,8 @@
 #include <nano/lib/work.hpp>
 #include <nano/node/make_store.hpp>
 #include <nano/secure/common.hpp>
-#include <nano/secure/ledger.hpp>
 #include <nano/secure/fastcoin_claim_verifier.hpp>
+#include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_processor.hpp>
 #include <nano/secure/ledger_rollback.hpp>
 #include <nano/secure/ledger_set_any.hpp>

@@ -14,10 +14,10 @@
 #include <nano/node/bootstrap/peer_pool.hpp>
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/throttle.hpp>
+#include <nano/node/fwd.hpp>
 #include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
-#include <nano/node/fwd.hpp>
 
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
@@ -28,9 +28,9 @@
 #include <deque>
 #include <memory>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
-#include <string>
 #include <vector>
 
 namespace mi = boost::multi_index;

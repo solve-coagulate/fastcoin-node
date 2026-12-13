@@ -4,10 +4,10 @@
 #include <nano/store/backend.hpp>
 #include <nano/store/common.hpp>
 #include <nano/store/fwd.hpp>
-#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
-#include <nano/store/ledger/fastcoin_bitcoin_peer_replay.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_peer_replay.hpp>
 #include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/write_queue.hpp>
 

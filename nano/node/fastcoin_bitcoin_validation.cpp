@@ -1,14 +1,12 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
-
-#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 
 #include <boost/multiprecision/cpp_int.hpp>
-#include <cryptopp/sha.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +17,8 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+
+#include <cryptopp/sha.h>
 
 namespace
 {
@@ -217,7 +217,8 @@ bool read_compact_size (std::vector<uint8_t> const & raw, size_t & offset, uint6
 		value = prefix;
 		return true;
 	}
-	size_t bytes = prefix == 253 ? 2 : prefix == 254 ? 4 : 8;
+	size_t bytes = prefix == 253 ? 2 : prefix == 254 ? 4
+													 : 8;
 	if (raw.size () - offset < bytes)
 		return false;
 	value = 0;
@@ -296,8 +297,9 @@ nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis,
 			continue;
 		bitcoin_op0_spend_match match{ account, input.previous_txid, input.previous_output_index };
 		if (std::find_if (result.begin (), result.end (), [&] (auto const & existing) {
-			return existing.account == match.account && existing.previous_txid == match.previous_txid && existing.previous_output_index == match.previous_output_index;
-		}) == result.end ())
+				return existing.account == match.account && existing.previous_txid == match.previous_txid && existing.previous_output_index == match.previous_output_index;
+			})
+		== result.end ())
 			result.push_back (match);
 	}
 	return result;
@@ -643,7 +645,7 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 			break;
 		try
 		{
-			(void) primary->verify_state_claim (account, link);
+			(void)primary->verify_state_claim (account, link);
 		}
 		catch (...)
 		{

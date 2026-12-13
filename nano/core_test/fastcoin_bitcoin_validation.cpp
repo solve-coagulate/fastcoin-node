@@ -1,18 +1,17 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/node/fastcoin_bitcoin_service.hpp>
-#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/lib/keypair.hpp>
 #include <nano/lib/numbers.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
+#include <nano/secure/account_info.hpp>
+#include <nano/secure/fastcoin_amount.hpp>
+#include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
-#include <nano/store/ledger/account.hpp>
-#include <nano/secure/fastcoin_amount.hpp>
-#include <nano/secure/account_info.hpp>
 #include <nano/test_common/make_store.hpp>
 
 #include <gtest/gtest.h>
-#include <cryptopp/sha.h>
 
 #include <algorithm>
 #include <array>
@@ -22,6 +21,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <cryptopp/sha.h>
 
 namespace
 {
@@ -336,7 +337,6 @@ TEST (fastcoin_bitcoin_evidence_validation, checks_merkle_proof_maturity_and_bur
 		auto wrong_txid = evidence;
 		wrong_txid.txid[0] ^= 1;
 		EXPECT_EQ (nano::fastcoin::validate_bitcoin_evidence (*store, txn, genesis.bitcoin_genesis, wrong_txid, 1), nano::fastcoin::bitcoin_evidence_result::invalid);
-
 	}
 
 	nano::link link{};

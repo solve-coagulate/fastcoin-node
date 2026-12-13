@@ -4,9 +4,9 @@
 #include <nano/lib/observer_set.hpp>
 #include <nano/lib/rate_limiting.hpp>
 #include <nano/messages/asc_pull.hpp>
-#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/node/fair_queue_traits.hpp>
 #include <nano/node/fwd.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 
 #include <atomic>
 #include <memory>

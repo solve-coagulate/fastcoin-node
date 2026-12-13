@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/qt/bitcoin_address.hpp>
 #include <nano/lib/numbers.hpp>
+#include <nano/qt/bitcoin_address.hpp>
 
 #include <gtest/gtest.h>
 

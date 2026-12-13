@@ -5,12 +5,13 @@
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 
 #include <boost/endian/conversion.hpp>
-#include <cryptopp/sha.h>
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <string>
+
+#include <cryptopp/sha.h>
 
 namespace
 {

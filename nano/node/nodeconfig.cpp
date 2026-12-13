@@ -41,6 +41,7 @@
 #include <boost/format.hpp>
 
 #include <charconv>
+
 #include <cryptopp/words.h>
 
 namespace

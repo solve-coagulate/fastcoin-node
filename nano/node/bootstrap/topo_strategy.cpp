@@ -11,17 +11,17 @@
 #include <nano/node/block_processor.hpp>
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/topo_strategy.hpp>
+#include <nano/node/bootstrap/verify.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
-#include <nano/node/unchecked_map.hpp>
-#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/transport/channel.hpp>
-#include <nano/node/bootstrap/verify.hpp>
+#include <nano/node/unchecked_map.hpp>
 #include <nano/secure/common.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
-#include <nano/store/ledger/topology.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/topology.hpp>
 #include <nano/store/ledger_store.hpp>
 
 #include <algorithm>
@@ -368,8 +368,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 					continue;
 				relevant_accounts.push_back (*account);
 			}
-			if (!relevant_accounts.empty () && ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
-			nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 1))
+			if (!relevant_accounts.empty () && ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid, nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 1))
 			{
 				for (auto const & account : relevant_accounts)
 				{
@@ -410,7 +409,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 			return false;
 		auto transaction = ctx.ledger.store.tx_begin_write ();
 		if (!ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid,
-		nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 2))
+			nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 2))
 			return false;
 		nano::link spender_link{};
 		std::reverse_copy (txid.begin (), txid.end (), spender_link.bytes.begin ());
@@ -1068,8 +1067,8 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 			return false;
 	}
 	else if (std::none_of (query.locator.begin (), query.locator.end (), [&] (auto const & point) {
-		return point.height == response.start_height - 1 && point.hash == response.base_hash;
-	}))
+				 return point.height == response.start_height - 1 && point.hash == response.base_hash;
+			 }))
 	{
 		return false;
 	}

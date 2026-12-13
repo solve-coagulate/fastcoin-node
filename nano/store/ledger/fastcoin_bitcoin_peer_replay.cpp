@@ -1,5 +1,5 @@
-#include <nano/store/db_val_templ.hpp>
 #include <nano/lib/stream.hpp>
+#include <nano/store/db_val_templ.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_peer_replay.hpp>
 #include <nano/store/ledger_store.hpp>
 
@@ -35,7 +35,8 @@ uint64_t decode_expiry (nano::store::db_val const & value)
 
 namespace nano::store::ledger
 {
-fastcoin_bitcoin_peer_replay_view::fastcoin_bitcoin_peer_replay_view (nano::store::backend & backend_a) : backend{ backend_a }
+fastcoin_bitcoin_peer_replay_view::fastcoin_bitcoin_peer_replay_view (nano::store::backend & backend_a) :
+	backend{ backend_a }
 {
 }
 
