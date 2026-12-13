@@ -86,7 +86,7 @@ public:
 		connect (&claim, &QPushButton::clicked, this, [this] { claim_selected (); });
 		connect (&verdict_timer, &QTimer::timeout, this, [this] { update_actions (); });
 		verdict_timer.setInterval (1500);
-		connect (&refresh_timer, &QTimer::timeout, this, [this] { if (!loading && !claiming) load (true); });
+		connect (&refresh_timer, &QTimer::timeout, this, [this] { if (!loading && !refresh_in_flight && !claiming) load (true); });
 		refresh_timer.setInterval (15'000);
 		refresh_timer.start ();
 		load ();
@@ -101,13 +101,14 @@ private:
 	void load (bool quiet = false)
 	{
 		auto owner = wallet.lock ();
-		if (!owner || loading || claiming || !owner->node.fastcoin_bitcoin_service_impl)
+		if (!owner || loading || refresh_in_flight || claiming || !owner->node.fastcoin_bitcoin_service_impl)
 			return;
 		bool const query_spv = !spv_scan_in_flight && !owner->node.config.fastcoin_bitcoin_spv_servers.empty ();
 		if (spv_scan_in_flight)
 			return;
-		bool const preserve_snapshot = query_spv && !rows.empty ();
-		loading = !query_spv || !preserve_snapshot;
+		bool const preserve_snapshot = !rows.empty ();
+		loading = rows.empty ();
+		refresh_in_flight = true;
 		if (query_spv)
 			spv_scan_in_flight = true;
 		if (!quiet && !preserve_snapshot)
@@ -119,18 +120,30 @@ private:
 			if (auto owner = wallet.lock ())
 			{
 				nano::fastcoin::wallet_deposit_page page;
-				if (!preserve_snapshot)
+				if (!query_spv || !preserve_snapshot)
 				{
+					bool local_scan_succeeded = false;
 					try
 					{
 						page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, false);
+						local_scan_succeeded = true;
 					}
 					catch (std::exception const &)
 					{
 					}
-					owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page] () mutable {
+					owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page, local_scan_succeeded] () mutable {
 						if (ui)
-							ui->show_page (std::move (page), false);
+						{
+							if (local_scan_succeeded)
+								ui->show_page (std::move (page), false);
+							else
+							{
+								ui->loading = false;
+								ui->refresh_in_flight = false;
+								ui->status.setText ("Could not refresh locally stored Bitcoin deposits.");
+								ui->update_actions ();
+							}
+						}
 					}));
 				}
 				if (!query_spv)
@@ -153,6 +166,7 @@ private:
 						{
 							ui->spv_scan_in_flight = false;
 							ui->loading = false;
+							ui->refresh_in_flight = false;
 							ui->status.setText ("SPV lookup failed. Showing locally stored Bitcoin deposits.");
 							ui->update_actions ();
 						}
@@ -190,6 +204,8 @@ private:
 		rows = std::move (updated_rows);
 		if (provider_scan_finished)
 			spv_scan_in_flight = false;
+		if (!spv_scan_in_flight)
+			refresh_in_flight = false;
 		for (std::size_t i = 0; i < rows.size (); ++i)
 		{
 			auto const & deposit = rows[i].deposit;
@@ -278,11 +294,11 @@ private:
 	void update_actions ()
 	{
 		auto const row = selected ();
-		refresh.setEnabled (!loading && !claiming);
-		copy_txid.setEnabled (!loading && !claiming && row != nullptr);
+		refresh.setEnabled (!loading && !refresh_in_flight && !spv_scan_in_flight && !claiming);
+		copy_txid.setEnabled (!claiming && row != nullptr);
 		using verdict_status = nano::fastcoin::claim_verification_status;
 		auto verdict = verdict_status::invalid;
-		if (auto owner = wallet.lock (); owner && !loading && !claiming && row && row->deposit.claimed_output_count < row->deposit.output_count)
+		if (auto owner = wallet.lock (); owner && !claiming && row && row->deposit.claimed_output_count < row->deposit.output_count)
 		{
 			if (row->deposit.proof_verified)
 				verdict = row->deposit.mature ? verdict_status::valid : verdict_status::valid_immature;
@@ -371,6 +387,7 @@ private:
 	nano::account account;
 	std::vector<output_row> rows;
 	bool loading{};
+	bool refresh_in_flight{};
 	bool claiming{};
 	bool spv_scan_in_flight{};
 	bool discovery_in_flight{};
