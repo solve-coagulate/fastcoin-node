@@ -180,9 +180,10 @@ void nano_qt::self_pane::update_bitcoin_status ()
 	}
 	auto const & config = wallet.node.config;
 	auto const & source = wallet.node.fastcoin_bitcoin_service_impl;
-	auto state = !config.fastcoin_bitcoin_enabled ? "Bitcoin claims disabled"
-		: config.fastcoin_bitcoin_spv_servers.empty () ? "SPV provider not configured"
-		: source && source->is_synchronized () ? "SPV provider connected" : "Waiting for SPV provider";
+	auto state = !config.fastcoin_bitcoin_enabled  ? "Bitcoin claims disabled"
+	: config.fastcoin_bitcoin_spv_servers.empty () ? "SPV provider not configured"
+	: source && source->is_synchronized ()         ? "SPV provider connected"
+												   : "Waiting for SPV provider";
 	auto network = bitcoin_network_label (config.fastcoin_bitcoin_network);
 	auto const height = source ? source->bitcoin_header_height () : std::nullopt;
 	auto const height_text = height ? QString::number (*height) : QStringLiteral ("syncing");
@@ -212,7 +213,7 @@ void nano_qt::self_pane::show_bitcoin_address ()
 	address_field->setFont (QFontDatabase::systemFont (QFontDatabase::FixedFont));
 	address_field->setMinimumWidth (address_field->fontMetrics ().horizontalAdvance (address) + 24);
 	content->addWidget (address_field);
-		auto * buttons = new QDialogButtonBox (QDialogButtonBox::Close);
+	auto * buttons = new QDialogButtonBox (QDialogButtonBox::Close);
 	auto * copy = buttons->addButton ("Copy address", QDialogButtonBox::ActionRole);
 	copy->setEnabled (!address.isEmpty ());
 	QObject::connect (copy, &QPushButton::clicked, &dialog, [this, address, copy] () {

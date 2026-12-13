@@ -1,13 +1,11 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
-
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 
 #include <boost/multiprecision/cpp_int.hpp>
-#include <cryptopp/sha.h>
 
 #include <algorithm>
 #include <array>
@@ -16,6 +14,8 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+
+#include <cryptopp/sha.h>
 
 namespace
 {
@@ -214,7 +214,8 @@ bool read_compact_size (std::vector<uint8_t> const & raw, size_t & offset, uint6
 		value = prefix;
 		return true;
 	}
-	size_t bytes = prefix == 253 ? 2 : prefix == 254 ? 4 : 8;
+	size_t bytes = prefix == 253 ? 2 : prefix == 254 ? 4
+													 : 8;
 	if (raw.size () - offset < bytes)
 		return false;
 	value = 0;

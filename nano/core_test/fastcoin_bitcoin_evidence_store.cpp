@@ -1,5 +1,5 @@
-#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/lib/numbers.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger_store.hpp>
 #include <nano/test_common/make_store.hpp>
 

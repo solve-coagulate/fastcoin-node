@@ -20,9 +20,10 @@
 #include <nano/test_common/system.hpp>
 #include <nano/test_common/testutil.hpp>
 
+#include <gtest/gtest.h>
+
 #include <boost/asio.hpp>
 #include <boost/property_tree/json_parser.hpp>
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
@@ -367,8 +368,8 @@ TEST (fastcoin_spv_sources, no_provider_leaves_claim_verification_to_peer_eviden
 
 TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)
 {
-	nano::test::system system;
 	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
 	auto make_config = [&] {
 		nano::node_config config{ params };
 		config.peering_port = system.get_available_port ();
