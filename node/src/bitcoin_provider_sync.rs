@@ -276,9 +276,9 @@ fn create_provider(
     Ok(Some(create_failover_provider(&config.provider_endpoints)?))
 }
 
-/// Create independent persistent Electrum client sets for concurrent header
-/// fetches. Each lane uses the configured endpoint preference order and keeps
-/// its successful endpoint preferred for subsequent batches.
+/// Create independent Electrum client sets for concurrent header fetches.
+/// Lanes start at different providers in round-robin order, while retaining
+/// the remaining endpoints as failover choices.
 fn create_header_providers(
     config: &BitcoinSpvConfig,
 ) -> anyhow::Result<Vec<Arc<FailoverBitcoinProvider>>> {
@@ -287,7 +287,19 @@ fn create_header_providers(
         "Bitcoin provider header endpoints must not be empty"
     );
     (0..MAX_CONCURRENT_PROVIDER_HEADER_FETCHES)
-        .map(|_| create_failover_provider(&config.provider_endpoints))
+        .map(|lane| {
+            let endpoints = provider_endpoint_order(&config.provider_endpoints, lane);
+            create_failover_provider(&endpoints)
+        })
+        .collect()
+}
+
+fn provider_endpoint_order(endpoints: &[String], lane: usize) -> Vec<String> {
+    let start = lane % endpoints.len();
+    endpoints[start..]
+        .iter()
+        .chain(endpoints[..start].iter())
+        .cloned()
         .collect()
 }
 
@@ -470,15 +482,31 @@ fn apply_provider_headers(
         headers.len()
     );
 
+    let _update_guard = header_update_lock.lock().unwrap();
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Provider ranges are fetched concurrently, then validated and persisted
+    // as one contiguous extension when they are applied in height order.
+    // This avoids one LMDB write transaction per Bitcoin header.
+    if let Some(persisted) = verifier.with_active_extension_batch(&headers, now, |batch| {
+        persist_header_extension_batch(ledger, batch, &headers)
+    })? {
+        persisted?;
+        return Ok(());
+    }
+
+    // A duplicate or fork range cannot be handled as a simple active-chain
+    // extension; retain the ordinary local fork-selection path for it.
     for raw_header in headers {
-        let _update_guard = header_update_lock.lock().unwrap();
         if cancellation.is_cancelled() {
             break;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let staged = verifier.stage_header_record(&raw_header, now)?;
         if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
             continue;
@@ -834,6 +862,28 @@ mod tests {
     }
 
     #[test]
+    fn header_provider_lanes_rotate_their_first_choice() {
+        let endpoints = vec![
+            "ssl://provider-a.example:50002".to_owned(),
+            "ssl://provider-b.example:50002".to_owned(),
+            "ssl://provider-c.example:50002".to_owned(),
+        ];
+
+        let orders = (0..MAX_CONCURRENT_PROVIDER_HEADER_FETCHES)
+            .map(|lane| provider_endpoint_order(&endpoints, lane))
+            .collect::<Vec<_>>();
+
+        assert_eq!(orders[0][0], endpoints[0]);
+        assert_eq!(orders[1][0], endpoints[1]);
+        assert_eq!(orders[2][0], endpoints[2]);
+        assert_eq!(orders[3][0], endpoints[0]);
+        assert_eq!(orders[0].len(), endpoints.len());
+        assert_eq!(orders[1][1], endpoints[2]);
+        assert_eq!(orders[2][1], endpoints[0]);
+        assert_eq!(orders[3][1], endpoints[1]);
+    }
+
+    #[test]
     fn configured_provider_is_created_without_connecting_during_startup() {
         let config = config(vec!["tcp://127.0.0.1:50001".to_owned()]);
 
@@ -882,11 +932,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_header_is_locally_validated_and_persisted_as_active() {
-        let header = mine_regtest_child(true);
-        let raw_header: [u8; 80] = serialize(&header).try_into().unwrap();
+    async fn provider_header_batch_is_locally_validated_and_persisted_as_active() {
+        let first = mine_regtest_child(true);
+        let second = mine_regtest_header(first.block_hash(), first.time + 600);
+        let headers = [first, second]
+            .into_iter()
+            .map(|header| serialize(&header).try_into().unwrap())
+            .collect::<Vec<[u8; 80]>>();
         let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
-            FakeHeaderProvider::new(vec![raw_header]),
+            FakeHeaderProvider::new(headers.clone()),
         )]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
         let ledger = Arc::new(Ledger::new_null());
@@ -900,29 +954,38 @@ mod tests {
             CancellationToken::new(),
             MAX_PROVIDER_HEADER_BATCH,
             1,
-            1,
+            2,
         )
         .await
         .unwrap();
 
-        assert_eq!(verifier.tip_height(), 1);
-        let header_hash = header.block_hash().to_byte_array();
-        assert_eq!(verifier.active_hash_bytes(1), Some(header_hash));
+        assert_eq!(verifier.tip_height(), 2);
+        assert_eq!(
+            verifier.active_hash_bytes(1),
+            Some(first.block_hash().to_byte_array())
+        );
+        assert_eq!(
+            verifier.active_hash_bytes(2),
+            Some(second.block_hash().to_byte_array())
+        );
 
         let txn = ledger.store.begin_read();
         let store = &ledger.store.bitcoin_spv;
         let active_tip = store.get_active_tip(&txn).unwrap().unwrap();
-        assert_eq!(active_tip.height, 1);
-        assert_eq!(active_tip.block_hash, header_hash);
+        assert_eq!(active_tip.height, 2);
+        assert_eq!(active_tip.block_hash, second.block_hash().to_byte_array());
         assert_eq!(
             store.get_active_hash(&txn, 0).unwrap(),
             Some(genesis_hash(BitcoinNetwork::Regtest).to_byte_array())
         );
-        assert_eq!(store.get_active_hash(&txn, 1).unwrap(), Some(header_hash));
-        assert_eq!(
-            store.get_header_record(&txn, &header_hash).unwrap(),
-            Some(raw_header.as_slice())
-        );
+        for (height, header) in [(1, first), (2, second)] {
+            let hash = header.block_hash().to_byte_array();
+            assert_eq!(store.get_active_hash(&txn, height).unwrap(), Some(hash));
+            assert_eq!(
+                store.get_header_record(&txn, &hash).unwrap(),
+                Some(headers[height as usize - 1].as_slice())
+            );
+        }
     }
 
     #[tokio::test]
