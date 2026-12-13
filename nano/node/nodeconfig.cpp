@@ -180,7 +180,12 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	}
 
 	toml.put ("bootstrap_fraction_numerator", bootstrap_fraction_numerator, "Change bootstrap threshold (online stake / 256 * bootstrap_fraction_numerator).\ntype:uint32");
-	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims and peer evidence exchange. SPV providers are optional.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims and local SPV integration. SPV providers are optional.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_p2p_enabled", fastcoin_bitcoin_p2p_enabled, "Master switch for Bitcoin peer-to-peer features. Disabling this does not affect local SPV discovery or claims.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_headers_enabled", fastcoin_bitcoin_headers_enabled, "Enable Bitcoin header synchronization over Fastcoin P2P. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled, "Enable Bitcoin proof exchange in random block responses. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled, "Enable unsolicited Bitcoin candidate, proof, and spend-alert gossip (0x08). Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled, "Enable signed wallet account discovery over Bitcoin P2P. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_network", fastcoin_bitcoin_network, "Bitcoin chain parameters used for Fastcoin deposits: mainnet, testnet4 or regtest, as permitted by the selected Fastcoin profile.\ntype:string");
 	toml.put ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id, "32-byte Fastcoin identity used for peer separation and immutable ledger binding.\ntype:string,hex");
 	auto fastcoin_bitcoin_spv_servers_l = toml.create_array ("fastcoin_bitcoin_spv_servers", "Optional Electrum SPV provider endpoints as host:port entries. Provider data is independently verified.");
@@ -399,6 +404,11 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 	try
 	{
 		toml.get ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled);
+		toml.get ("fastcoin_bitcoin_p2p_enabled", fastcoin_bitcoin_p2p_enabled);
+		toml.get ("fastcoin_bitcoin_headers_enabled", fastcoin_bitcoin_headers_enabled);
+		toml.get ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled);
+		toml.get ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled);
+		toml.get ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled);
 		toml.get ("fastcoin_bitcoin_network", fastcoin_bitcoin_network);
 		toml.get ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id);
 		if (toml.has_key ("fastcoin_bitcoin_spv_servers"))

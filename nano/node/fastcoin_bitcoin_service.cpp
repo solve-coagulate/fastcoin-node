@@ -525,6 +525,7 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 	if (config.fastcoin_bitcoin_spv_servers.empty () || stop_requested.load ())
 		return;
 	std::vector<nano::account> accounts;
+	std::vector<nano::account> watched_accounts;
 	{
 		auto transaction = store.tx_begin_read ();
 		auto iterator = account_scan_cursor_set ? store.account.begin (transaction, account_scan_cursor) : store.account.begin (transaction);
@@ -538,13 +539,49 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 			for (iterator = store.account.begin (transaction); iterator != end && accounts.size () < max_signed_accounts_per_sync; ++iterator)
 				accounts.push_back (iterator->first);
 		}
+		for (auto const & candidate : store.fastcoin_bitcoin_candidate.all (transaction))
+		{
+			if (!config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_account_discovery_enabled)
+				break;
+			if (candidate.account_announcement.empty () || std::find (watched_accounts.begin (), watched_accounts.end (), candidate.account) != watched_accounts.end ()
+			|| store.account.get (transaction, candidate.account))
+				continue;
+			watched_accounts.push_back (candidate.account);
+		}
+		std::sort (watched_accounts.begin (), watched_accounts.end ());
+	}
+	if (!accounts.empty ())
+	{
+		account_scan_cursor = accounts.back ();
+		account_scan_cursor_set = true;
+	}
+	if (!watched_accounts.empty ())
+	{
+		auto iterator = watch_scan_cursor ? std::upper_bound (watched_accounts.begin (), watched_accounts.end (), *watch_scan_cursor) : watched_accounts.begin ();
+		if (iterator == watched_accounts.end ())
+			iterator = watched_accounts.begin ();
+		auto const count = std::min (max_signed_accounts_per_sync, watched_accounts.size ());
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			if (std::find (accounts.begin (), accounts.end (), *iterator) == accounts.end ())
+				accounts.push_back (*iterator);
+			watch_scan_cursor = *iterator;
+			if (++iterator == watched_accounts.end ())
+				iterator = watched_accounts.begin ();
+		}
 	}
 	if (accounts.empty ())
 		return;
-	account_scan_cursor = accounts.back ();
-	account_scan_cursor_set = true;
 
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
+	auto current_announcement = [this, &genesis] (auto const & transaction, nano::account const & account) {
+		if (!config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_account_discovery_enabled || store.account.get (transaction, account))
+			return std::vector<uint8_t>{};
+		for (auto const & candidate : store.fastcoin_bitcoin_candidate.all (transaction))
+			if (candidate.bitcoin_genesis == genesis && candidate.account == account && !candidate.account_announcement.empty ())
+				return candidate.account_announcement;
+		return std::vector<uint8_t>{};
+	};
 	std::optional<uint32_t> bitcoin_tip_height;
 	{
 		auto transaction = store.tx_begin_read ();
@@ -627,13 +664,20 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 						break;
 					}
 				}
-				if (!evidence_exists)
-					existing_candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+				existing_candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
 			}
 			if (evidence_exists)
 			{
-				auto transaction = store.tx_begin_write ();
-				store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+				if (existing_candidate)
+				{
+					auto transaction = store.tx_begin_write ();
+					bool const account_exists = store.account.get (transaction, account).has_value ();
+					if (account_exists)
+						store.fastcoin_bitcoin_candidate.clear_account_announcement (transaction, genesis, account);
+					auto const current = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+					if (!account_exists && (!current || current->account_announcement.empty ()))
+						store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+				}
 				continue;
 			}
 			bool confirmed{};
@@ -642,10 +686,22 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 			if (existing_candidate)
 			{
 				existing_candidate->provider_height = height_hint > 0 && static_cast<uint64_t> (height_hint) <= std::numeric_limits<uint32_t>::max () ? static_cast<uint32_t> (height_hint) : 0;
+				bool retain_candidate{};
 				{
 					auto transaction = store.tx_begin_write ();
-					store.fastcoin_bitcoin_candidate.put (transaction, *existing_candidate, max_persisted_bitcoin_candidates);
+					bool const account_exists = store.account.get (transaction, account).has_value ();
+					existing_candidate->account_announcement = current_announcement (transaction, account);
+					auto const watch_active = !existing_candidate->account_announcement.empty ();
+					retain_candidate = account_exists || watch_active;
+					if (retain_candidate)
+						store.fastcoin_bitcoin_candidate.put (transaction, *existing_candidate, max_persisted_bitcoin_candidates);
+					else
+						store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+					if (account_exists)
+						store.fastcoin_bitcoin_candidate.clear_account_announcement (transaction, genesis, account);
 				}
+				if (!retain_candidate)
+					continue;
 				if (confirmed)
 				{
 					for (auto const & server : config.fastcoin_bitcoin_spv_servers)
@@ -654,7 +710,12 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 						{
 							persist_claim_evidence (link, static_cast<uint32_t> (height_hint), server, existing_candidate->raw_transaction);
 							auto transaction = store.tx_begin_write ();
-							store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+							bool const account_exists = store.account.get (transaction, account).has_value ();
+							if (account_exists)
+								store.fastcoin_bitcoin_candidate.clear_account_announcement (transaction, genesis, account);
+							auto const current = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+							if (!account_exists && (!current || current->account_announcement.empty ()))
+								store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
 							break;
 						}
 						catch (std::exception const & error)
@@ -717,10 +778,19 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 					candidate.txid = txid;
 					candidate.raw_transaction = *raw;
 					candidate.provider_height = height_hint > 0 ? static_cast<uint32_t> (height_hint) : 0;
+					bool retain_candidate{};
 					{
 						auto transaction = store.tx_begin_write ();
-						store.fastcoin_bitcoin_candidate.put (transaction, candidate, max_persisted_bitcoin_candidates);
+						bool const account_exists = store.account.get (transaction, account).has_value ();
+						candidate.account_announcement = current_announcement (transaction, account);
+						retain_candidate = account_exists || !candidate.account_announcement.empty ();
+						if (retain_candidate)
+							store.fastcoin_bitcoin_candidate.put (transaction, candidate, max_persisted_bitcoin_candidates);
+						if (account_exists)
+							store.fastcoin_bitcoin_candidate.clear_account_announcement (transaction, genesis, account);
 					}
+					if (!retain_candidate)
+						continue;
 					std::function<void (nano::store::ledger::fastcoin_bitcoin_candidate const &)> broadcast;
 					{
 						std::lock_guard guard{ mutex };
@@ -734,7 +804,12 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 						{
 							persist_claim_evidence (link, static_cast<uint32_t> (height_hint), server, *raw);
 							auto transaction = store.tx_begin_write ();
-							store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+							bool const account_exists = store.account.get (transaction, account).has_value ();
+							if (account_exists)
+								store.fastcoin_bitcoin_candidate.clear_account_announcement (transaction, genesis, account);
+							auto const current = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+							if (!account_exists && (!current || current->account_announcement.empty ()))
+								store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
 						}
 						catch (std::exception const & error)
 						{
@@ -780,6 +855,18 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 					for (std::size_t index = 0; index < candidate_scripts.size (); ++index)
 						if (candidate_scripts[index] && !script_history_complete[index])
 							complete_for_candidate = false;
+					if (complete_for_candidate && !candidate.account_announcement.empty ())
+					{
+						for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, candidate.txid))
+						{
+							auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+							if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
+							{
+								complete_for_candidate = false;
+								break;
+							}
+						}
+					}
 					if (complete_for_candidate)
 						stale.push_back (candidate.txid);
 				}
@@ -787,7 +874,23 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 			for (auto const & txid : stale)
 			{
 				auto write_transaction = store.tx_begin_write ();
-				store.fastcoin_bitcoin_candidate.del (write_transaction, genesis, account, txid);
+				auto const current = store.fastcoin_bitcoin_candidate.get (write_transaction, genesis, account, txid);
+				if (!current)
+					continue;
+				if (store.account.get (write_transaction, account))
+					store.fastcoin_bitcoin_candidate.clear_account_announcement (write_transaction, genesis, account);
+				bool active_evidence{};
+				for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (write_transaction, genesis, txid))
+				{
+					auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, write_transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+					if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
+					{
+						active_evidence = true;
+						break;
+					}
+				}
+				if (!active_evidence)
+					store.fastcoin_bitcoin_candidate.del (write_transaction, genesis, account, txid);
 			}
 		}
 	}
@@ -897,11 +1000,15 @@ nano::account const & account, nano::link const & link, std::string const & revi
 	}
 	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 	{
+		if (stop_requested.load ())
+			return result;
 		try
 		{
 			std::optional<std::vector<uint8_t>> raw_transaction;
 			try
 			{
+				if (stop_requested.load ())
+					return result;
 				auto const verbose = electrum_call (server, "blockchain.transaction.get", "[" + json_quote (link.to_string ()) + ",true]", config.fastcoin_bitcoin_spv_timeout_ms);
 				auto height = verbose.get_optional<uint32_t> ("height");
 				if (!height)
@@ -927,6 +1034,8 @@ nano::account const & account, nano::link const & link, std::string const & revi
 						}
 						if (!height)
 						{
+							if (stop_requested.load ())
+								return result;
 							auto const tip = electrum_call (server, "blockchain.headers.subscribe", "[]", config.fastcoin_bitcoin_spv_timeout_ms);
 							auto const tip_height = electrum_uint (tip, "height");
 							if (*confirmations <= tip_height + 1)
@@ -949,6 +1058,8 @@ nano::account const & account, nano::link const & link, std::string const & revi
 			// even when the provider does not support the optional verbose response.
 			try
 			{
+				if (stop_requested.load ())
+					return result;
 				auto const raw_response = electrum_call (server, "blockchain.transaction.get", "[" + json_quote (link.to_string ()) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
 				auto const raw = decode_hex_bytes (electrum_string (raw_response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
 				nano::bitcoin::hash_bytes parsed_txid{};
@@ -973,6 +1084,8 @@ nano::account const & account, nano::link const & link, std::string const & revi
 			}
 			for (auto const opcode : { uint8_t{ 0x00 }, uint8_t{ 0x6a } })
 			{
+				if (stop_requested.load ())
+					return result;
 				std::vector<uint8_t> script{ opcode, 0x20 };
 				script.insert (script.end (), account.bytes.begin (), account.bytes.end ());
 				auto const script_hash = nano::fastcoin::electrum_script_hash (script);
@@ -1001,6 +1114,8 @@ nano::account const & account, nano::link const & link, std::string const & revi
 void nano::fastcoin::bitcoin_service::persist_claim_evidence (
 nano::link const & link, uint32_t expected_height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction)
 {
+	if (stop_requested.load ())
+		throw std::runtime_error{ "Bitcoin claim lookup cancelled during node shutdown" };
 	nano::bitcoin::hash_bytes txid{};
 	std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
@@ -1013,6 +1128,8 @@ nano::link const & link, uint32_t expected_height, std::string const & server, s
 				return;
 		}
 	}
+	if (stop_requested.load ())
+		throw std::runtime_error{ "Bitcoin claim lookup cancelled during node shutdown" };
 	auto const proof = electrum_call (server, "blockchain.transaction.get_merkle", "[" + json_quote (link.to_string ()) + "," + std::to_string (expected_height) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
 	if (electrum_uint (proof, "block_height") != expected_height)
 		throw std::runtime_error{ "Electrum returned a Merkle proof at a different height" };
@@ -1022,6 +1139,8 @@ nano::link const & link, uint32_t expected_height, std::string const & server, s
 		throw std::runtime_error{ "Bitcoin proof header is not in the locally validated best chain" };
 	if (!raw_transaction)
 	{
+		if (stop_requested.load ())
+			throw std::runtime_error{ "Bitcoin claim lookup cancelled during node shutdown" };
 		auto const raw_response = electrum_call (server, "blockchain.transaction.get", "[" + json_quote (link.to_string ()) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
 		raw_transaction = decode_hex_bytes (electrum_string (raw_response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
 	}
@@ -1277,22 +1396,35 @@ std::optional<uint32_t> nano::fastcoin::bitcoin_service::bitcoin_header_height (
 	return tip ? std::optional<uint32_t>{ tip->height } : std::nullopt;
 }
 
-nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_deposits (nano::account const & account, uint32_t offset)
+nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_deposits (nano::account const & account, bool query_spv, std::size_t max_results,
+bool persist_candidates, bool include_raw_transactions)
 {
-	constexpr uint32_t page_size{ 16 };
 	constexpr std::size_t max_history_entries{ 100'000 };
 	wallet_deposit_page page;
-	if (offset > 1'000'000)
+	page.providers_available = !config.fastcoin_bitcoin_spv_servers.empty ();
+	if (stop_requested.load ())
 		return page;
 
 	auto const genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
-	std::map<nano::link, int64_t> candidates;
+	struct candidate_order
+	{
+		int64_t height{};
+		uint32_t evidence_height{};
+		uint32_t evidence_position{};
+		uint64_t history_order{};
+		uint64_t first_seen{};
+		bool account_claimed{};
+	};
+	std::map<nano::link, candidate_order> candidates;
+	std::map<nano::link, nano::store::ledger::fastcoin_bitcoin_candidate> initial_peer_candidates;
+	std::set<nano::link> provider_history_txids;
+	bool provider_history_complete = query_spv && !config.fastcoin_bitcoin_spv_servers.empty ();
 	{
 		auto transaction = store.tx_begin_read ();
 		if (auto const account_info = store.account.get (transaction, account))
 		{
 			auto hash = account_info->head;
-			while (!hash.is_zero ())
+			while (!hash.is_zero () && !stop_requested.load ())
 			{
 				auto const block = store.block.get (transaction, hash);
 				if (!block)
@@ -1305,81 +1437,180 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 					auto const height = evidences.empty () ? int64_t{ 0 } : static_cast<int64_t> (std::max_element (evidences.begin (), evidences.end (), [] (auto const & lhs, auto const & rhs) {
 						return lhs.inclusion_height < rhs.inclusion_height;
 					})->inclusion_height);
-					candidates[state->hashables.link] = std::max (candidates[state->hashables.link], height);
+					auto & candidate = candidates[state->hashables.link];
+					candidate.height = std::max (candidate.height, height);
+					candidate.account_claimed = true;
 				}
 				hash = block->previous ();
 			}
 		}
 		for (auto const & candidate : store.fastcoin_bitcoin_candidate.all (transaction))
 		{
+			if (stop_requested.load ())
+				break;
 			if (candidate.bitcoin_genesis != genesis || candidate.account != account)
 				continue;
 			nano::link link;
 			std::reverse_copy (candidate.txid.begin (), candidate.txid.end (), link.bytes.begin ());
-			candidates[link] = std::max (candidates[link], static_cast<int64_t> (candidate.provider_height));
+			if (candidate.peer_received && candidate.account_announcement.empty ())
+				initial_peer_candidates.emplace (link, candidate);
+			auto & known = candidates[link];
+			known.height = std::max (known.height, static_cast<int64_t> (candidate.provider_height));
+			known.first_seen = std::max (known.first_seen, candidate.first_seen);
 		}
 	}
-	for (auto const & server : config.fastcoin_bitcoin_spv_servers)
+	if (query_spv)
 	{
-		try
+		for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 		{
 			for (auto const opcode : { uint8_t{ 0x00 }, uint8_t{ 0x6a } })
 			{
-				std::vector<uint8_t> script{ opcode, 0x20 };
-				script.insert (script.end (), account.bytes.begin (), account.bytes.end ());
-				auto const script_hash = nano::fastcoin::electrum_script_hash (script);
-				auto const history = electrum_call (server, "blockchain.scripthash.get_history", "[\"" + encode_hex (script_hash) + "\"]", config.fastcoin_bitcoin_spv_timeout_ms);
-				page.providers_available = true;
-				for (auto const & [_, item] : history)
+				if (stop_requested.load ())
 				{
-					auto const txid_text = item.get<std::string> ("tx_hash");
-					auto const height = item.get<int64_t> ("height"); // Electrum uses zero/negative heights for mempool transactions.
-					nano::link txid;
-					if (txid_text.size () != 64 || txid.decode_hex (txid_text) || txid.is_zero ())
-						continue;
-					if (!candidates.contains (txid) && candidates.size () >= max_history_entries)
-						break;
-					auto & known_height = candidates[txid];
-					known_height = std::max (known_height, height);
+					provider_history_complete = false;
+					break;
+				}
+				try
+				{
+					std::vector<uint8_t> script{ opcode, 0x20 };
+					script.insert (script.end (), account.bytes.begin (), account.bytes.end ());
+					auto const script_hash = nano::fastcoin::electrum_script_hash (script);
+					auto const history = electrum_call (server, "blockchain.scripthash.get_history", "[\"" + encode_hex (script_hash) + "\"]", config.fastcoin_bitcoin_spv_timeout_ms);
+					page.providers_available = true;
+					uint64_t history_order{};
+					for (auto const & [_, item] : history)
+					{
+						if (stop_requested.load ())
+						{
+							provider_history_complete = false;
+							break;
+						}
+						auto const txid_text = item.get<std::string> ("tx_hash");
+						auto const height = item.get<int64_t> ("height"); // Electrum uses zero/negative heights for mempool transactions.
+						nano::link txid;
+						if (txid_text.size () != 64 || txid.decode_hex (txid_text) || txid.is_zero ())
+							continue;
+						if (!candidates.contains (txid) && candidates.size () >= max_history_entries)
+						{
+							provider_history_complete = false;
+							break;
+						}
+						auto & known = candidates[txid];
+						known.height = height; // Replace stale cached hints, including when a reorg moves a tx back to the mempool.
+						known.history_order = std::max (known.history_order, ++history_order);
+						provider_history_txids.insert (txid);
+					}
+				}
+				catch (std::exception const & error)
+				{
+					provider_history_complete = false;
+					logger.debug (nano::log::type::node, "Bitcoin deposit script history lookup failed for SPV provider {}: {}", server, error.what ());
 				}
 			}
-		}
-		catch (std::exception const & error)
-		{
-			logger.debug (nano::log::type::node, "Bitcoin deposit history lookup failed for SPV provider {}: {}", server, error.what ());
+			if (stop_requested.load ())
+				break;
 		}
 	}
 	if (candidates.empty ())
 		return page;
+	std::set<nano::link> retained_evidence_txids;
+	{
+		auto transaction = store.tx_begin_read ();
+		for (auto & [link, ordering] : candidates)
+		{
+			if (stop_requested.load ())
+				break;
+			nano::bitcoin::hash_bytes txid{};
+			std::reverse_copy (link.bytes.begin (), link.bytes.end (), txid.begin ());
+			for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, txid))
+			{
+				auto const result = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+				if (result == nano::fastcoin::bitcoin_evidence_result::valid || result == nano::fastcoin::bitcoin_evidence_result::immature)
+				{
+					retained_evidence_txids.insert (link);
+					if (evidence.inclusion_height > ordering.evidence_height
+					|| (evidence.inclusion_height == ordering.evidence_height && evidence.transaction_position > ordering.evidence_position))
+					{
+						ordering.evidence_height = evidence.inclusion_height;
+						ordering.evidence_position = evidence.transaction_position;
+					}
+				}
+			}
+		}
+	}
+	if (persist_candidates && provider_history_complete && !stop_requested.load ())
+	{
+		auto write_transaction = store.tx_begin_write ();
+		for (auto const & candidate : store.fastcoin_bitcoin_candidate.all (write_transaction))
+		{
+			if (stop_requested.load ())
+				break;
+			if (candidate.bitcoin_genesis != genesis || candidate.account != account || !candidate.peer_received || !candidate.account_announcement.empty ())
+				continue;
+			nano::link txid;
+			std::reverse_copy (candidate.txid.begin (), candidate.txid.end (), txid.bytes.begin ());
+			auto const order = candidates.find (txid);
+			if (provider_history_txids.contains (txid) || retained_evidence_txids.contains (txid) || (order != candidates.end () && order->second.account_claimed))
+				continue;
+			auto const snapshot = initial_peer_candidates.find (txid);
+			if (snapshot == initial_peer_candidates.end ())
+				continue;
+			auto const current = store.fastcoin_bitcoin_candidate.get (write_transaction, genesis, account, candidate.txid);
+			if (!current || !current->peer_received || !current->account_announcement.empty ()
+			|| current->last_seen != snapshot->second.last_seen || current->first_seen != snapshot->second.first_seen
+			|| current->provider_height != snapshot->second.provider_height || current->raw_transaction != snapshot->second.raw_transaction)
+				continue;
+			bool active_evidence = false;
+			for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (write_transaction, genesis, candidate.txid))
+			{
+				auto const result = nano::fastcoin::validate_bitcoin_evidence (store, write_transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
+				if (result == nano::fastcoin::bitcoin_evidence_result::valid || result == nano::fastcoin::bitcoin_evidence_result::immature)
+				{
+					active_evidence = true;
+					break;
+				}
+			}
+			if (!active_evidence)
+			{
+				store.fastcoin_bitcoin_candidate.del (write_transaction, genesis, account, candidate.txid);
+				candidates.erase (txid);
+			}
+		}
+		write_transaction.commit ();
+	}
 
-	std::vector<std::pair<nano::link, int64_t>> ordered{ candidates.begin (), candidates.end () };
-	std::sort (ordered.begin (), ordered.end (), [] (auto const & lhs, auto const & rhs) {
-		return lhs.second != rhs.second ? lhs.second > rhs.second : lhs.first > rhs.first;
+	std::vector<std::pair<nano::link, candidate_order>> ordered{ candidates.begin (), candidates.end () };
+	auto effective_height = [] (candidate_order const & value) {
+		return value.evidence_height != 0 ? static_cast<int64_t> (value.evidence_height) : value.height;
+	};
+	std::sort (ordered.begin (), ordered.end (), [&effective_height] (auto const & lhs, auto const & rhs) {
+		if (lhs.second.account_claimed != rhs.second.account_claimed)
+			return !lhs.second.account_claimed;
+		auto const lhs_height = effective_height (lhs.second);
+		auto const rhs_height = effective_height (rhs.second);
+		if ((lhs_height <= 0) != (rhs_height <= 0))
+			return lhs_height <= 0;
+		if (lhs_height != rhs_height)
+			return lhs_height > rhs_height;
+		if (lhs.second.evidence_position != rhs.second.evidence_position)
+			return lhs.second.evidence_position > rhs.second.evidence_position;
+		if (lhs.second.history_order != rhs.second.history_order)
+			return lhs.second.history_order > rhs.second.history_order;
+		if (lhs.second.first_seen != rhs.second.first_seen)
+			return lhs.second.first_seen > rhs.second.first_seen;
+		return lhs.first > rhs.first;
 	});
-	if (offset >= ordered.size ())
-		return page;
-	auto const end = std::min<std::size_t> (ordered.size (), static_cast<std::size_t> (offset) + page_size);
-	if (end < ordered.size ())
-		page.next_offset = static_cast<uint32_t> (end);
 
 	auto const tip = bitcoin_header_height ();
 	nano::fastcoin::stored_bitcoin_claim_verifier local_verifier{ store, config.fastcoin_bitcoin_network, config.fastcoin_bitcoin_required_confirmations };
-	for (std::size_t i = offset; i < end; ++i)
+	std::size_t attempts{};
+	for (auto const & [txid, ordering] : ordered)
 	{
-		auto const & [txid, hinted_height] = ordered[i];
+		if (stop_requested.load () || attempts >= max_results)
+			break;
+		++attempts;
+		auto const hinted_height = ordering.height;
 		auto const hint = candidates.find (txid);
-		if (hint != candidates.end () && hint->second > 0 && !config.fastcoin_bitcoin_spv_servers.empty ())
-		{
-			try
-			{
-				(void)fetch_state_claim (account, txid, {});
-			}
-			catch (std::exception const &)
-			{
-				// A candidate can still be shown with zero verified confirmations when a provider lacks its proof.
-			}
-		}
-
 		nano::bitcoin::hash_bytes expected_txid{};
 		std::reverse_copy (txid.bytes.begin (), txid.bytes.end (), expected_txid.begin ());
 		std::optional<std::vector<uint8_t>> raw;
@@ -1391,8 +1622,11 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 			else if (auto const candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, expected_txid))
 				raw = candidate->raw_transaction;
 		}
+		if (query_spv)
 		for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 		{
+			if (stop_requested.load ())
+				break;
 			if (raw)
 				break;
 			try
@@ -1414,10 +1648,14 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 			continue;
 		if (parsed_txid != expected_txid)
 			continue;
-
 		wallet_deposit deposit;
 		deposit.txid = txid;
-		deposit.provider_reports_confirmed = hinted_height > 0;
+		auto const effective_inclusion_height = ordering.evidence_height > 0 ? ordering.evidence_height : hinted_height;
+		deposit.provider_reports_confirmed = effective_inclusion_height > 0;
+		deposit.provider_height = effective_inclusion_height > 0 && static_cast<uint64_t> (effective_inclusion_height) <= std::numeric_limits<uint32_t>::max () ? static_cast<uint32_t> (effective_inclusion_height) : 0;
+		deposit.provider_transaction_position = ordering.evidence_position;
+		deposit.provider_history_order = ordering.history_order;
+		deposit.first_seen = ordering.first_seen;
 		for (std::size_t output_index = 0; output_index < outputs.size (); ++output_index)
 		{
 			auto const & output = outputs[output_index];
@@ -1437,6 +1675,17 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		}
 		if (deposit.output_count == 0)
 			continue;
+		if (query_spv && hint != candidates.end () && hinted_height > 0 && !config.fastcoin_bitcoin_spv_servers.empty ())
+		{
+			try
+			{
+				(void)fetch_state_claim (account, txid, {});
+			}
+			catch (std::exception const &)
+			{
+				// A candidate can still be shown with zero verified confirmations when a provider lacks its proof.
+			}
+		}
 
 		auto const verified = local_verifier.verify_state_claim (account, txid);
 		deposit.proof_verified = verified.status == nano::fastcoin::claim_verification_status::valid
@@ -1447,10 +1696,15 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 			auto transaction = store.tx_begin_read ();
 			for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, expected_txid))
 			{
+				if (stop_requested.load ())
+					break;
 				auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
 				if ((validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
 				&& tip && *tip >= evidence.inclusion_height)
 				{
+					deposit.provider_reports_confirmed = true;
+					deposit.provider_height = evidence.inclusion_height;
+					deposit.provider_transaction_position = evidence.transaction_position;
 					deposit.confirmations = *tip - evidence.inclusion_height + 1;
 					break;
 				}
@@ -1460,7 +1714,26 @@ nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_depo
 		{
 			deposit.confirmations = 0;
 		}
-		page.deposits.push_back (deposit);
+		if (persist_candidates)
+		{
+			nano::store::ledger::fastcoin_bitcoin_candidate candidate;
+			auto transaction = store.tx_begin_write ();
+			candidate.txid = expected_txid;
+			if (auto const existing = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, candidate.txid))
+				candidate = *existing;
+			candidate.bitcoin_genesis = genesis;
+			candidate.account = account;
+			candidate.raw_transaction = *raw;
+			candidate.provider_height = deposit.provider_height;
+			candidate.peer_received = true;
+			if (candidate.first_seen == 0)
+				candidate.first_seen = nano::seconds_since_epoch ();
+			store.fastcoin_bitcoin_candidate.put (transaction, candidate, max_history_entries);
+			transaction.commit ();
+		}
+		if (include_raw_transactions)
+			deposit.raw_transaction = *raw;
+		page.deposits.push_back (std::move (deposit));
 	}
 	return page;
 }

@@ -9,6 +9,7 @@
 #include <nano/lib/walletconfig.hpp>
 #include <nano/lib/work_version.hpp>
 #include <nano/node/cementing_set.hpp>
+#include <nano/node/bootstrap/bootstrap_service.hpp>
 #include <nano/node/election.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
@@ -1370,6 +1371,50 @@ void wallet::claim_bitcoin_async (nano::account const & account, nano::link cons
 				callback (status::rejected);
 				break;
 		}
+	});
+}
+
+void wallet::announce_bitcoin_account_async (nano::account const & account, std::function<void (bool)> callback)
+{
+	wallets.queue_wallet_action (wallets::high_priority, shared_from_this (), [account, callback = std::move (callback)] (wallet & owner) {
+		auto const & config = owner.wallets.config;
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_account_discovery_enabled
+		|| !config.fastcoin_bitcoin_spv_servers.empty () || !owner.live ())
+		{
+			callback (false);
+			return;
+		}
+		if (owner.wallets.node.bootstrap.has_bitcoin_account_discovery_route (account))
+		{
+			callback (true);
+			return;
+		}
+		if (!owner.wallets.node.bootstrap.bitcoin_account_discovery_available ())
+		{
+			callback (false);
+			return;
+		}
+		nano::raw_key account_key;
+		{
+			auto transaction = owner.wallets.tx_begin_write ();
+			auto const key = owner.store.fetch (transaction, account);
+			if (!key)
+			{
+				callback (false);
+				return;
+			}
+			account_key = key.value ();
+		}
+		auto announcement = std::make_shared<nano::state_block> (account, nano::block_hash{}, nano::account{}, nano::amount{}, nano::link{}, account_key, account, 0);
+		auto const difficulty = owner.wallets.node.network_params.work.threshold_entry (announcement->work_version (), nano::block_type::state);
+		auto const work = owner.wallets.node.work_generate_blocking (announcement->work_version (), announcement->root (), difficulty, account);
+		if (!work)
+		{
+			callback (false);
+			return;
+		}
+		announcement->block_work_set (*work);
+		callback (owner.wallets.node.bootstrap.announce_bitcoin_account (*announcement));
 	});
 }
 

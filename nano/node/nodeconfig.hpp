@@ -48,8 +48,15 @@ public:
 	nano::network_params network_params;
 	// Runtime-only verifier override used by tests and embedding applications.
 	std::shared_ptr<nano::fastcoin::claim_verifier const> fastcoin_claim_verifier;
-	// Enables Bitcoin claims and peer evidence exchange. SPV data sources are optional.
+	// Enables Bitcoin claim processing and local SPV integration. SPV data sources are optional.
 	bool fastcoin_bitcoin_enabled{ false };
+	// Master switch for Bitcoin peer-to-peer features.
+	bool fastcoin_bitcoin_p2p_enabled{ true };
+	// Per-feature Bitcoin peer-to-peer switches, subordinate to fastcoin_bitcoin_p2p_enabled.
+	bool fastcoin_bitcoin_headers_enabled{ true };
+	bool fastcoin_bitcoin_evidence_enabled{ true };
+	bool fastcoin_bitcoin_gossip_enabled{ true };
+	bool fastcoin_bitcoin_account_discovery_enabled{ true };
 	std::string fastcoin_bitcoin_network{ "regtest" };
 	std::string fastcoin_bitcoin_network_id{ "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" };
 	std::vector<std::string> fastcoin_bitcoin_spv_servers;

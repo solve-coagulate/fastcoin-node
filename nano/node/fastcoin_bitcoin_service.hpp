@@ -44,12 +44,16 @@ namespace fastcoin
 		bool mature{};
 		uint32_t claimed_output_count{};
 		uint64_t unclaimed_satoshis{};
+	uint32_t provider_height{};
+	uint32_t provider_transaction_position{};
+	uint64_t provider_history_order{};
+	uint64_t first_seen{};
+	std::vector<uint8_t> raw_transaction;
 	};
 
 	struct wallet_deposit_page
 	{
 		std::vector<wallet_deposit> deposits;
-		std::optional<uint32_t> next_offset;
 		bool providers_available{};
 	};
 
@@ -76,7 +80,8 @@ namespace fastcoin
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
 		/** List local claims and retained candidates, with provider history discovery and local proof checks. */
-		wallet_deposit_page wallet_deposits (nano::account const &, uint32_t offset = 0);
+		wallet_deposit_page wallet_deposits (nano::account const &, bool query_spv = true, std::size_t max_results = 100'000,
+		bool persist_candidates = false, bool include_raw_transactions = false);
 
 	private:
 		friend class nano::node;
@@ -126,6 +131,7 @@ namespace fastcoin
 		std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)> evidence_broadcast_trigger;
 		nano::account account_scan_cursor{};
 		bool account_scan_cursor_set{};
+		std::optional<nano::account> watch_scan_cursor;
 		std::map<nano::account, nano::link> bitcoin_transaction_scan_cursors;
 	};
 }

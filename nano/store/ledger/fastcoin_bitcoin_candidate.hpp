@@ -23,6 +23,8 @@ struct fastcoin_bitcoin_candidate
 	uint64_t first_seen{};
 	uint64_t last_seen{};
 	bool peer_received{};
+	// Canonically serialized signed state-block announcement; empty for ordinary candidates.
+	std::vector<uint8_t> account_announcement;
 };
 
 class fastcoin_bitcoin_candidate_view
@@ -32,6 +34,7 @@ public:
 	void put (nano::store::write_transaction const &, fastcoin_bitcoin_candidate const &, size_t max_records);
 	std::optional<fastcoin_bitcoin_candidate> get (nano::store::transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &, nano::bitcoin::hash_bytes const &) const;
 	bool del (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &, nano::bitcoin::hash_bytes const &);
+	void clear_account_announcement (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &);
 	std::vector<fastcoin_bitcoin_candidate> all (nano::store::transaction const &) const;
 
 	static constexpr size_t max_raw_transaction_size = 4'000'000;

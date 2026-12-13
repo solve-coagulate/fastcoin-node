@@ -16,6 +16,8 @@ enum class node_capabilities : uint64_t
 	bitcoin_evidence = 1ULL << 3, // Supports typed Bitcoin proof items in blocks_random replies
 	bitcoin_headers = 1ULL << 4, // Supports bounded Bitcoin header synchronization messages
 	bitcoin_candidate_gossip = 1ULL << 5, // Supports unsolicited Bitcoin candidate and proof gossip
+	bitcoin_account_discovery = 1ULL << 6, // Understands and relays signed Bitcoin account discovery
+	bitcoin_account_search = 1ULL << 7, // Has a configured SPV-backed Bitcoin address search
 };
 
 std::string_view to_string (node_capabilities);

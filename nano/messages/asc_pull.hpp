@@ -28,7 +28,7 @@ enum class asc_pull_type : uint8_t
 	topo_index = 0x5,
 	blocks_random_evidence = 0x6, // Response only; requires the bitcoin_evidence node capability
 	bitcoin_headers = 0x7, // Requires the bitcoin_headers node capability
-	bitcoin_gossip = 0x8, // Unsolicited response; requires the bitcoin_candidate_gossip node capability
+	bitcoin_gossip = 0x8, // Generic Bitcoin record envelope; each inner record kind has its own capability gate
 };
 
 /**

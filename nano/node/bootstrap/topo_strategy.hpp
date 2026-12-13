@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -58,7 +59,9 @@ public:
 	void gossip_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
 	void gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
 	void gossip_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
+	bool announce_bitcoin_account (nano::state_block const &);
 	bool process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, std::shared_ptr<nano::transport::channel> const &);
+	bool has_bitcoin_account_discovery_route (nano::account const &);
 	void timeout (async_tag const & tag);
 	void failure (async_tag const & tag);
 
@@ -78,7 +81,11 @@ private:
 	void submit_one ();
 	void promote_pending_bitcoin_evidence ();
 	void send_gossip_record (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
-	nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std::shared_ptr<nano::transport::channel> const & exclude = {});
+	nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std::shared_ptr<nano::transport::channel> const & exclude = {}, std::shared_ptr<nano::transport::channel> const & target = {});
+	bool reserve_discovery_result (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &,
+	std::shared_ptr<nano::transport::channel> const &, bool & already_reserved);
+	bool reserve_discovery_proof (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::shared_ptr<nano::transport::channel> const &);
+	void schedule_discovery_fallback (nano::account const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t>, std::vector<std::shared_ptr<nano::transport::channel>>);
 	bool process_gossip_complete (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
 	nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body, std::shared_ptr<nano::transport::channel> const & source);
 
@@ -110,13 +117,16 @@ private:
 	struct gossip_transfer_key
 	{
 		std::string peer;
+		uint8_t version{};
 		uint8_t kind{};
 		nano::bitcoin::hash_bytes genesis{};
 		nano::bitcoin::hash_bytes txid{};
 		nano::bitcoin::hash_bytes block_hash{};
+		nano::bitcoin::hash_bytes account{};
+		nano::bitcoin::hash_bytes inclusion_hash{};
 		bool operator< (gossip_transfer_key const & other) const
 		{
-			return std::tie (peer, kind, genesis, txid, block_hash) < std::tie (other.peer, other.kind, other.genesis, other.txid, other.block_hash);
+			return std::tie (peer, version, kind, genesis, txid, block_hash, account, inclusion_hash) < std::tie (other.peer, other.version, other.kind, other.genesis, other.txid, other.block_hash, other.account, other.inclusion_hash);
 		}
 	};
 	struct gossip_transfer
@@ -128,6 +138,21 @@ private:
 	};
 	std::mutex gossip_mutex;
 	std::map<gossip_transfer_key, gossip_transfer> gossip_transfers;
+	std::map<nano::account, std::chrono::steady_clock::time_point> discovery_cooldowns;
+	struct discovery_route
+	{
+		std::chrono::steady_clock::time_point expires;
+		nano::bitcoin::hash_bytes request_id{};
+		std::unordered_set<std::string> peers;
+		std::vector<std::shared_ptr<nano::transport::channel>> fallback_peers;
+		std::shared_ptr<nano::transport::channel> upstream;
+		std::vector<uint8_t> announcement;
+		std::set<nano::bitcoin::hash_bytes> results_forwarded;
+		std::set<std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>> proofs_forwarded;
+	};
+	using discovery_route_key = std::pair<nano::account, nano::bitcoin::hash_bytes>;
+	std::map<discovery_route_key, discovery_route> discovery_routes;
+	std::atomic<std::size_t> active_discovery_searches{ 0 };
 
 	// Pre-check ledger reads run here, off the message thread
 	nano::thread_pool spearhead_workers;

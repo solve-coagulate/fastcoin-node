@@ -51,6 +51,10 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 	bitcoin_network{ node_config_a.fastcoin_bitcoin_network },
 	bitcoin_required_confirmations{ node_config_a.fastcoin_bitcoin_required_confirmations },
 	fastcoin_bitcoin_enabled{ node_config_a.fastcoin_bitcoin_enabled },
+	fastcoin_bitcoin_headers_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_headers_enabled },
+	fastcoin_bitcoin_evidence_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_evidence_enabled },
+	fastcoin_bitcoin_gossip_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_gossip_enabled },
+	fastcoin_bitcoin_account_discovery_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_account_discovery_enabled },
 	priority_strat_impl{ std::make_unique<priority_strategy> (*this) },
 	priority_strat{ *priority_strat_impl },
 	database_strat_impl{ std::make_unique<database_strategy> (*this) },
@@ -745,8 +749,6 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 {
 	if (message.type == nano::messages::asc_pull_type::bitcoin_gossip)
 	{
-		if (!channel->get_flags ().test (nano::node_capabilities::bitcoin_candidate_gossip))
-			return;
 		if (auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload))
 			topo_strat.process_gossip (*payload, channel);
 		return;
@@ -847,6 +849,22 @@ void bootstrap_context::gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes co
 nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
 {
 	topo_strat.gossip_spend_alert (genesis, txid, raw_transaction);
+}
+
+bool bootstrap_context::announce_bitcoin_account (nano::state_block const & announcement)
+{
+	return fastcoin_bitcoin_account_discovery_enabled && topo_strat.announce_bitcoin_account (announcement);
+}
+
+bool bootstrap_context::bitcoin_account_discovery_available () const
+{
+	return fastcoin_bitcoin_account_discovery_enabled
+	&& !network.list (0, [] (auto const & channel) { return channel->get_flags ().test (nano::node_capabilities::bitcoin_account_discovery); }).empty ();
+}
+
+bool bootstrap_context::has_bitcoin_account_discovery_route (nano::account const & account)
+{
+	return topo_strat.has_bitcoin_account_discovery_route (account);
 }
 
 bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag)

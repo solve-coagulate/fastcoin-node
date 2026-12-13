@@ -321,7 +321,10 @@ nano::node::node (std::filesystem::path const & application_path_a, nano::node_c
 	backlog_scan{ *backlog_scan_impl },
 	backlog_impl{ std::make_unique<nano::bounded_backlog> (config, *this, ledger, ledger_notifications, bucketing, backlog_scan, block_processor, cementing_set, stats, logger) },
 	backlog{ *backlog_impl },
-	bootstrap_server_impl{ std::make_unique<nano::bootstrap_server> (config.bootstrap_server, store, ledger, network_params.network, nano::fastcoin::bitcoin_genesis (config.fastcoin_bitcoin_network), stats) },
+	bootstrap_server_impl{ std::make_unique<nano::bootstrap_server> (config.bootstrap_server, store, ledger, network_params.network,
+	nano::fastcoin::bitcoin_genesis (config.fastcoin_bitcoin_network), stats,
+	config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_headers_enabled,
+	config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_evidence_enabled) },
 	bootstrap_server{ *bootstrap_server_impl },
 	bootstrap_impl{ std::make_unique<nano::bootstrap_service> (config, *this, ledger, ledger_notifications, block_processor, network, stats, logger) },
 	bootstrap{ *bootstrap_impl },
@@ -1094,12 +1097,30 @@ uint64_t nano::node::store_version () const
 
 nano::node_capabilities_flags nano::node::get_capabilities () const
 {
+	nano::node_capabilities_flags caps = flags.capabilities_override.value_or (nano::node_capabilities_flags{});
 	if (flags.capabilities_override)
 	{
-		return *flags.capabilities_override;
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_headers_enabled)
+		{
+			caps.reset (nano::node_capabilities::bitcoin_headers);
+		}
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_evidence_enabled)
+		{
+			caps.reset (nano::node_capabilities::bitcoin_evidence);
+		}
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_gossip_enabled)
+		{
+			caps.reset (nano::node_capabilities::bitcoin_candidate_gossip);
+		}
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_account_discovery_enabled)
+		{
+			caps.reset (nano::node_capabilities::bitcoin_account_discovery);
+			caps.reset (nano::node_capabilities::bitcoin_account_search);
+		}
+		if (config.fastcoin_bitcoin_spv_servers.empty ())
+			caps.reset (nano::node_capabilities::bitcoin_account_search);
+		return caps;
 	}
-
-	nano::node_capabilities_flags caps;
 	if (flags.peering_only)
 	{
 		caps.set (nano::node_capabilities::no_ledger);
@@ -1108,9 +1129,24 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 	{
 		caps.set (nano::node_capabilities::topo_index);
 	}
-	caps.set (nano::node_capabilities::bitcoin_evidence);
-	caps.set (nano::node_capabilities::bitcoin_headers);
-	caps.set (nano::node_capabilities::bitcoin_candidate_gossip);
+	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_headers_enabled)
+	{
+		caps.set (nano::node_capabilities::bitcoin_headers);
+	}
+	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_evidence_enabled)
+	{
+		caps.set (nano::node_capabilities::bitcoin_evidence);
+	}
+	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_gossip_enabled)
+	{
+		caps.set (nano::node_capabilities::bitcoin_candidate_gossip);
+	}
+	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_account_discovery_enabled)
+	{
+		caps.set (nano::node_capabilities::bitcoin_account_discovery);
+		if (!config.fastcoin_bitcoin_spv_servers.empty ())
+			caps.set (nano::node_capabilities::bitcoin_account_search);
+	}
 	return caps;
 }
 

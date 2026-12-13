@@ -25,16 +25,21 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <QApplication>
+#include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QListWidget>
 #include <QPointer>
+#include <QSignalBlocker>
 #include <QTimer>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -68,23 +73,23 @@ public:
 		layout->addWidget (&outputs);
 		auto * actions = new QHBoxLayout;
 		actions->addWidget (&refresh);
-		actions->addWidget (&older);
 		actions->addStretch ();
+		actions->addWidget (&copy_txid);
 		actions->addWidget (&claim);
 		layout->addLayout (actions);
 		layout->addWidget (&claim_feedback);
 		outputs.setAccessibleName ("Bitcoin deposits");
 		claim_feedback.setWordWrap (true);
-		connect (&refresh, &QPushButton::clicked, this, [this] { load (0); });
-		connect (&older, &QPushButton::clicked, this, [this] { if (next_offset) load (*next_offset); });
+		connect (&refresh, &QPushButton::clicked, this, [this] { last_discovery_attempt = {}; load (); });
 		connect (&outputs, &QListWidget::currentRowChanged, this, [this] { update_actions (); });
+		connect (&copy_txid, &QPushButton::clicked, this, [this] { copy_txid_selected (); });
 		connect (&claim, &QPushButton::clicked, this, [this] { claim_selected (); });
 		connect (&verdict_timer, &QTimer::timeout, this, [this] { update_actions (); });
 		verdict_timer.setInterval (1500);
-		connect (&refresh_timer, &QTimer::timeout, this, [this] { if (offset == 0 && !loading && !claiming) load (0); });
+		connect (&refresh_timer, &QTimer::timeout, this, [this] { if (!loading && !claiming) load (true); });
 		refresh_timer.setInterval (15'000);
 		refresh_timer.start ();
-		load (0);
+		load ();
 	}
 
 private:
@@ -93,69 +98,174 @@ private:
 		nano::fastcoin::wallet_deposit deposit;
 	};
 
-	void load (uint32_t requested_offset)
+	void load (bool quiet = false)
 	{
 		auto owner = wallet.lock ();
 		if (!owner || loading || claiming || !owner->node.fastcoin_bitcoin_service_impl)
 			return;
-		loading = true;
-		offset = requested_offset;
-		status.setText ("Checking locally claimed deposits and configured SPV providers…");
+		bool const query_spv = !spv_scan_in_flight && !owner->node.config.fastcoin_bitcoin_spv_servers.empty ();
+		if (spv_scan_in_flight)
+			return;
+		bool const preserve_snapshot = query_spv && !rows.empty ();
+		loading = !query_spv || !preserve_snapshot;
+		if (query_spv)
+			spv_scan_in_flight = true;
+		if (!quiet && !preserve_snapshot)
+			status.setText ("Checking locally stored Bitcoin deposits…");
+		else if (query_spv && preserve_snapshot)
+			status.setText ("Refreshing Bitcoin deposits from SPV providers…");
 		update_actions ();
-		owner->node.workers.post ([wallet = wallet, account = account, requested_offset, ui = QPointer{ this }] {
+		owner->node.workers.post ([wallet = wallet, account = account, query_spv, preserve_snapshot, ui = QPointer{ this }] {
 			if (auto owner = wallet.lock ())
 			{
 				nano::fastcoin::wallet_deposit_page page;
+				if (!preserve_snapshot)
+				{
+					try
+					{
+						page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, false);
+					}
+					catch (std::exception const &)
+					{
+					}
+					owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page] () mutable {
+						if (ui)
+							ui->show_page (std::move (page), false);
+					}));
+				}
+				if (!query_spv)
+					return;
+				bool provider_scan_succeeded = false;
 				try
 				{
-					page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, requested_offset);
+					page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 100'000, true, false);
+					provider_scan_succeeded = true;
 				}
 				catch (std::exception const &)
 				{
 				}
-				owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page = std::move (page), requested_offset] () mutable {
+				owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, page = std::move (page), provider_scan_succeeded] () mutable {
 					if (ui)
-						ui->show_page (std::move (page), requested_offset);
+					{
+						if (provider_scan_succeeded)
+							ui->show_page (std::move (page), true);
+						else
+						{
+							ui->spv_scan_in_flight = false;
+							ui->loading = false;
+							ui->status.setText ("SPV lookup failed. Showing locally stored Bitcoin deposits.");
+							ui->update_actions ();
+						}
+					}
 				}));
 			}
 		});
 	}
 
-	void show_page (nano::fastcoin::wallet_deposit_page page, uint32_t requested_offset)
+	void show_page (nano::fastcoin::wallet_deposit_page page, bool provider_scan_finished)
 	{
-		outputs.clear ();
-		rows.clear ();
-		rows.reserve (page.deposits.size ());
-		next_offset = page.next_offset;
+		std::optional<nano::link> selected_txid;
+		if (auto const row = selected ())
+			selected_txid = row->deposit.txid;
+		QSignalBlocker signal_blocker{ &outputs };
+		std::vector<output_row> updated_rows;
+		updated_rows.reserve (page.deposits.size ());
 		for (auto const & deposit : page.deposits)
+			updated_rows.push_back ({ deposit });
+		std::stable_sort (updated_rows.begin (), updated_rows.end (), [] (auto const & lhs, auto const & rhs) {
+			auto const lhs_unclaimed = lhs.deposit.claimed_output_count < lhs.deposit.output_count;
+			auto const rhs_unclaimed = rhs.deposit.claimed_output_count < rhs.deposit.output_count;
+			if (lhs_unclaimed != rhs_unclaimed)
+				return lhs_unclaimed;
+			if (lhs.deposit.provider_reports_confirmed != rhs.deposit.provider_reports_confirmed)
+				return !lhs.deposit.provider_reports_confirmed;
+			if (lhs.deposit.provider_height != rhs.deposit.provider_height)
+				return lhs.deposit.provider_height > rhs.deposit.provider_height;
+			if (lhs.deposit.provider_transaction_position != rhs.deposit.provider_transaction_position)
+				return lhs.deposit.provider_transaction_position > rhs.deposit.provider_transaction_position;
+			if (lhs.deposit.provider_history_order != rhs.deposit.provider_history_order)
+				return lhs.deposit.provider_history_order > rhs.deposit.provider_history_order;
+			return lhs.deposit.first_seen > rhs.deposit.first_seen;
+		});
+		rows = std::move (updated_rows);
+		if (provider_scan_finished)
+			spv_scan_in_flight = false;
+		for (std::size_t i = 0; i < rows.size (); ++i)
 		{
-			rows.push_back ({ deposit });
+			auto const & deposit = rows[i].deposit;
 			auto const state = deposit.claimed_output_count == deposit.output_count ? QStringLiteral ("Claimed")
 			: deposit.mature                                                        ? QStringLiteral ("Ready to claim")
 			: deposit.proof_verified                                                ? QStringLiteral ("%1 confirmations").arg (deposit.confirmations)
 			: deposit.provider_reports_confirmed                                    ? QStringLiteral ("Bitcoin proof pending")
 																					: QStringLiteral ("0 confirmations");
 			auto const txid = QString::fromStdString (deposit.txid.to_string ());
-			auto * item = new QListWidgetItem (QStringLiteral ("%1 sats · %2 unclaimed · %3 output(s) · %4 · %5…")
+			auto const text = QStringLiteral ("%1 sats · %2 unclaimed · %3 output(s) · %4 · %5…")
 											   .arg (static_cast<qulonglong> (deposit.satoshis))
 											   .arg (static_cast<qulonglong> (deposit.unclaimed_satoshis))
 											   .arg (deposit.output_count)
-											   .arg (state, txid.left (16)),
-			&outputs);
+												   .arg (state, txid.left (16));
+			if (i >= static_cast<std::size_t> (outputs.count ()))
+				new QListWidgetItem (text, &outputs);
+			else if (auto * item = outputs.item (static_cast<int> (i)); item->text () != text)
+				item->setText (text);
+			auto * item = outputs.item (static_cast<int> (i));
 			item->setToolTip (txid);
 		}
-		outputs.setCurrentRow (rows.empty () ? -1 : 0);
+		while (outputs.count () > static_cast<int> (rows.size ()))
+			delete outputs.takeItem (outputs.count () - 1);
+		auto selected_index = -1;
+		if (selected_txid)
+		{
+			for (std::size_t i = 0; i < rows.size (); ++i)
+				if (rows[i].deposit.txid == *selected_txid)
+				{
+					selected_index = static_cast<int> (i);
+					break;
+				}
+		}
+		if (selected_index < 0 && !rows.empty ())
+			selected_index = 0;
+		outputs.setCurrentRow (selected_index);
 		loading = false;
 		if (!page.providers_available && rows.empty ())
-			status.setText ("No local claims found. Configure an SPV provider to discover Bitcoin deposits.");
+		{
+			if (auto owner = wallet.lock (); owner && owner->node.config.fastcoin_bitcoin_enabled
+			&& owner->node.config.fastcoin_bitcoin_p2p_enabled && owner->node.config.fastcoin_bitcoin_account_discovery_enabled)
+			{
+				auto const now = std::chrono::steady_clock::now ();
+				bool const cooldown_elapsed = last_discovery_attempt == std::chrono::steady_clock::time_point{}
+				|| now - last_discovery_attempt >= std::chrono::seconds{ 60 };
+				if (!discovery_in_flight && cooldown_elapsed)
+				{
+					discovery_in_flight = true;
+					last_discovery_attempt = now;
+					status.setText ("No local deposits found. Asking connected Bitcoin discovery peers…");
+					owner->wallet_m->announce_bitcoin_account_async (account, [wallet = wallet, ui = QPointer{ this }] (bool sent) {
+						if (auto owner = wallet.lock ())
+							owner->application.postEvent (&owner->processor, new nano_qt::eventloop_event ([ui, sent] {
+								if (!ui)
+									return;
+								ui->discovery_in_flight = false;
+								if (!sent)
+								{
+									ui->last_discovery_attempt = std::chrono::steady_clock::time_point{};
+									ui->status.setText ("Could not announce this account. Unlock its wallet and connect to a discovery-capable peer.");
+								}
+							}));
+					});
+				}
+				else
+					status.setText ("No local deposits found. Waiting for Bitcoin discovery peers…");
+			}
+			else
+				status.setText ("No local deposits found. Bitcoin account discovery is disabled in this node's configuration.");
+		}
 		else if (!page.providers_available)
-			status.setText ("Showing locally claimed Bitcoin deposits. Configure an SPV provider to discover new deposits.");
+			status.setText ("Showing Bitcoin deposits stored by this node. It has no local SPV provider; connected peers may share additional deposits.");
 		else if (rows.empty ())
-			status.setText (next_offset ? "No deposits on this page; older provider history is available." : "No Bitcoin deposits found for this account.");
+			status.setText (spv_scan_in_flight ? "No cached deposits yet. Checking configured SPV providers…" : "No Bitcoin deposits found for this account.");
 		else
-			status.setText (QStringLiteral ("Bitcoin deposits · page starting at %1 · confirmations are locally verified")
-							.arg (requested_offset + 1));
-		older.setEnabled (next_offset.has_value ());
+			status.setText ("Bitcoin deposits · unclaimed first, pending newest, then confirmed newest");
 		update_actions ();
 	}
 
@@ -169,7 +279,7 @@ private:
 	{
 		auto const row = selected ();
 		refresh.setEnabled (!loading && !claiming);
-		older.setEnabled (!loading && !claiming && next_offset.has_value ());
+		copy_txid.setEnabled (!loading && !claiming && row != nullptr);
 		using verdict_status = nano::fastcoin::claim_verification_status;
 		auto verdict = verdict_status::invalid;
 		if (auto owner = wallet.lock (); owner && !loading && !claiming && row && row->deposit.claimed_output_count < row->deposit.output_count)
@@ -192,6 +302,16 @@ private:
 			claim_feedback.setText ("Bitcoin proof verified. Waiting for the required confirmations.");
 		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && verdict == verdict_status::valid)
 			claim_feedback.setText ("Bitcoin proof verified and mature. Ready to claim.");
+	}
+
+	void copy_txid_selected ()
+	{
+		if (auto const row = selected ())
+		{
+			QApplication::clipboard ()->setText (QString::fromStdString (row->deposit.txid.to_string ()), QClipboard::Clipboard);
+			copy_txid.setText ("Copied!");
+			QTimer::singleShot (1500, this, [this] { copy_txid.setText ("Copy txid"); });
+		}
 	}
 
 	void claim_selected ()
@@ -244,20 +364,21 @@ private:
 				claim_feedback.setText ("The claim was rejected. Refresh the deposit list and check the transaction.");
 				break;
 		}
-		load (offset);
+		load ();
 	}
 
 	std::weak_ptr<nano_qt::wallet> wallet;
 	nano::account account;
 	std::vector<output_row> rows;
-	std::optional<uint32_t> next_offset;
-	uint32_t offset{};
 	bool loading{};
 	bool claiming{};
+	bool spv_scan_in_flight{};
+	bool discovery_in_flight{};
+	std::chrono::steady_clock::time_point last_discovery_attempt{};
 	QLabel status;
 	QListWidget outputs;
 	QPushButton refresh{ "Refresh" };
-	QPushButton older{ "Older deposits" };
+	QPushButton copy_txid{ "Copy txid" };
 	QPushButton claim{ "Claim transaction" };
 	QLabel claim_feedback;
 	QTimer refresh_timer;

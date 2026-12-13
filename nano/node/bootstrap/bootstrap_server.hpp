@@ -36,7 +36,7 @@ public:
 class bootstrap_server final
 {
 public:
-	bootstrap_server (bootstrap_server_config const &, nano::store::ledger_store &, nano::ledger &, nano::network_constants const &, nano::bitcoin::hash_bytes const &, nano::stats &);
+	bootstrap_server (bootstrap_server_config const &, nano::store::ledger_store &, nano::ledger &, nano::network_constants const &, nano::bitcoin::hash_bytes const &, nano::stats &, bool bitcoin_headers_enabled = true, bool bitcoin_evidence_enabled = true);
 	~bootstrap_server ();
 
 	void start ();
@@ -106,6 +106,8 @@ private: // Dependencies
 	nano::ledger & ledger;
 	nano::network_constants const & network_constants;
 	nano::bitcoin::hash_bytes bitcoin_genesis;
+	bool bitcoin_headers_enabled;
+	bool bitcoin_evidence_enabled;
 	nano::stats & stats;
 
 private:

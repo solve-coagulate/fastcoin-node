@@ -20,12 +20,15 @@
 #include <algorithm>
 #include <limits>
 
-nano::bootstrap_server::bootstrap_server (bootstrap_server_config const & config_a, nano::store::ledger_store & store_a, nano::ledger & ledger_a, nano::network_constants const & network_constants_a, nano::bitcoin::hash_bytes const & bitcoin_genesis_a, nano::stats & stats_a) :
+nano::bootstrap_server::bootstrap_server (bootstrap_server_config const & config_a, nano::store::ledger_store & store_a, nano::ledger & ledger_a,
+nano::network_constants const & network_constants_a, nano::bitcoin::hash_bytes const & bitcoin_genesis_a, nano::stats & stats_a, bool bitcoin_headers_enabled_a, bool bitcoin_evidence_enabled_a) :
 	config{ config_a },
 	store{ store_a },
 	ledger{ ledger_a },
 	network_constants{ network_constants_a },
 	bitcoin_genesis{ bitcoin_genesis_a },
+	bitcoin_headers_enabled{ bitcoin_headers_enabled_a },
+	bitcoin_evidence_enabled{ bitcoin_evidence_enabled_a },
 	stats{ stats_a },
 	limiter{ config.limiter, /* allow bursts */ 3.0 } // Batches larger than the bucket capacity are granted when the bucket is full
 {
@@ -146,7 +149,7 @@ bool nano::bootstrap_server::request (nano::messages::asc_pull_req const & messa
 		return false;
 	}
 	if (message.type == nano::messages::asc_pull_type::bitcoin_headers
-	&& !channel->get_flags ().test (nano::node_capabilities::bitcoin_headers))
+	&& (!bitcoin_headers_enabled || !channel->get_flags ().test (nano::node_capabilities::bitcoin_headers)))
 		return false;
 
 	if (!verify (message))
@@ -279,7 +282,7 @@ void nano::bootstrap_server::run_batch (nano::unique_lock<nano::mutex> & lock)
 		if (!channel->max (nano::transport::traffic_type::bootstrap_server))
 		{
 			auto response = [&] {
-				if (request.type == nano::messages::asc_pull_type::blocks_random
+				if (bitcoin_evidence_enabled && request.type == nano::messages::asc_pull_type::blocks_random
 				&& channel->get_flags ().test (nano::node_capabilities::bitcoin_evidence))
 				{
 					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::blocks_random_payload> (request.payload), true);
