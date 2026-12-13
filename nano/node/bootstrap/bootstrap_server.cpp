@@ -604,7 +604,7 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 		for (auto const & point : request.locator)
 		{
 			if (auto const local_hash = store.fastcoin_bitcoin_header.best_active_hash (transaction, request.bitcoin_genesis, point.height);
-			local_hash && *local_hash == point.hash)
+				local_hash && *local_hash == point.hash)
 			{
 				payload.start_height = point.height + 1;
 				payload.base_hash = point.hash;

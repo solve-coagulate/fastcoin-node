@@ -11,9 +11,9 @@
 #include <nano/node/block_processor.hpp>
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/topo_strategy.hpp>
-#include <nano/node/unchecked_map.hpp>
-#include <nano/node/fastcoin_bitcoin_validation.hpp>
 #include <nano/node/bootstrap/verify.hpp>
+#include <nano/node/fastcoin_bitcoin_validation.hpp>
+#include <nano/node/unchecked_map.hpp>
 #include <nano/secure/common.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
@@ -672,8 +672,8 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 			return false;
 	}
 	else if (std::none_of (query.locator.begin (), query.locator.end (), [&] (auto const & point) {
-		return point.height == response.start_height - 1 && point.hash == response.base_hash;
-	}))
+				 return point.height == response.start_height - 1 && point.hash == response.base_hash;
+			 }))
 	{
 		return false;
 	}

@@ -5,8 +5,8 @@
 #include <nano/lib/numbers_templ.hpp>
 #include <nano/messages/fwd.hpp>
 #include <nano/node/bootstrap/common.hpp>
-#include <nano/secure/fastcoin_bitcoin_types.hpp>
 #include <nano/secure/common.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
 
 #include <cstddef>
 #include <deque>

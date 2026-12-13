@@ -7,7 +7,6 @@
 #include <nano/messages/common.hpp>
 #include <nano/node/block_processor.hpp>
 #include <nano/node/bootstrap/bootstrap_context.hpp>
-#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/bootstrap/database_strategy.hpp>
 #include <nano/node/bootstrap/dependency_strategy.hpp>
 #include <nano/node/bootstrap/frontier_strategy.hpp>
@@ -15,6 +14,7 @@
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/topo_strategy.hpp>
 #include <nano/node/bootstrap/verify.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/ledger_notifications.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>

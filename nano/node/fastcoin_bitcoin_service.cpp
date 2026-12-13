@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
-#include <boost/asio.hpp>
 #include <nano/boost/beast/core.hpp>
 #include <nano/lib/assert.hpp>
 #include <nano/lib/logging.hpp>
@@ -13,7 +12,7 @@
 #include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger_store.hpp>
 
-
+#include <boost/asio.hpp>
 #include <boost/property_tree/json_parser.hpp>
 
 #include <algorithm>
@@ -21,9 +20,9 @@
 #include <charconv>
 #include <chrono>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
-#include <memory>
 
 namespace
 {
@@ -71,7 +70,7 @@ electrum_endpoint parse_electrum_endpoint (std::string const & value)
 
 std::string json_quote (std::string const & value)
 {
-	std::string result{"\""};
+	std::string result{ "\"" };
 	for (auto const character : value)
 	{
 		if (character == '"' || character == '\\')
@@ -103,7 +102,8 @@ std::string electrum_request (uint32_t id, std::string const & method, std::stri
 class electrum_client
 {
 public:
-	explicit electrum_client (electrum_endpoint endpoint_a) : endpoint{ std::move (endpoint_a) }, resolver{ io }, stream{ io }
+	explicit electrum_client (electrum_endpoint endpoint_a) :
+		endpoint{ std::move (endpoint_a) }, resolver{ io }, stream{ io }
 	{
 	}
 
@@ -375,7 +375,6 @@ std::string encode_hex (Range const & bytes)
 	return result;
 }
 
-
 json_tree parse_json (std::string const & text)
 {
 	std::istringstream input{ text };
@@ -383,7 +382,6 @@ json_tree parse_json (std::string const & text)
 	boost::property_tree::read_json (input, result);
 	return result;
 }
-
 
 }
 
@@ -808,10 +806,10 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 }
 
 nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service::fetch_state_claim (
- nano::account const & account, nano::link const & link, std::string const & revision)
+nano::account const & account, nano::link const & link, std::string const & revision)
 {
 	state_claim_verification_result result{ claim_verification_status::not_yet_synced };
-	(void) revision;
+	(void)revision;
 	if (config.fastcoin_bitcoin_spv_servers.empty ())
 		return result;
 	result.bitcoin_genesis = bitcoin_genesis (config.fastcoin_bitcoin_network);
