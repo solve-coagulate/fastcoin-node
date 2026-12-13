@@ -63,6 +63,19 @@ This file records the initial implementation choices for the Rust Fastcoin node.
 - Fastcoin peers relay ledger traffic plus Bitcoin data only when they advertise the relevant capability. The v3 handshake uses C++ Fastcoin's bit 3 (`bitcoin_evidence`) and bit 4 (`bitcoin_headers`). Evidence requests use ASC_PULL subtype 4 and capable peers reply with subtype 6; header requests and replies use subtype 7. The Rust node advertises both implemented capabilities, requests data only from peers advertising that capability, and serves cached evidence or locally validated headers. Nodes may also fetch from one or more in-process SPV providers; every source remains untrusted until local verification.
 - Keep the Bitcoin P2P wire format aligned with the C++ Fastcoin ASC_PULL implementation. The Rust-only top-level Bitcoin message IDs are not used for peer exchange. Electrum remains a transport in the Rust process, not a separate verifier service.
 
+## Later testnet sync result (2026-12-13)
+
+- At the earlier sync point, 99 Fastcoin testnet blocks existed. The operator
+  subsequently created five more blocks. A later four-SPV-provider run recorded
+  104 total blocks, 104 cemented, zero unchecked, and 62.271 seconds in
+  `target/fastcoin-peer-compare/spv_four_lanes/measurement.json`. A restart
+  check also recorded 102 cemented blocks. This corrects the historical
+  attempt-7 status above; the old 99-block result was accurate for that earlier
+  point in time.
+- Fresh Bitcoin mainnet header-only runs are a separate benchmark. They used
+  the Fastcoin test profile with Bitcoin SPV configured for Mainnet and zero
+  Fastcoin ledger blocks; they do not establish Fastcoin mainnet readiness.
+
 ## Provider proof verification record
 
 - On 2026-12-11, inspected Rust LMDB candidate evidence for Fastcoin receive block `B61280C9F724A95F8F2B2FE3E7812210FFEBF802F2FED4AD564FCF3069A8F3CD`, Bitcoin txid `3ae5b7baaacc7b33c31126f534a06dc72a24d65d4228dc613576e7f9c42d67ca`, account `CDA8C947A251E1A48BD0B240DE7EB9239C13F15DFD61272E1040DD3C7B52A682`, and raw balance increase `3874710000000000000000000000`.

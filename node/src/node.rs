@@ -1033,6 +1033,7 @@ impl Node {
             unchecked_reenqueuer.clone(),
             steady_clock.clone(),
             bitcoin_spv.clone(),
+            header_update_lock.clone(),
             bitcoin_provider_sync.clone(),
         ));
         block_processor.set_should_throttle(should_throttle_block_processor);

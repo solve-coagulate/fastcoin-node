@@ -3,28 +3,39 @@ use rsnano_types::{Account, Amount, NetworkType};
 use tracing::info;
 
 pub(crate) fn get_bootstrap_weights(network: NetworkType) -> BootstrapWeights {
-    let buffer = get_bootstrap_weights_text(network);
-    deserialize_bootstrap_weights(buffer)
+    match get_bootstrap_weights_text(network) {
+        Some(buffer) => deserialize_bootstrap_weights(buffer),
+        None => BootstrapWeights {
+            max_blocks: 0,
+            weights: RepWeights::default(),
+        },
+    }
 }
 
-fn get_bootstrap_weights_text(network: NetworkType) -> &'static str {
-    if network == NetworkType::NanoLiveNetwork {
-        #[cfg(not(feature = "banano"))]
-        {
-            include_str!("../../rep_weights/Nano/live.txt")
+fn get_bootstrap_weights_text(network: NetworkType) -> Option<&'static str> {
+    match network {
+        NetworkType::FastcoinDevNetwork
+        | NetworkType::FastcoinTestNetwork
+        | NetworkType::FastcoinLiveNetwork => None,
+        NetworkType::NanoLiveNetwork => {
+            #[cfg(not(feature = "banano"))]
+            {
+                Some(include_str!("../../rep_weights/Nano/live.txt"))
+            }
+            #[cfg(feature = "banano")]
+            {
+                Some(include_str!("../../rep_weights/Banano/live.txt"))
+            }
         }
-        #[cfg(feature = "banano")]
-        {
-            include_str!("../../rep_weights/Banano/live.txt")
-        }
-    } else {
-        #[cfg(not(feature = "banano"))]
-        {
-            include_str!("../../rep_weights/Nano/beta.txt")
-        }
-        #[cfg(feature = "banano")]
-        {
-            include_str!("../../rep_weights/Banano/beta.txt")
+        _ => {
+            #[cfg(not(feature = "banano"))]
+            {
+                Some(include_str!("../../rep_weights/Nano/beta.txt"))
+            }
+            #[cfg(feature = "banano")]
+            {
+                Some(include_str!("../../rep_weights/Banano/beta.txt"))
+            }
         }
     }
 }
@@ -94,13 +105,21 @@ mod tests {
     #[test]
     fn bootstrap_weights_text() {
         assert_eq!(
-            get_bootstrap_weights_text(NetworkType::NanoLiveNetwork).len(),
-            14126,
+            get_bootstrap_weights_text(NetworkType::NanoLiveNetwork)
+                .unwrap()
+                .len(),
+            if cfg!(feature = "banano") {
+                12317
+            } else {
+                14126
+            },
             "expected live weights don't match'"
         );
         assert_eq!(
-            get_bootstrap_weights_text(NetworkType::NanoBetaNetwork).len(),
-            1161,
+            get_bootstrap_weights_text(NetworkType::NanoBetaNetwork)
+                .unwrap()
+                .len(),
+            if cfg!(feature = "banano") { 1150 } else { 1161 },
             "expected beta weights don't match'"
         );
     }
@@ -108,7 +127,38 @@ mod tests {
     #[test]
     fn bootstrap_weights() {
         let result = get_bootstrap_weights(NetworkType::NanoLiveNetwork);
-        assert_eq!(result.weights.len(), 137);
-        assert_eq!(result.max_blocks, 207_494_994);
+        assert_eq!(
+            result.weights.len(),
+            if cfg!(feature = "banano") { 121 } else { 137 }
+        );
+        assert_eq!(
+            result.max_blocks,
+            if cfg!(feature = "banano") {
+                66_387_526
+            } else {
+                207_494_994
+            }
+        );
+    }
+
+    #[test]
+    fn fastcoin_profiles_do_not_use_nano_or_banano_bootstrap_weights() {
+        for network in [
+            NetworkType::FastcoinDevNetwork,
+            NetworkType::FastcoinTestNetwork,
+            NetworkType::FastcoinLiveNetwork,
+        ] {
+            assert!(get_bootstrap_weights_text(network).is_none());
+
+            let result = get_bootstrap_weights(network);
+            assert!(
+                result.weights.is_empty(),
+                "{network:?} has inherited weights"
+            );
+            assert_eq!(
+                result.max_blocks, 0,
+                "{network:?} has a bootstrap threshold"
+            );
+        }
     }
 }

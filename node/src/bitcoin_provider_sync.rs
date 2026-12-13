@@ -1,7 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::block_processing::UncheckedBlockReenqueuer;
@@ -18,7 +18,7 @@ use rsnano_store_lmdb::BitcoinEvidenceKey;
 use rsnano_types::BlockHash;
 use tokio::{
     runtime::Handle,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,8 @@ const MAX_PROVIDER_HEADER_BATCH: u32 = 2_000;
 const MAX_CONCURRENT_PROVIDER_HEADER_FETCHES: usize = 4;
 const PROVIDER_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_EVIDENCE_FETCHES: usize = 8;
+const MAX_TRACKED_EVIDENCE_DEPENDENCIES: usize = 65_536;
+const EVIDENCE_DEPENDENCY_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Optional, in-process Electrum-compatible header source. All returned
 /// headers are validated by the same local verifier used for P2P headers.
@@ -41,7 +43,7 @@ pub(crate) struct BitcoinProviderSync {
     bootstrapper: Mutex<Option<Weak<Bootstrapper>>>,
     runtime: Mutex<Option<Handle>>,
     pending_evidence_fetches: Arc<Mutex<PendingEvidenceFetches>>,
-    requested_evidence_dependencies: Arc<Mutex<HashSet<[u8; 32]>>>,
+    requested_evidence_dependencies: Arc<Mutex<RequestedEvidenceDependencies>>,
     evidence_fetch_slots: Arc<Semaphore>,
     cancellation: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -71,7 +73,9 @@ impl BitcoinProviderSync {
             bootstrapper: Mutex::new(None),
             runtime: Mutex::new(None),
             pending_evidence_fetches: Arc::new(Mutex::new(PendingEvidenceFetches::default())),
-            requested_evidence_dependencies: Arc::new(Mutex::new(HashSet::new())),
+            requested_evidence_dependencies: Arc::new(Mutex::new(
+                RequestedEvidenceDependencies::default(),
+            )),
             evidence_fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_EVIDENCE_FETCHES)),
             cancellation: CancellationToken::new(),
             task: Mutex::new(None),
@@ -91,6 +95,7 @@ impl BitcoinProviderSync {
         let header_update_lock = self.header_update_lock.clone();
         let cancellation = self.cancellation.clone();
         let network = self.network;
+        let unchecked_reenqueuer = self.unchecked_reenqueuer.clone();
         let bootstrapper = self.bootstrapper.lock().unwrap().clone();
         let requested_evidence_dependencies = self.requested_evidence_dependencies.clone();
 
@@ -136,7 +141,25 @@ impl BitcoinProviderSync {
                 if let Some(bootstrapper) = bootstrapper.as_ref().and_then(Weak::upgrade) {
                     requeue_requested_evidence_dependencies(
                         &requested_evidence_dependencies,
-                        |dependency| bootstrapper.unblock_dependency(dependency),
+                        Instant::now(),
+                        |dependency| {
+                            bootstrapper.unblock_dependency(dependency);
+                            unchecked_reenqueuer
+                                .lock()
+                                .unwrap()
+                                .enqueue_blocks_with_dependency(dependency);
+                        },
+                    );
+                } else {
+                    requeue_requested_evidence_dependencies(
+                        &requested_evidence_dependencies,
+                        Instant::now(),
+                        |dependency| {
+                            unchecked_reenqueuer
+                                .lock()
+                                .unwrap()
+                                .enqueue_blocks_with_dependency(dependency);
+                        },
                     );
                 }
 
@@ -171,16 +194,18 @@ impl BitcoinProviderSync {
         let Some(runtime) = self.runtime.lock().unwrap().clone() else {
             return false;
         };
+        let now = Instant::now();
         self.requested_evidence_dependencies
             .lock()
             .unwrap()
-            .insert(txid_bytes);
-        {
-            let mut pending = self.pending_evidence_fetches.lock().unwrap();
-            if !pending.begin(txid_bytes) {
-                return false;
-            }
-        }
+            .track(txid_bytes, now);
+        let Some(permit) = reserve_evidence_fetch(
+            &self.pending_evidence_fetches,
+            &self.evidence_fetch_slots,
+            txid_bytes,
+        ) else {
+            return false;
+        };
 
         let provider = self.provider.clone();
         let network = self.network;
@@ -188,20 +213,30 @@ impl BitcoinProviderSync {
         let unchecked_reenqueuer = self.unchecked_reenqueuer.clone();
         let bootstrapper = self.bootstrapper.lock().unwrap().clone();
         let pending_evidence_fetches = self.pending_evidence_fetches.clone();
-        let evidence_fetch_slots = self.evidence_fetch_slots.clone();
+        let cancellation = self.cancellation.clone();
         runtime.spawn(async move {
-            let Ok(_permit) = evidence_fetch_slots.acquire_owned().await else {
+            let _permit = permit;
+            let fetched = tokio::select! {
+                _ = cancellation.cancelled() => None,
+                result = provider.fetch_evidence(network, Txid::from_byte_array(txid_bytes), account_public_key) => Some(result),
+            };
+            let Some(fetched) = fetched else {
                 pending_evidence_fetches
                     .lock()
                     .unwrap()
                     .complete(&txid_bytes);
                 return;
             };
+            if cancellation.is_cancelled() {
+                pending_evidence_fetches
+                    .lock()
+                    .unwrap()
+                    .complete(&txid_bytes);
+                return;
+            }
             let txid = Txid::from_byte_array(txid_bytes);
             let result = async {
-                let evidence = provider
-                    .fetch_evidence(network, txid, account_public_key)
-                    .await?;
+                let evidence = fetched?;
                 let payload = encode_provider_candidate(&evidence, network, txid)?;
                 let key = BitcoinEvidenceKey {
                     bitcoin_genesis_hash: genesis_hash(network).to_byte_array(),
@@ -239,6 +274,25 @@ impl BitcoinProviderSync {
     }
 }
 
+fn reserve_evidence_fetch(
+    pending: &Arc<Mutex<PendingEvidenceFetches>>,
+    slots: &Arc<Semaphore>,
+    txid: [u8; 32],
+) -> Option<OwnedSemaphorePermit> {
+    let mut pending = pending.lock().unwrap();
+    if !pending.begin(txid) {
+        return None;
+    }
+
+    match slots.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            pending.complete(&txid);
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct PendingEvidenceFetches {
     txids: HashSet<[u8; 32]>,
@@ -255,14 +309,58 @@ impl PendingEvidenceFetches {
 }
 
 fn requeue_requested_evidence_dependencies(
-    requested_dependencies: &Arc<Mutex<HashSet<[u8; 32]>>>,
+    requested_dependencies: &Arc<Mutex<RequestedEvidenceDependencies>>,
+    now: Instant,
     mut requeue: impl FnMut(BlockHash),
 ) {
-    let dependencies = requested_dependencies.lock().unwrap().clone();
+    let dependencies = requested_dependencies.lock().unwrap().active(now);
     for txid_bytes in dependencies {
         let txid = Txid::from_byte_array(txid_bytes);
         let dependency = BlockHash::from_bytes(link_bytes_from_txid(txid));
         requeue(dependency);
+    }
+}
+
+#[derive(Default)]
+struct RequestedEvidenceDependencies {
+    txids: HashSet<[u8; 32]>,
+    insertion_order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl RequestedEvidenceDependencies {
+    fn track(&mut self, txid: [u8; 32], now: Instant) {
+        self.prune_expired(now);
+        if self.txids.contains(&txid) {
+            return;
+        }
+
+        while self.txids.len() >= MAX_TRACKED_EVIDENCE_DEPENDENCIES {
+            self.evict_oldest();
+        }
+        self.txids.insert(txid);
+        self.insertion_order.push_back((txid, now));
+    }
+
+    fn active(&mut self, now: Instant) -> Vec<[u8; 32]> {
+        self.prune_expired(now);
+        self.insertion_order.iter().map(|(txid, _)| *txid).collect()
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some((txid, inserted_at)) = self.insertion_order.front().copied() {
+            if now.saturating_duration_since(inserted_at) < EVIDENCE_DEPENDENCY_TTL {
+                break;
+            }
+            self.insertion_order.pop_front();
+            self.txids.remove(&txid);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((txid, _)) = self.insertion_order.pop_front() {
+            self.txids.remove(&txid);
+            tracing::warn!("Evicted oldest tracked Bitcoin evidence dependency at capacity");
+        }
     }
 }
 
@@ -1492,34 +1590,97 @@ mod tests {
     }
 
     #[test]
-    fn pending_fetches_admit_more_claims_than_the_concurrency_limit() {
-        let mut pending = PendingEvidenceFetches::default();
-        for index in 0..(MAX_CONCURRENT_EVIDENCE_FETCHES + 5) {
-            let mut txid = [0; 32];
-            txid[0] = index as u8;
-            assert!(pending.begin(txid), "new txid {index} was dropped");
-        }
-        assert_eq!(pending.txids.len(), MAX_CONCURRENT_EVIDENCE_FETCHES + 5);
+    fn evidence_fetch_reservations_bound_spawned_tasks_and_retry_after_saturation() {
+        let pending = Arc::new(Mutex::new(PendingEvidenceFetches::default()));
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_EVIDENCE_FETCHES));
+        let mut permits = Vec::new();
 
-        let mut duplicate = [0; 32];
-        duplicate[0] = 1;
-        assert!(!pending.begin(duplicate));
-        pending.complete(&duplicate);
-        assert!(pending.begin(duplicate));
+        for index in 0..MAX_CONCURRENT_EVIDENCE_FETCHES {
+            let txid = [index as u8; 32];
+            permits.push(reserve_evidence_fetch(&pending, &slots, txid).unwrap());
+        }
+        assert_eq!(
+            pending.lock().unwrap().txids.len(),
+            MAX_CONCURRENT_EVIDENCE_FETCHES
+        );
+
+        let saturated_txid = [u8::MAX; 32];
+        assert!(reserve_evidence_fetch(&pending, &slots, saturated_txid).is_none());
+        assert_eq!(
+            pending.lock().unwrap().txids.len(),
+            MAX_CONCURRENT_EVIDENCE_FETCHES
+        );
+
+        drop(permits.pop());
+        pending
+            .lock()
+            .unwrap()
+            .complete(&[(MAX_CONCURRENT_EVIDENCE_FETCHES - 1) as u8; 32]);
+        assert!(reserve_evidence_fetch(&pending, &slots, saturated_txid).is_some());
+        assert_eq!(
+            pending.lock().unwrap().txids.len(),
+            MAX_CONCURRENT_EVIDENCE_FETCHES
+        );
+    }
+
+    #[test]
+    fn requested_evidence_dependencies_are_capped_and_old_entries_are_evicted() {
+        let now = Instant::now();
+        let mut requested = RequestedEvidenceDependencies::default();
+        for index in 0..MAX_TRACKED_EVIDENCE_DEPENDENCIES {
+            let mut txid = [0; 32];
+            txid[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            requested.track(txid, now);
+        }
+        let oldest = [0; 32];
+        let newest = {
+            let mut txid = [0; 32];
+            txid[..8].copy_from_slice(&(MAX_TRACKED_EVIDENCE_DEPENDENCIES as u64).to_be_bytes());
+            txid
+        };
+
+        requested.track(newest, now);
+
+        assert_eq!(requested.txids.len(), MAX_TRACKED_EVIDENCE_DEPENDENCIES);
+        assert!(!requested.txids.contains(&oldest));
+        assert!(requested.txids.contains(&newest));
+    }
+
+    #[test]
+    fn requested_evidence_dependencies_expire_and_can_be_retracked() {
+        let now = Instant::now();
+        let old_txid = [1; 32];
+        let fresh_txid = [2; 32];
+        let mut requested = RequestedEvidenceDependencies::default();
+        requested.track(old_txid, now);
+        requested.track(fresh_txid, now + Duration::from_secs(1));
+
+        let expiry_time = now + EVIDENCE_DEPENDENCY_TTL;
+        let active = requested.active(expiry_time);
+
+        assert_eq!(active, vec![fresh_txid]);
+        assert!(!requested.txids.contains(&old_txid));
+        requested.track(old_txid, expiry_time);
+        assert!(requested.txids.contains(&old_txid));
     }
 
     #[test]
     fn header_sync_requeues_all_requested_claim_dependencies() {
-        let requested = Arc::new(Mutex::new(HashSet::new()));
+        let requested = Arc::new(Mutex::new(RequestedEvidenceDependencies::default()));
         let first_txid = Txid::from_byte_array([1; 32]);
         let second_txid = Txid::from_byte_array([2; 32]);
+        let now = Instant::now();
         requested
             .lock()
             .unwrap()
-            .extend([first_txid.to_byte_array(), second_txid.to_byte_array()]);
+            .track(first_txid.to_byte_array(), now);
+        requested
+            .lock()
+            .unwrap()
+            .track(second_txid.to_byte_array(), now);
         let mut requeued = HashSet::new();
 
-        requeue_requested_evidence_dependencies(&requested, |dependency| {
+        requeue_requested_evidence_dependencies(&requested, now, |dependency| {
             requeued.insert(dependency);
         });
 

@@ -110,12 +110,24 @@ mod tests {
 
         let output = print_tracker.output();
         assert_eq!(
-            output,
+            &output[..2],
             [
                 "Private: 000000000000002A000000000000002A000000000000002A000000000000002A",
                 "Public: 49074D77DBE728CEB5EA2628A75DC7CE21493FDDCFCA991AAA1629F11D99FFD9",
-                "Account: nano_1ka9bouxqssasttynbjanxgwhmj3b6zxumycm6fcn7jby6gsmzysauneamau",
             ]
+        );
+        let prefix = if cfg!(feature = "fastcoin") {
+            "fast_"
+        } else if cfg!(feature = "banano") {
+            "ban_"
+        } else {
+            "nano_"
+        };
+        assert_eq!(
+            output[2],
+            format!(
+                "Account: {prefix}1ka9bouxqssasttynbjanxgwhmj3b6zxumycm6fcn7jby6gsmzysauneamau"
+            )
         );
     }
 }

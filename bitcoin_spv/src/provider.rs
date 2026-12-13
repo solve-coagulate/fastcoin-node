@@ -393,14 +393,33 @@ impl FailoverBitcoinProvider {
 #[async_trait]
 impl BitcoinEvidenceProvider for FailoverBitcoinProvider {
     async fn best_height(&self, network: BitcoinNetwork) -> Result<u32, BitcoinProviderError> {
+        if self.providers.is_empty() {
+            return Err(BitcoinProviderError::NoEndpoints);
+        }
+
+        // Probe each endpoint rather than accepting the first response. The
+        // first configured server can be stale while another has a newer tip.
+        // Heights are only download bounds; every returned header is still
+        // validated against the local best-work chain.
+        let mut requests = tokio::task::JoinSet::new();
+        for provider in self.providers.clone() {
+            requests.spawn(async move { provider.best_height(network).await });
+        }
+
+        let mut best_height = None;
         let mut last_error = None;
-        for provider in &self.providers {
-            match provider.best_height(network).await {
-                Ok(height) => return Ok(height),
-                Err(error) => last_error = Some(error),
+        while let Some(result) = requests.join_next().await {
+            match result {
+                Ok(Ok(height)) => {
+                    best_height = Some(best_height.map_or(height, |best: u32| best.max(height)));
+                }
+                Ok(Err(error)) => last_error = Some(error),
+                Err(error) => {
+                    last_error = Some(BitcoinProviderError::Unavailable(error.to_string()))
+                }
             }
         }
-        Err(last_error.unwrap_or(BitcoinProviderError::NoEndpoints))
+        best_height.ok_or_else(|| last_error.unwrap_or(BitcoinProviderError::NoEndpoints))
     }
 
     async fn fetch_evidence(
@@ -501,6 +520,39 @@ mod electrum_mock_tests {
         fail: bool,
     }
 
+    struct TipProvider {
+        height: Result<u32, BitcoinProviderError>,
+    }
+
+    #[async_trait]
+    impl BitcoinEvidenceProvider for TipProvider {
+        async fn best_height(&self, _network: BitcoinNetwork) -> Result<u32, BitcoinProviderError> {
+            self.height.clone()
+        }
+
+        async fn fetch_evidence(
+            &self,
+            _network: BitcoinNetwork,
+            _txid: bitcoin::Txid,
+            _account_public_key: [u8; 32],
+        ) -> Result<BitcoinEvidence, BitcoinProviderError> {
+            Err(BitcoinProviderError::Unavailable(
+                "unused in tip test".to_owned(),
+            ))
+        }
+
+        async fn fetch_headers(
+            &self,
+            _network: BitcoinNetwork,
+            _start_height: u32,
+            _count: u32,
+        ) -> Result<Vec<[u8; 80]>, BitcoinProviderError> {
+            Err(BitcoinProviderError::Unavailable(
+                "unused in tip test".to_owned(),
+            ))
+        }
+    }
+
     #[async_trait]
     impl BitcoinEvidenceProvider for CountingHeaderProvider {
         async fn fetch_evidence(
@@ -561,6 +613,28 @@ mod electrum_mock_tests {
 
         assert_eq!(unavailable.calls.load(Ordering::SeqCst), 1);
         assert_eq!(available.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn best_height_uses_the_highest_successful_provider_tip() {
+        let providers: Vec<Arc<dyn BitcoinEvidenceProvider>> = vec![
+            Arc::new(TipProvider { height: Ok(100) }),
+            Arc::new(TipProvider { height: Ok(120) }),
+            Arc::new(TipProvider {
+                height: Err(BitcoinProviderError::Unavailable(
+                    "temporarily unavailable".to_owned(),
+                )),
+            }),
+        ];
+        let failover = FailoverBitcoinProvider::new(providers);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            runtime.block_on(failover.best_height(BitcoinNetwork::Regtest)),
+            Ok(120)
+        );
     }
 
     enum MockData {

@@ -29,6 +29,7 @@ pub(crate) struct BlockBatchProcessor {
     pub unchecked_reenqueuer: UncheckedBlockReenqueuer,
     pub clock: Arc<SteadyClock>,
     pub bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
+    pub bitcoin_header_update_lock: Arc<Mutex<()>>,
     pub bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
 }
 
@@ -42,6 +43,7 @@ impl BlockBatchProcessor {
             unchecked_reenqueuer: UncheckedBlockReenqueuer::new_null(),
             clock: Arc::new(SteadyClock::new_null()),
             bitcoin_spv: None,
+            bitcoin_header_update_lock: Arc::new(Mutex::new(())),
             bitcoin_provider_sync: None,
         }
     }
@@ -49,33 +51,41 @@ impl BlockBatchProcessor {
     pub(crate) fn process_blocks(&mut self, batch: VecDeque<Arc<BlockContext>>) {
         let now = self.clock.now();
 
-        self.roll_back_competitor_blocks(&batch);
+        let process_result = with_bitcoin_header_update_lock(
+            &self.bitcoin_header_update_lock,
+            self.bitcoin_spv.is_some(),
+            || {
+                self.roll_back_competitor_blocks(&batch);
 
-        let verified_claims = self.verified_claims(&batch);
-        let process_result = if verified_claims.is_empty() {
-            self.ledger
-                .process_batch(batch.iter().map(|c| (&c.block, c.source)))
-        } else {
-            match self.ledger.process_batch_with_claims(
-                batch.iter().map(|c| (&c.block, c.source)),
-                &verified_claims,
-            ) {
-                Ok(results) => results,
-                Err(error) => {
-                    tracing::error!(%error, "Failed to atomically admit Fastcoin claim batch");
-                    batch
-                        .iter()
-                        .map(|context| ProcessResult {
-                            block: context.block.clone(),
-                            source: context.source,
-                            status: Err(BlockError::Conflict),
-                            saved_block: None,
-                            priority: BlockPriority::default(),
-                        })
-                        .collect()
-                }
-            }
-        };
+                let verified_claims = self.verified_claims(&batch);
+                let process_result = if verified_claims.is_empty() {
+                    self.ledger
+                        .process_batch(batch.iter().map(|c| (&c.block, c.source)))
+                } else {
+                    match self.ledger.process_batch_with_claims(
+                        batch.iter().map(|c| (&c.block, c.source)),
+                        &verified_claims,
+                    ) {
+                        Ok(results) => results,
+                        Err(error) => {
+                            tracing::error!(%error, "Failed to atomically admit Fastcoin claim batch");
+                            batch
+                                .iter()
+                                .map(|context| ProcessResult {
+                                    block: context.block.clone(),
+                                    source: context.source,
+                                    status: Err(BlockError::Conflict),
+                                    saved_block: None,
+                                    priority: BlockPriority::default(),
+                                })
+                                .collect()
+                        }
+                    }
+                };
+
+                process_result
+            },
+        );
 
         assert_eq!(process_result.len(), batch.len());
         let result: Vec<(Result<(), BlockError>, Arc<BlockContext>)> = process_result
@@ -257,6 +267,70 @@ impl BlockBatchProcessor {
             }
         }
         claims
+    }
+}
+
+/// Serialize Bitcoin claim verification and ledger admission with every path
+/// that updates the validated Bitcoin header chain. The lock is released as
+/// soon as the LMDB batch commits, before callbacks and re-enqueueing run.
+fn with_bitcoin_header_update_lock<T>(
+    header_update_lock: &Mutex<()>,
+    bitcoin_spv_enabled: bool,
+    operation: impl FnOnce() -> T,
+) -> T {
+    if bitcoin_spv_enabled {
+        let _guard = header_update_lock.lock().unwrap();
+        operation()
+    } else {
+        operation()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn header_reorg_cannot_interleave_between_claim_verification_and_admission() {
+        let header_update_lock = Arc::new(Mutex::new(()));
+        let active_chain_contains_claim = Arc::new(AtomicBool::new(true));
+        let claim_admitted = Arc::new(AtomicBool::new(false));
+        let (verified_tx, verified_rx) = std::sync::mpsc::channel();
+        let (update_started_tx, update_started_rx) = std::sync::mpsc::channel();
+
+        let admission_lock = header_update_lock.clone();
+        let admission_chain = active_chain_contains_claim.clone();
+        let admitted_flag = claim_admitted.clone();
+        let admission = std::thread::spawn(move || {
+            with_bitcoin_header_update_lock(&admission_lock, true, || {
+                assert!(admission_chain.load(Ordering::SeqCst));
+                // This is the point where block processing has verified the
+                // claim against the active chain and is about to commit it.
+                verified_tx.send(()).unwrap();
+                update_started_rx.recv().unwrap();
+                assert!(admission_chain.load(Ordering::SeqCst));
+                admitted_flag.store(true, Ordering::SeqCst);
+            });
+        });
+
+        let update_lock = header_update_lock.clone();
+        let update_chain = active_chain_contains_claim.clone();
+        let update_admitted = claim_admitted.clone();
+        let update = std::thread::spawn(move || {
+            verified_rx.recv().unwrap();
+            update_started_tx.send(()).unwrap();
+            with_bitcoin_header_update_lock(&update_lock, true, || {
+                assert!(update_admitted.load(Ordering::SeqCst));
+                update_chain.store(false, Ordering::SeqCst);
+            });
+        });
+
+        admission.join().unwrap();
+        update.join().unwrap();
+
+        assert!(claim_admitted.load(Ordering::SeqCst));
+        assert!(!active_chain_contains_claim.load(Ordering::SeqCst));
     }
 }
 

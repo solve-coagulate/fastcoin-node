@@ -1,5 +1,5 @@
 use super::{DaemonToml, NetworkParams, NodeConfig, get_node_toml_config_path, read_toml_file};
-use fastcoin_bitcoin_spv::{BitcoinSpvConfig, FastcoinProfile};
+use fastcoin_bitcoin_spv::{BitcoinNetwork, BitcoinSpvConfig, FastcoinProfile};
 use rsnano_types::NetworkType;
 use std::path::Path;
 
@@ -42,8 +42,22 @@ impl DaemonConfig {
             let toml: DaemonToml = read_toml_file(file_path)?;
             result.merge_toml(&toml);
         }
+        validate_bitcoin_network(network, &result)?;
         Ok(result)
     }
+}
+
+fn validate_bitcoin_network(network: NetworkType, config: &DaemonConfig) -> anyhow::Result<()> {
+    if network == NetworkType::FastcoinLiveNetwork {
+        anyhow::ensure!(
+            config
+                .bitcoin_spv
+                .as_ref()
+                .is_some_and(|bitcoin| bitcoin.network == BitcoinNetwork::Mainnet),
+            "Fastcoin live profile requires Bitcoin mainnet"
+        );
+    }
+    Ok(())
 }
 
 fn bitcoin_spv_config(network: NetworkType) -> Option<BitcoinSpvConfig> {
@@ -54,4 +68,25 @@ fn bitcoin_spv_config(network: NetworkType) -> Option<BitcoinSpvConfig> {
         _ => return None,
     };
     Some(BitcoinSpvConfig::for_fastcoin_profile(profile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastcoin_live_requires_bitcoin_mainnet() {
+        let mut config = DaemonConfig::new2(NetworkType::FastcoinLiveNetwork, 4);
+        assert!(validate_bitcoin_network(NetworkType::FastcoinLiveNetwork, &config).is_ok());
+
+        config.bitcoin_spv.as_mut().unwrap().network = BitcoinNetwork::Testnet4;
+        assert!(validate_bitcoin_network(NetworkType::FastcoinLiveNetwork, &config).is_err());
+    }
+
+    #[test]
+    fn bitcoin_testnet_override_remains_available_for_fastcoin_test_profile() {
+        let mut config = DaemonConfig::new2(NetworkType::FastcoinTestNetwork, 4);
+        config.bitcoin_spv.as_mut().unwrap().network = BitcoinNetwork::Mainnet;
+        assert!(validate_bitcoin_network(NetworkType::FastcoinTestNetwork, &config).is_ok());
+    }
 }

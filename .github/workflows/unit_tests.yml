@@ -60,3 +60,29 @@ jobs:
       - name: Run Tests
         if: steps.build.outcome == 'success' && (success() || failure())
         run: cargo test -q
+
+  fastcoin_build:
+    name: Fastcoin build and SPV tests
+    timeout-minutes: 20
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: "recursive"
+
+      - name: Prepare
+        run: sudo -E tools/scripts/ci/prepare/linux/prepare.sh
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fastcoin-tests
+
+      - name: Build Fastcoin binary
+        run: cargo build -p rsnano_cli --features fastcoin --bin fastcoin_node
+
+      - name: Test Fastcoin CLI and SPV crate
+        run: |
+          cargo test -p rsnano_cli --features fastcoin --bin fastcoin_node
+          cargo test -p fastcoin_bitcoin_spv
