@@ -306,6 +306,8 @@ fn inspect_rust_evidence(
         network: BitcoinNetwork::Testnet4,
         minimum_confirmations: 6,
         provider_endpoints: Vec::new(),
+        discover_providers: false,
+        use_discovered_providers_for_evidence: false,
     })
     .context("create Testnet4 verifier")?;
     verifier

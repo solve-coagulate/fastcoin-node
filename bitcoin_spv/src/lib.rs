@@ -36,5 +36,6 @@ pub use header_chain::{
 };
 pub use provider::{
     BitcoinEvidenceProvider, BitcoinProviderError, ElectrumProvider, FailoverBitcoinProvider,
+    ProviderHeaderBatch, ProviderHealthSnapshot,
 };
 pub use verifier::{BitcoinSpvVerifier, BitcoinSpvVerifierError, StagedBitcoinHeader};

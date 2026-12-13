@@ -9,8 +9,8 @@ use crate::bootstrap::bootstrapper::Bootstrapper;
 use bitcoin::{Txid, hashes::Hash};
 use fastcoin_bitcoin_spv::{
     BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork, BitcoinSpvConfig, BitcoinSpvVerifier,
-    ElectrumProvider, FailoverBitcoinProvider, HeaderAcceptance, encode_candidate, genesis_hash,
-    link_bytes_from_txid,
+    FailoverBitcoinProvider, HeaderAcceptance, HeaderChainError, ProviderHeaderBatch,
+    encode_candidate, genesis_hash, link_bytes_from_txid,
 };
 use rsnano_ledger::Ledger;
 use rsnano_store_lmdb::BitcoinActiveTip;
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_PROVIDER_HEADER_BATCH: u32 = 2_000;
 const MAX_CONCURRENT_PROVIDER_HEADER_FETCHES: usize = 4;
 const PROVIDER_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+const PROVIDER_DISCOVERY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const MAX_CONCURRENT_EVIDENCE_FETCHES: usize = 8;
 const MAX_TRACKED_EVIDENCE_DEPENDENCIES: usize = 65_536;
 const EVIDENCE_DEPENDENCY_TTL: Duration = Duration::from_secs(30 * 60);
@@ -34,6 +35,7 @@ const EVIDENCE_DEPENDENCY_TTL: Duration = Duration::from_secs(30 * 60);
 /// headers are validated by the same local verifier used for P2P headers.
 pub(crate) struct BitcoinProviderSync {
     network: BitcoinNetwork,
+    provider_discovery_enabled: bool,
     provider: Arc<FailoverBitcoinProvider>,
     header_providers: Arc<Vec<Arc<FailoverBitcoinProvider>>>,
     verifier: Arc<BitcoinSpvVerifier>,
@@ -60,10 +62,14 @@ impl BitcoinProviderSync {
         let Some(provider) = create_provider(config)? else {
             return Ok(None);
         };
-        let header_providers = Arc::new(create_header_providers(config)?);
+        let header_providers = Arc::new(vec![
+            provider.clone();
+            MAX_CONCURRENT_PROVIDER_HEADER_FETCHES
+        ]);
 
         Ok(Some(Self {
             network: config.network,
+            provider_discovery_enabled: config.discover_providers,
             provider,
             header_providers,
             verifier,
@@ -98,9 +104,24 @@ impl BitcoinProviderSync {
         let unchecked_reenqueuer = self.unchecked_reenqueuer.clone();
         let bootstrapper = self.bootstrapper.lock().unwrap().clone();
         let requested_evidence_dependencies = self.requested_evidence_dependencies.clone();
+        let discover_providers = self.provider_discovery_enabled;
 
         *task = Some(runtime.spawn(async move {
+            let mut next_discovery = Instant::now();
             loop {
+                let discovery_task = if discover_providers && Instant::now() >= next_discovery {
+                    let provider = provider.clone();
+                    let cancellation = cancellation.clone();
+                    Some(tokio::spawn(async move {
+                        tokio::select! {
+                            _ = cancellation.cancelled() => None,
+                            result = provider.discover_peers(network) => Some(result),
+                        }
+                    }))
+                } else {
+                    None
+                };
+
                 match provider.best_height(network).await {
                     Ok(best_height) => {
                         let next_height = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
@@ -131,6 +152,43 @@ impl BitcoinProviderSync {
                     Err(error) => {
                         tracing::warn!(%error, "Bitcoin SPV provider height lookup failed");
                     }
+                }
+
+                // Discover concurrently with the header pass. The shared
+                // provider pool makes validated peers available to batches
+                // that have not been fetched yet, without waiting on discovery
+                // before starting the initial sync.
+                if let Some(discovery_task) = discovery_task {
+                    match discovery_task.await {
+                        Ok(Some(Ok(count))) if count > 0 => {
+                            tracing::info!(discovered = count, "Electrum provider discovery completed")
+                        }
+                        Ok(Some(Ok(_))) => {
+                            tracing::debug!("Electrum provider discovery found no new peers")
+                        }
+                        Ok(Some(Err(error))) => {
+                            tracing::debug!(%error, "Electrum provider discovery failed")
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "Electrum provider discovery task failed")
+                        }
+                    }
+                    if !cancellation.is_cancelled() {
+                        for health in provider.health_snapshot() {
+                            tracing::debug!(
+                                endpoint = ?health.endpoint,
+                                discovered = health.discovered,
+                                height_latency_ms = ?health.height_latency_ms,
+                                header_latency_ms = ?health.header_latency_ms,
+                                evidence_latency_ms = ?health.evidence_latency_ms,
+                                consecutive_failures = health.consecutive_failures,
+                                cooldown_remaining_seconds = ?health.cooldown_remaining_seconds,
+                                "Electrum provider health"
+                            );
+                        }
+                    }
+                    next_discovery = Instant::now() + PROVIDER_DISCOVERY_INTERVAL;
                 }
 
                 // Claims may have obtained their candidate proof before the
@@ -371,12 +429,16 @@ fn create_provider(
         return Ok(None);
     }
 
-    Ok(Some(create_failover_provider(&config.provider_endpoints)?))
+    Ok(Some(create_failover_provider(
+        &config.provider_endpoints,
+        config.use_discovered_providers_for_evidence,
+    )?))
 }
 
 /// Create independent Electrum client sets for concurrent header fetches.
 /// Lanes start at different providers in round-robin order, while retaining
 /// the remaining endpoints as failover choices.
+#[cfg(test)]
 fn create_header_providers(
     config: &BitcoinSpvConfig,
 ) -> anyhow::Result<Vec<Arc<FailoverBitcoinProvider>>> {
@@ -384,33 +446,21 @@ fn create_header_providers(
         !config.provider_endpoints.is_empty(),
         "Bitcoin provider header endpoints must not be empty"
     );
-    (0..MAX_CONCURRENT_PROVIDER_HEADER_FETCHES)
-        .map(|lane| {
-            let endpoints = provider_endpoint_order(&config.provider_endpoints, lane);
-            create_failover_provider(&endpoints)
-        })
-        .collect()
+    let provider = create_failover_provider(
+        &config.provider_endpoints,
+        config.use_discovered_providers_for_evidence,
+    )?;
+    Ok(vec![provider; MAX_CONCURRENT_PROVIDER_HEADER_FETCHES])
 }
 
-fn provider_endpoint_order(endpoints: &[String], lane: usize) -> Vec<String> {
-    let start = lane % endpoints.len();
-    endpoints[start..]
-        .iter()
-        .chain(endpoints[..start].iter())
-        .cloned()
-        .collect()
-}
-
-fn create_failover_provider(endpoints: &[String]) -> anyhow::Result<Arc<FailoverBitcoinProvider>> {
-    let providers = endpoints
-        .iter()
-        .map(|endpoint| {
-            ElectrumProvider::new(endpoint.clone())
-                .map(|provider| Arc::new(provider) as Arc<dyn BitcoinEvidenceProvider>)
-                .map_err(|error| anyhow::anyhow!(error))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(Arc::new(FailoverBitcoinProvider::new(providers)))
+fn create_failover_provider(
+    endpoints: &[String],
+    use_discovered_for_evidence: bool,
+) -> anyhow::Result<Arc<FailoverBitcoinProvider>> {
+    Ok(Arc::new(FailoverBitcoinProvider::from_electrum_endpoints(
+        endpoints,
+        use_discovered_for_evidence,
+    )?))
 }
 
 fn encode_provider_candidate(
@@ -474,13 +524,21 @@ async fn sync_provider_batches(
     let mut fetches: JoinSet<(
         u32,
         u32,
-        Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>,
+        Arc<FailoverBitcoinProvider>,
+        Result<ProviderHeaderBatch, fastcoin_bitcoin_spv::BitcoinProviderError>,
     )> = JoinSet::new();
 
     let mut next_to_fetch = (start_height <= best_height).then_some(start_height);
     let mut next_to_apply = (start_height <= best_height).then_some(start_height);
     let mut next_lane = 0;
-    let mut completed = BTreeMap::new();
+    let mut completed: BTreeMap<
+        u32,
+        (
+            u32,
+            Arc<FailoverBitcoinProvider>,
+            Result<ProviderHeaderBatch, fastcoin_bitcoin_spv::BitcoinProviderError>,
+        ),
+    > = BTreeMap::new();
 
     while let Some(apply_height) = next_to_apply {
         if cancellation.is_cancelled() {
@@ -509,37 +567,104 @@ async fn sync_provider_batches(
             break;
         }
 
-        let (count, headers) = if let Some((count, headers)) = completed.remove(&apply_height) {
-            (count, headers?)
-        } else {
-            let (batch_start, count, headers) = fetches
-                .join_next()
-                .await
-                .expect("a provider fetch is pending")?;
-            completed.insert(batch_start, (count, headers));
-            continue;
-        };
-        let apply_verifier = verifier.clone();
-        let apply_ledger = ledger.clone();
-        let apply_header_update_lock = header_update_lock.clone();
-        let apply_cancellation = cancellation.clone();
-        tokio::task::spawn_blocking(move || {
-            apply_provider_headers(
-                &apply_verifier,
-                &apply_ledger,
-                &apply_header_update_lock,
-                &apply_cancellation,
-                count,
-                headers,
-            )
-        })
-        .await??;
+        let (count, provider_pool, batch) =
+            if let Some((count, provider, batch)) = completed.remove(&apply_height) {
+                (count, provider, batch)
+            } else {
+                let (batch_start, count, provider, headers) = fetches
+                    .join_next()
+                    .await
+                    .expect("a provider fetch is pending")?;
+                completed.insert(batch_start, (count, provider, headers));
+                continue;
+            };
+        let batch = batch?;
+        apply_provider_batch_with_failover(
+            network,
+            apply_height,
+            batch,
+            count,
+            provider_pool,
+            verifier.clone(),
+            ledger.clone(),
+            header_update_lock.clone(),
+            cancellation.clone(),
+        )
+        .await?;
         let last_height = apply_height
             .checked_add(count - 1)
             .ok_or_else(|| anyhow::anyhow!("Bitcoin provider batch height overflow"))?;
         next_to_apply = (last_height < best_height).then(|| last_height + 1);
     }
     Ok(())
+}
+
+async fn apply_provider_batch_with_failover(
+    network: BitcoinNetwork,
+    start_height: u32,
+    mut batch: ProviderHeaderBatch,
+    count: u32,
+    provider_pool: Arc<FailoverBitcoinProvider>,
+    verifier: Arc<BitcoinSpvVerifier>,
+    ledger: Arc<Ledger>,
+    header_update_lock: Arc<Mutex<()>>,
+    cancellation: CancellationToken,
+) -> anyhow::Result<()> {
+    let attempts = provider_pool.health_snapshot().len().max(1);
+    let mut excluded_endpoints = Vec::new();
+    for attempt in 0..attempts {
+        let source_endpoint = batch.source_endpoint.clone();
+        let apply_verifier = verifier.clone();
+        let apply_ledger = ledger.clone();
+        let apply_header_update_lock = header_update_lock.clone();
+        let apply_cancellation = cancellation.clone();
+        let apply_pool = provider_pool.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            apply_provider_headers(
+                &apply_verifier,
+                &apply_ledger,
+                &apply_header_update_lock,
+                &apply_cancellation,
+                start_height,
+                count,
+                batch.headers,
+                batch.source_endpoint,
+                &apply_pool,
+            )
+        })
+        .await?;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<HeaderChainError>()
+                    .is_some_and(|header_error| {
+                        is_provider_fault(header_error)
+                            || matches!(header_error, HeaderChainError::UnknownParent)
+                    })
+                    && attempt + 1 < attempts =>
+            {
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                if let Some(endpoint) = source_endpoint {
+                    if !excluded_endpoints.contains(&endpoint) {
+                        excluded_endpoints.push(endpoint);
+                    }
+                }
+                batch = provider_pool
+                    .fetch_headers_with_source_excluding(
+                        network,
+                        start_height,
+                        count,
+                        &excluded_endpoints,
+                    )
+                    .await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("provider batch attempt count is always at least one")
 }
 
 fn provider_batch_count(start_height: u32, best_height: u32, batch_limit: u32) -> u32 {
@@ -553,7 +678,8 @@ fn spawn_provider_header_batch(
     fetches: &mut JoinSet<(
         u32,
         u32,
-        Result<Vec<[u8; 80]>, fastcoin_bitcoin_spv::BitcoinProviderError>,
+        Arc<FailoverBitcoinProvider>,
+        Result<ProviderHeaderBatch, fastcoin_bitcoin_spv::BitcoinProviderError>,
     )>,
     provider: Arc<FailoverBitcoinProvider>,
     network: BitcoinNetwork,
@@ -561,8 +687,10 @@ fn spawn_provider_header_batch(
     count: u32,
 ) {
     fetches.spawn(async move {
-        let headers = provider.fetch_headers(network, start_height, count).await;
-        (start_height, count, headers)
+        let headers = provider
+            .fetch_headers_with_source(network, start_height, count)
+            .await;
+        (start_height, count, provider, headers)
     });
 }
 
@@ -571,8 +699,11 @@ fn apply_provider_headers(
     ledger: &Ledger,
     header_update_lock: &Mutex<()>,
     cancellation: &CancellationToken,
+    start_height: u32,
     count: u32,
     headers: Vec<[u8; 80]>,
+    source_endpoint: Option<String>,
+    provider_pool: &FailoverBitcoinProvider,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         headers.len() == count as usize,
@@ -584,6 +715,36 @@ fn apply_provider_headers(
     if cancellation.is_cancelled() {
         return Ok(());
     }
+    let expected_parent_height = start_height.saturating_sub(1);
+    let mut previous_hash = None;
+    for (index, raw_header) in headers.iter().enumerate() {
+        let header: bitcoin::block::Header = match bitcoin::consensus::deserialize(raw_header) {
+            Ok(header) => header,
+            Err(_) => {
+                let error =
+                    HeaderChainError::MalformedHeader("malformed provider header bytes".to_owned());
+                quarantine_invalid_provider_header(
+                    provider_pool,
+                    source_endpoint.as_deref(),
+                    &error,
+                );
+                return Err(error.into());
+            }
+        };
+        if index == 0
+            && verifier.header_height(header.prev_blockhash) != Some(expected_parent_height)
+        {
+            return Err(HeaderChainError::UnknownParent.into());
+        }
+        if previous_hash.is_some_and(|hash| header.prev_blockhash != hash) {
+            let error = HeaderChainError::MalformedHeader(
+                "provider header batch is not contiguous".to_owned(),
+            );
+            quarantine_invalid_provider_header(provider_pool, source_endpoint.as_deref(), &error);
+            return Err(error.into());
+        }
+        previous_hash = Some(header.block_hash());
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -592,9 +753,17 @@ fn apply_provider_headers(
     // Provider ranges are fetched concurrently, then validated and persisted
     // as one contiguous extension when they are applied in height order.
     // This avoids one LMDB write transaction per Bitcoin header.
-    if let Some(persisted) = verifier.with_active_extension_batch(&headers, now, |batch| {
+    let extension = verifier.with_active_extension_batch(&headers, now, |batch| {
         persist_header_extension_batch(ledger, batch, &headers)
-    })? {
+    });
+    let extension = match extension {
+        Ok(extension) => extension,
+        Err(error) => {
+            quarantine_invalid_provider_header(provider_pool, source_endpoint.as_deref(), &error);
+            return Err(error.into());
+        }
+    };
+    if let Some(persisted) = extension {
         persisted?;
         return Ok(());
     }
@@ -605,7 +774,17 @@ fn apply_provider_headers(
         if cancellation.is_cancelled() {
             break;
         }
-        let staged = verifier.stage_header_record(&raw_header, now)?;
+        let staged = match verifier.stage_header_record(&raw_header, now) {
+            Ok(staged) => staged,
+            Err(error) => {
+                quarantine_invalid_provider_header(
+                    provider_pool,
+                    source_endpoint.as_deref(),
+                    &error,
+                );
+                return Err(error.into());
+            }
+        };
         if staged.acceptance() == &HeaderAcceptance::AlreadyKnown {
             continue;
         }
@@ -613,6 +792,31 @@ fn apply_provider_headers(
         verifier.commit_staged_header(staged)?;
     }
     Ok(())
+}
+
+fn quarantine_invalid_provider_header(
+    provider_pool: &FailoverBitcoinProvider,
+    endpoint: Option<&str>,
+    error: &HeaderChainError,
+) {
+    if is_provider_fault(error) {
+        if let Some(endpoint) = endpoint {
+            provider_pool.quarantine_provider(endpoint, &error.to_string());
+        }
+    }
+}
+
+fn is_provider_fault(error: &HeaderChainError) -> bool {
+    matches!(
+        error,
+        HeaderChainError::InvalidHeaderSize
+            | HeaderChainError::MalformedHeader(_)
+            | HeaderChainError::MedianTimePast
+            | HeaderChainError::Timewarp
+            | HeaderChainError::InvalidTarget
+            | HeaderChainError::UnexpectedTarget
+            | HeaderChainError::InvalidProofOfWork
+    )
 }
 
 pub(crate) fn persist_header(
@@ -739,6 +943,8 @@ mod tests {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: 1,
             provider_endpoints: endpoints,
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
         }
     }
 
@@ -960,25 +1166,11 @@ mod tests {
     }
 
     #[test]
-    fn header_provider_lanes_rotate_their_first_choice() {
-        let endpoints = vec![
-            "ssl://provider-a.example:50002".to_owned(),
-            "ssl://provider-b.example:50002".to_owned(),
-            "ssl://provider-c.example:50002".to_owned(),
-        ];
-
-        let orders = (0..MAX_CONCURRENT_PROVIDER_HEADER_FETCHES)
-            .map(|lane| provider_endpoint_order(&endpoints, lane))
-            .collect::<Vec<_>>();
-
-        assert_eq!(orders[0][0], endpoints[0]);
-        assert_eq!(orders[1][0], endpoints[1]);
-        assert_eq!(orders[2][0], endpoints[2]);
-        assert_eq!(orders[3][0], endpoints[0]);
-        assert_eq!(orders[0].len(), endpoints.len());
-        assert_eq!(orders[1][1], endpoints[2]);
-        assert_eq!(orders[2][1], endpoints[0]);
-        assert_eq!(orders[3][1], endpoints[1]);
+    fn only_invalid_bitcoin_header_data_counts_as_a_provider_fault() {
+        assert!(is_provider_fault(&HeaderChainError::InvalidProofOfWork));
+        assert!(is_provider_fault(&HeaderChainError::UnexpectedTarget));
+        assert!(!is_provider_fault(&HeaderChainError::UnknownParent));
+        assert!(!is_provider_fault(&HeaderChainError::FutureTimestamp));
     }
 
     #[test]
@@ -1587,6 +1779,153 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_provider_header_is_quarantined_and_the_batch_retries_elsewhere() {
+        let invalid: [u8; 80] = serialize(&mine_regtest_child(false)).try_into().unwrap();
+        let valid_header = mine_regtest_child(true);
+        let valid: [u8; 80] = serialize(&valid_header).try_into().unwrap();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![
+            Arc::new(FakeHeaderProvider::new(vec![invalid])),
+            Arc::new(FakeHeaderProvider::new(vec![valid])),
+        ]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
+
+        sync_provider_batches(
+            BitcoinNetwork::Regtest,
+            Arc::new(vec![provider.clone()]),
+            verifier.clone(),
+            ledger,
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            MAX_PROVIDER_HEADER_BATCH,
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(verifier.tip_height(), 1);
+        let health = provider.health_snapshot();
+        assert_eq!(health.len(), 2);
+        assert!(health[0].cooldown_remaining_seconds.is_some());
+        assert_eq!(health[1].cooldown_remaining_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn unknown_parent_excludes_only_that_provider_for_the_current_range() {
+        let first = mine_regtest_child(true);
+        let later = mine_regtest_header(first.block_hash(), first.time + 600);
+        let wrong_parent: [u8; 80] = serialize(&later).try_into().unwrap();
+        let right_parent: [u8; 80] = serialize(&first).try_into().unwrap();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![
+            Arc::new(FakeHeaderProvider::new(vec![wrong_parent])),
+            Arc::new(FakeHeaderProvider::new(vec![right_parent])),
+        ]));
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
+
+        sync_provider_batches(
+            BitcoinNetwork::Regtest,
+            Arc::new(vec![provider.clone()]),
+            verifier.clone(),
+            ledger,
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            MAX_PROVIDER_HEADER_BATCH,
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(verifier.tip_height(), 1);
+        let health = provider.health_snapshot();
+        assert_eq!(health.len(), 2);
+        assert_eq!(health[0].cooldown_remaining_seconds, None);
+        assert_eq!(health[1].cooldown_remaining_seconds, None);
+    }
+
+    #[tokio::test]
+    async fn provider_sync_can_extend_a_valid_sidechain_across_batches_before_reorg() {
+        let local = mine_regtest_child(true);
+        let side_first =
+            mine_regtest_header(genesis_hash(BitcoinNetwork::Regtest), local.time + 600);
+        let side_second = mine_regtest_header(side_first.block_hash(), side_first.time + 600);
+        let local_raw: [u8; 80] = serialize(&local).try_into().unwrap();
+        let side_headers = [side_first, side_second]
+            .into_iter()
+            .map(|header| serialize(&header).try_into().unwrap())
+            .collect::<Vec<[u8; 80]>>();
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let ledger = Arc::new(Ledger::new_null());
+        let staged = verifier
+            .stage_header_record(&local_raw, 2_000_000_000)
+            .unwrap();
+        persist_header(&ledger, &staged, &local_raw).unwrap();
+        verifier.commit_staged_header(staged).unwrap();
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(
+            FakeHeaderProvider::new(side_headers),
+        )]));
+
+        sync_provider_batches(
+            BitcoinNetwork::Regtest,
+            Arc::new(vec![provider]),
+            verifier.clone(),
+            ledger,
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            1,
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(verifier.tip_height(), 2);
+        assert_eq!(
+            verifier.active_hash_bytes(1),
+            Some(side_first.block_hash().to_byte_array())
+        );
+        assert_eq!(
+            verifier.active_hash_bytes(2),
+            Some(side_second.block_hash().to_byte_array())
+        );
+    }
+
+    #[test]
+    fn already_known_headers_from_the_wrong_requested_range_are_rejected() {
+        let first = mine_regtest_child(true);
+        let raw_header: [u8; 80] = serialize(&first).try_into().unwrap();
+        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
+        let ledger = Ledger::new_null();
+        let staged = verifier
+            .stage_header_record(&raw_header, 2_000_000_000)
+            .unwrap();
+        persist_header(&ledger, &staged, &raw_header).unwrap();
+        verifier.commit_staged_header(staged).unwrap();
+        let provider =
+            FailoverBitcoinProvider::new(vec![Arc::new(FakeHeaderProvider::new(vec![raw_header]))]);
+
+        let result = apply_provider_headers(
+            &verifier,
+            &ledger,
+            &Mutex::new(()),
+            &CancellationToken::new(),
+            2,
+            1,
+            vec![raw_header],
+            Some("provider-0".to_owned()),
+            &provider,
+        );
+
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<HeaderChainError>(),
+            Some(HeaderChainError::UnknownParent)
+        ));
+        assert_eq!(verifier.tip_height(), 1);
     }
 
     #[test]

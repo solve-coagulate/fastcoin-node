@@ -230,6 +230,10 @@ impl BitcoinSpvVerifier {
         self.active_hash(height).map(|hash| hash.to_byte_array())
     }
 
+    pub fn header_height(&self, hash: bitcoin::BlockHash) -> Option<u32> {
+        self.headers.lock().unwrap().header_height(hash)
+    }
+
     pub fn tip_hash_bytes(&self) -> [u8; 32] {
         self.tip_hash().to_byte_array()
     }
@@ -349,6 +353,8 @@ mod claim_verification_tests {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: confirmations,
             provider_endpoints: Vec::new(),
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
         })
         .unwrap()
     }

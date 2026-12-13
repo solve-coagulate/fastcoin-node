@@ -15,6 +15,11 @@ pub struct BitcoinSpvConfig {
     pub network: BitcoinNetwork,
     pub minimum_confirmations: u32,
     pub provider_endpoints: Vec<String>,
+    /// Discover additional header providers from configured Electrum servers.
+    pub discover_providers: bool,
+    /// Allow peer-discovered servers to receive claim transaction lookups.
+    /// This can reveal which transaction IDs the node is checking.
+    pub use_discovered_providers_for_evidence: bool,
 }
 
 impl BitcoinSpvConfig {
@@ -30,6 +35,8 @@ impl BitcoinSpvConfig {
             network,
             minimum_confirmations,
             provider_endpoints: Vec::new(),
+            discover_providers: true,
+            use_discovered_providers_for_evidence: false,
         }
     }
 

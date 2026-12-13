@@ -1943,6 +1943,8 @@ mod tests {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: 1,
             provider_endpoints: Vec::new(),
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
         };
         let source_verifier = BitcoinSpvVerifier::new(config.clone()).unwrap();
         let genesis = bitcoin::blockdata::constants::genesis_block(
@@ -2027,6 +2029,8 @@ mod tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             }),
             ..NodeArgs::create_test_instance()
         };

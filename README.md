@@ -57,9 +57,11 @@ To configure a direct Electrum-compatible SPV provider, add its endpoint to the 
 ```toml
 [node.bitcoin_spv]
 provider_endpoints = ["ssl://electrum.example:50002"]
+discover_providers = true
+use_discovered_providers_for_evidence = false
 ```
 
-The provider supplies Bitcoin data; it does not verify claims. A node with no direct provider still performs Bitcoin verification when it receives the required headers and evidence from Fastcoin peers.
+Provider discovery asks configured Electrum servers for their peer lists and checks candidate TLS servers against the selected Bitcoin network. Discovered hostnames are resolved and pinned to public IP addresses for each connection, while TLS still verifies the hostname. Discovery runs in the background alongside header sync, so validated peers can join later batch fetches without delaying the first header request; it repeats every 15 minutes. Before admission, a candidate must return a full 2,000-header batch. Configured providers remain responsible for advertising the sync height and supplying fork-probe headers; discovered providers can help fetch bounded header batches after configured providers have supplied a batch sample or failed. The node tracks response time separately for height, header batches, and evidence requests; it prefers responsive servers and cools down providers that fail or return malformed data. It caps discovered providers at 16 and replaces stale or quarantined discoveries. Discovered providers are not used for claim transaction lookups by default because those requests reveal the transaction ID; set `use_discovered_providers_for_evidence = true` to opt in. Providers supply Bitcoin data but do not verify claims. A node with no direct providers still verifies Bitcoin data received from Fastcoin peers.
 
 ## LMDB durability and recovery
 

@@ -82,6 +82,8 @@ fn claim_fixture_for_amount(
         network: BitcoinNetwork::Regtest,
         minimum_confirmations: 1,
         provider_endpoints: Vec::new(),
+        discover_providers: false,
+        use_discovered_providers_for_evidence: false,
     })
     .unwrap();
 

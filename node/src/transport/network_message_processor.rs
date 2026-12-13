@@ -1312,6 +1312,8 @@ mod bitcoin_header_peer_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 2,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -1319,6 +1321,8 @@ mod bitcoin_header_peer_tests {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: 1,
             provider_endpoints: Vec::new(),
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
         })
         .unwrap();
         let block_queue = Arc::new(BlockProcessorQueue::new(
@@ -1664,6 +1668,8 @@ mod bitcoin_header_peer_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -1726,6 +1732,8 @@ mod bitcoin_header_peer_tests {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: 1,
             provider_endpoints: Vec::new(),
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
         })
         .unwrap();
         let params = Params::new(BitcoinNetworkType::Regtest);
@@ -1815,6 +1823,8 @@ mod bitcoin_peer_retry_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -1879,6 +1889,8 @@ mod bitcoin_peer_retry_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -1953,6 +1965,8 @@ mod bitcoin_peer_retry_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -2024,6 +2038,8 @@ mod bitcoin_peer_retry_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
@@ -2094,6 +2110,8 @@ mod bitcoin_peer_retry_tests {
                 network: BitcoinNetwork::Regtest,
                 minimum_confirmations: 1,
                 provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
             })
             .unwrap(),
         );
