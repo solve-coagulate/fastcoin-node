@@ -294,7 +294,7 @@ private:
 	void update_actions ()
 	{
 		auto const row = selected ();
-		refresh.setEnabled (!loading && !refresh_in_flight && !spv_scan_in_flight && !claiming);
+		refresh.setEnabled (!loading && !claiming);
 		copy_txid.setEnabled (!claiming && row != nullptr);
 		using verdict_status = nano::fastcoin::claim_verification_status;
 		auto verdict = verdict_status::invalid;
