@@ -14,6 +14,8 @@ use crate::{BitcoinNetwork, VerifiedBitcoinHeader};
 const HEADER_SIZE: usize = 80;
 const MAX_FUTURE_BLOCK_TIME_SECONDS: u64 = 2 * 60 * 60;
 const TESTNET4_MAX_TIMEWARP_SECONDS: u32 = 600;
+const MAX_PARALLEL_POW_CHECKS: usize = 4;
+const MIN_PARALLEL_POW_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderAcceptance {
@@ -362,13 +364,18 @@ impl HeaderChain {
         let base_hash = self.tip_hash();
         let mut inserted = Vec::with_capacity(raw_headers.len());
         let mut entries = Vec::with_capacity(raw_headers.len());
+        let parsed_headers = raw_headers
+            .iter()
+            .map(|raw_header| Self::parse_header(raw_header))
+            .collect::<Vec<_>>();
+        let mut pow_results = self.precheck_pow_batch(&parsed_headers);
 
-        for raw_header in raw_headers {
-            let header: Header = match deserialize(raw_header) {
+        for (index, parsed_header) in parsed_headers.into_iter().enumerate() {
+            let header = match parsed_header {
                 Ok(header) => header,
                 Err(error) => {
                     self.rollback_active_extension(original_len, &inserted);
-                    return Err(HeaderChainError::MalformedHeader(error.to_string()));
+                    return Err(error);
                 }
             };
             if header.prev_blockhash != self.tip_hash() {
@@ -376,7 +383,10 @@ impl HeaderChain {
                 return Ok(None);
             }
 
-            let candidate = match self.stage_header(raw_header, now_seconds) {
+            let pow_result = pow_results[index]
+                .take()
+                .expect("parsed headers have a proof-of-work result");
+            let candidate = match self.stage_parsed_header(header, now_seconds, Some(pow_result)) {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     self.rollback_active_extension(original_len, &inserted);
@@ -439,11 +449,24 @@ impl HeaderChain {
         raw_header: &[u8],
         now_seconds: u64,
     ) -> Result<HeaderCandidate, HeaderChainError> {
+        let header = Self::parse_header(raw_header)?;
+        self.stage_parsed_header(header, now_seconds, None)
+    }
+
+    fn parse_header(raw_header: &[u8]) -> Result<Header, HeaderChainError> {
         if raw_header.len() != HEADER_SIZE {
             return Err(HeaderChainError::InvalidHeaderSize);
         }
-        let header: Header = deserialize(raw_header)
-            .map_err(|error: DecodeError| HeaderChainError::MalformedHeader(error.to_string()))?;
+        deserialize(raw_header)
+            .map_err(|error: DecodeError| HeaderChainError::MalformedHeader(error.to_string()))
+    }
+
+    fn stage_parsed_header(
+        &self,
+        header: Header,
+        now_seconds: u64,
+        prechecked_pow: Option<Result<(), HeaderChainError>>,
+    ) -> Result<HeaderCandidate, HeaderChainError> {
         let hash = header.block_hash();
         if self.entries.contains_key(&hash) {
             return Ok(HeaderCandidate {
@@ -475,9 +498,13 @@ impl HeaderChain {
         if target == Target::ZERO || target > self.params.max_attainable_target {
             return Err(HeaderChainError::InvalidTarget);
         }
-        header
-            .validate_pow(target)
-            .map_err(|_| HeaderChainError::InvalidProofOfWork)?;
+        if let Some(pow_result) = prechecked_pow {
+            pow_result?;
+        } else {
+            header
+                .validate_pow(target)
+                .map_err(|_| HeaderChainError::InvalidProofOfWork)?;
+        }
 
         let chainwork = parent.chainwork + header.work();
         let best_work = self
@@ -528,6 +555,87 @@ impl HeaderChain {
             acceptance,
             active_update,
         })
+    }
+
+    fn precheck_pow_batch(
+        &self,
+        parsed_headers: &[Result<Header, HeaderChainError>],
+    ) -> Vec<Option<Result<(), HeaderChainError>>> {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let worker_count = if parsed_headers.len() >= MIN_PARALLEL_POW_BATCH_SIZE {
+            available.min(MAX_PARALLEL_POW_CHECKS)
+        } else {
+            1
+        };
+        self.precheck_pow_batch_with_workers(parsed_headers, worker_count)
+    }
+
+    fn precheck_pow_batch_with_workers(
+        &self,
+        parsed_headers: &[Result<Header, HeaderChainError>],
+        requested_workers: usize,
+    ) -> Vec<Option<Result<(), HeaderChainError>>> {
+        let mut results = (0..parsed_headers.len())
+            .map(|_| None)
+            .collect::<Vec<Option<Result<(), HeaderChainError>>>>();
+        let worker_count = requested_workers.max(1).min(parsed_headers.len().max(1));
+        let max_target = &self.params.max_attainable_target;
+
+        if worker_count == 1 {
+            for (index, parsed) in parsed_headers.iter().enumerate() {
+                if let Ok(header) = parsed {
+                    results[index] = Some(Self::precheck_pow(header, max_target));
+                }
+            }
+            return results;
+        }
+
+        let chunk_size = parsed_headers.len().div_ceil(worker_count);
+
+        std::thread::scope(|scope| {
+            let workers = parsed_headers
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_index, chunk)| {
+                    let start = chunk_index * chunk_size;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(offset, parsed)| {
+                                parsed.as_ref().ok().map(|header| {
+                                    (start + offset, Self::precheck_pow(header, max_target))
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            for worker in workers {
+                for (index, result) in worker.join().expect("header proof-of-work worker panicked")
+                {
+                    results[index] = Some(result);
+                }
+            }
+        });
+
+        results
+    }
+
+    fn precheck_pow(header: &Header, max_target: &Target) -> Result<(), HeaderChainError> {
+        let target: Target = header.bits.into();
+        if target == Target::ZERO || target > *max_target {
+            // The ordered contextual pass reports invalid or unexpected
+            // targets in consensus order; this pass only checks independent PoW.
+            return Ok(());
+        }
+        header
+            .validate_pow(target)
+            .map_err(|_| HeaderChainError::InvalidProofOfWork)
+            .map(|_| ())
     }
 
     pub fn commit_header(&mut self, candidate: HeaderCandidate) -> Result<(), HeaderChainError> {
@@ -788,5 +896,27 @@ mod tests {
             chain.required_bits(&delayed, parent, interval - 1).unwrap(),
             chain.params.max_attainable_target.to_compact_lossy()
         );
+    }
+
+    #[test]
+    fn parallel_pow_prechecks_keep_results_at_their_header_indexes() {
+        let chain = HeaderChain::new(BitcoinNetwork::Mainnet);
+        let genesis = bitcoin::blockdata::constants::genesis_block(Network::Bitcoin).header;
+        let mut headers = vec![Ok(genesis); MIN_PARALLEL_POW_BATCH_SIZE];
+        let mut invalid_pow = genesis;
+        invalid_pow.nonce = 0;
+        headers[17] = Ok(invalid_pow);
+
+        let results = chain.precheck_pow_batch_with_workers(&headers, MAX_PARALLEL_POW_CHECKS);
+
+        assert_eq!(results.len(), headers.len());
+        for (index, result) in results.into_iter().enumerate() {
+            let result = result.expect("valid parsed headers receive precheck results");
+            if index == 17 {
+                assert_eq!(result, Err(HeaderChainError::InvalidProofOfWork));
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+        }
     }
 }
