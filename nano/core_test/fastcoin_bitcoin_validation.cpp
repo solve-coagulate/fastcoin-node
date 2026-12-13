@@ -412,7 +412,7 @@ TEST (fastcoin_bitcoin_transaction, detects_known_op0_witness_script_preimages)
 		candidate.account = account;
 		candidate.txid = parent_txid;
 		candidate.raw_transaction = raw_parent;
-	candidate.account_announcement = { 1, 2, 3, 4 };
+		candidate.account_announcement = { 1, 2, 3, 4 };
 		store->fastcoin_bitcoin_candidate.put (txn, candidate, 10);
 		ASSERT_EQ (store->fastcoin_bitcoin_candidate.get (txn, genesis, account, parent_txid)->account_announcement, candidate.account_announcement);
 		store->fastcoin_bitcoin_candidate.clear_account_announcement (txn, genesis, account);
