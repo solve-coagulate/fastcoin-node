@@ -6,7 +6,7 @@ Read the [Fastcoin whitepaper](WHITEPAPER.md) for the issuance and consensus des
 
 ## Status
 
-This is early development. The current node has distinct Fastcoin network profiles, an empty-ledger startup path, and Fastcoin Bitcoin SPV configuration in `config-node.toml`. It validates and persists Bitcoin headers from peers and optional Rust Electrum-compatible providers, retrieves and exchanges bounded claim evidence, verifies claims locally before ledger admission, and records claim outpoints atomically in LMDB. A wallet RPC can submit a claim after local verification; automatic deposit discovery and network bootstrap are still pending. The live profile remains reserved. **Do not use this node for deposits or production funds.**
+This is early development. The current node has distinct Fastcoin network profiles, an empty-ledger startup path, and Fastcoin Bitcoin SPV configuration in `config-node.toml`. It validates and persists Bitcoin headers from peers and optional Rust Electrum-compatible providers, retrieves and exchanges bounded claim evidence, verifies claims locally before ledger admission, and records claim outpoints atomically in LMDB. A wallet RPC can submit a claim after local verification; automatic deposit discovery and public live-network startup are still pending. The test profile has synced the available ledger from its configured peer. The live profile remains reserved. **Do not use this node for deposits or production funds.**
 
 See [the implementation plan and recorded decisions](docs/fastcoin-rust-plan.md) for scope and progress.
 
@@ -46,7 +46,7 @@ cargo run -p rsnano_cli --features fastcoin --bin fastcoin_node -- --network fas
 
 The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin `provider_endpoints` empty; configure one or more Rust Electrum-compatible endpoints under `[node.bitcoin_spv]` when direct Bitcoin data is wanted. The Fastcoin seed does not relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
 
-The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile remains disabled until its genesis and network bootstrap settings are finalized and exercised. The ledger starts with no accounts and no premine.
+The `fastcoin-dev`, `fastcoin-test`, and reserved `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile remains disabled until its live protocol identity, peer seeds, and startup settings are finalized and exercised. The ledger starts with no accounts and no premine.
 
 ## Bitcoin verification design
 
@@ -60,6 +60,21 @@ provider_endpoints = ["ssl://electrum.example:50002"]
 ```
 
 The provider supplies Bitcoin data; it does not verify claims. A node with no direct provider still performs Bitcoin verification when it receives the required headers and evidence from Fastcoin peers.
+
+## LMDB durability and recovery
+
+Fastcoin profiles default to `node.lmdb.sync = "always"`. This asks LMDB to flush each committed transaction to disk, which favors crash durability and may reduce write throughput. We have not benchmarked the performance impact on Fastcoin sync or claim processing.
+
+The setting can be overridden in `config-node.toml` under `[node.lmdb]`:
+
+```toml
+[node.lmdb]
+sync = "always"
+```
+
+Other supported choices are `nosync_safe`, which avoids eagerly flushing metadata and may lose recent committed transactions after a crash while preserving database integrity, and `nosync_unsafe`, which lets the operating system choose when to flush. `nosync_unsafe` can corrupt the database after a crash on filesystems without suitable write ordering. The `nosync_unsafe_large_memory` option is intended for specific memory-resident workloads and can perform worse when the database does not fit in memory. These choices follow the underlying [Nano LMDB sync options](https://docs.nano.org/running-a-node/ledger-management/); RsNano's shared default is `nosync_unsafe`, while Fastcoin selects `always`.
+
+Recovery from a corrupted ledger uses the standard full-resync path: stop the node, start with a fresh data path, and bootstrap the ledger again from peers. Fastcoin claim outpoint mappings are rebuilt as valid claim blocks are admitted. Bitcoin headers and candidate evidence are synced or fetched again from Fastcoin peers or configured SPV providers. A fresh node still applies its own Bitcoin view and can reject cemented history whose claims no longer validate under that view.
 
 The initial implementation is in [`bitcoin_spv`](bitcoin_spv/src/lib.rs). It supports Testnet4, regtest, and mainnet headers, checks proof of work, median time past, difficulty transitions and best-work chain selection, verifies Merkle inclusion and the exact account burn scripts, and exposes an Electrum-compatible provider with endpoint failover. The provider is an optional Rust client; no Electrum or Python verifier process runs alongside the node. Nodes without direct Bitcoin providers can receive headers from Fastcoin peers and validate them locally. Configured providers sync headers and probe backward for a shared ancestor to discover reorgs; they can also fetch candidate transaction evidence for claim-like blocks. All Bitcoin candidates still pass local verification before admission. Each node's confirmation default (1 for dev, 6 for test, and 1008 for live) is operator-local. Cemented Fastcoin blocks are irreversible local history: a later Bitcoin reorganization does not roll them back for that node. A new node may reject that history if the claim is invalid under its own Bitcoin view. Claim-like incoming blocks can request cached evidence from their publishing peer, and wallet claim submissions can request evidence from up to two connected peers; responses are bounded, peer/request matched, reassembled, and cached as untrusted candidates. The evidence cache is capped at 128 MiB and evicts candidates in deterministic key order when full. Block processing verifies cached evidence locally before using the ledger's atomic claim path, which records outpoint ownership and removes it on rollback. A bounded ticker retries unchecked claim blocks when evidence arrives or local confirmations advance. The `submit_bitcoin_claim` wallet RPC verifies cached evidence locally, derives the issuance amount, and submits a signed receive block. On a cache miss it requests candidate evidence from connected peers and any configured provider, then asks the caller to retry. Automatic wallet deposit discovery and public live-network readiness remain pending.
 

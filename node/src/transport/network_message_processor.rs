@@ -31,7 +31,9 @@ use rsnano_work::WorkThresholds;
 use crate::ledger_snapshots::LedgerSnapshots;
 use crate::{
     bitcoin_provider_sync::BitcoinProviderSync,
-    block_processing::{BlockContext, BlockProcessorQueue, UncheckedBlockReenqueuer},
+    block_processing::{
+        BitcoinEvidenceRequester, BlockContext, BlockProcessorQueue, UncheckedBlockReenqueuer,
+    },
     bootstrap::{bootstrapper::Bootstrapper, responder::BootstrapResponder},
     consensus::{AggregatorRequest, RequestAggregator, VoteProcessorQueue},
     telemetry::Telemetry,
@@ -60,6 +62,7 @@ pub struct NetworkMessageProcessor {
     header_update_lock: Arc<Mutex<()>>,
     message_sender: Arc<Mutex<MessageSender>>,
     outstanding_bitcoin_requests: Mutex<HashMap<u64, OutstandingBitcoinPeerRequest>>,
+    automatic_evidence_retries: Mutex<AutomaticEvidenceRetryCooldown>,
     pending_peer_evidence_dependencies: Mutex<HashMap<BlockHash, (u32, [u8; 32])>>,
     last_bitcoin_peer_retry_check: Mutex<Instant>,
     next_bitcoin_request_id: AtomicU64,
@@ -80,6 +83,48 @@ struct OutstandingBitcoinPeerRequest {
     last_sent: Instant,
 }
 
+#[derive(Default)]
+struct AutomaticEvidenceRetryCooldown {
+    last_requested: HashMap<[u8; 32], Instant>,
+}
+
+impl AutomaticEvidenceRetryCooldown {
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    const RETENTION: Duration = Duration::from_secs(10 * 60);
+    const MAX_TRACKED: usize = 4096;
+
+    fn allow_request(&mut self, txid: [u8; 32], now: Instant) -> bool {
+        self.last_requested.retain(|_, requested_at| {
+            now.saturating_duration_since(*requested_at) < Self::RETENTION
+        });
+
+        if self.last_requested.get(&txid).is_some_and(|requested_at| {
+            now.saturating_duration_since(*requested_at) < Self::COOLDOWN
+        }) {
+            return false;
+        }
+
+        if self.last_requested.len() >= Self::MAX_TRACKED {
+            if let Some(oldest) = self
+                .last_requested
+                .iter()
+                .min_by_key(|(_, requested_at)| **requested_at)
+                .map(|(txid, _)| *txid)
+            {
+                self.last_requested.remove(&oldest);
+            }
+        }
+        self.last_requested.insert(txid, now);
+        true
+    }
+
+    fn clear_if_matches(&mut self, txid: [u8; 32], requested_at: Instant) {
+        if self.last_requested.get(&txid) == Some(&requested_at) {
+            self.last_requested.remove(&txid);
+        }
+    }
+}
+
 impl NetworkMessageProcessor {
     const BITCOIN_PEER_REQUEST_RETRY_INTERVAL: Duration = Duration::from_secs(30);
     const MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES: usize = 4096;
@@ -93,6 +138,30 @@ impl NetworkMessageProcessor {
             .is_some_and(|provider_sync| provider_sync.request_evidence(txid, account));
         let peers_started = self.request_evidence_from_capable_peers(txid);
         provider_started || peers_started
+    }
+
+    fn request_automatic_claim_evidence(
+        &self,
+        txid: [u8; 32],
+        account_public_key: [u8; 32],
+    ) -> bool {
+        let requested_at = Instant::now();
+        if !self
+            .automatic_evidence_retries
+            .lock()
+            .unwrap()
+            .allow_request(txid, requested_at)
+        {
+            return false;
+        }
+        let started = self.request_wallet_claim_evidence(txid, account_public_key);
+        if !started {
+            self.automatic_evidence_retries
+                .lock()
+                .unwrap()
+                .clear_if_matches(txid, requested_at);
+        }
+        started
     }
 
     fn request_evidence_from_capable_peers(&self, txid: [u8; 32]) -> bool {
@@ -853,6 +922,7 @@ impl NetworkMessageProcessor {
             header_update_lock,
             message_sender,
             outstanding_bitcoin_requests: Mutex::new(HashMap::new()),
+            automatic_evidence_retries: Mutex::new(AutomaticEvidenceRetryCooldown::default()),
             pending_peer_evidence_dependencies: Mutex::new(HashMap::new()),
             last_bitcoin_peer_retry_check: Mutex::new(Instant::now()),
             next_bitcoin_request_id: AtomicU64::new(1),
@@ -1065,10 +1135,78 @@ impl NetworkMessageProcessor {
         }
 
         let txid = txid_from_link_bytes(*source.as_bytes()).to_byte_array();
-        if let Some(provider_sync) = &self.bitcoin_provider_sync {
-            provider_sync.request_evidence(txid, *account.as_bytes());
+        self.request_automatic_claim_evidence(txid, *account.as_bytes());
+    }
+}
+
+impl BitcoinEvidenceRequester for NetworkMessageProcessor {
+    fn request_evidence(&self, txid: [u8; 32], account_public_key: [u8; 32]) {
+        self.request_automatic_claim_evidence(txid, account_public_key);
+    }
+}
+
+#[cfg(test)]
+mod automatic_evidence_retry_tests {
+    use super::AutomaticEvidenceRetryCooldown;
+    use std::time::{Duration, Instant};
+
+    fn txid(index: u64) -> [u8; 32] {
+        let mut result = [0; 32];
+        result[..8].copy_from_slice(&index.to_be_bytes());
+        result
+    }
+
+    #[test]
+    fn automatic_retries_are_suppressed_until_cooldown_expires() {
+        let now = Instant::now();
+        let mut cooldown = AutomaticEvidenceRetryCooldown::default();
+        assert!(cooldown.allow_request(txid(1), now));
+        assert!(!cooldown.allow_request(txid(1), now + Duration::from_secs(1)));
+        assert!(cooldown.allow_request(txid(1), now + AutomaticEvidenceRetryCooldown::COOLDOWN));
+    }
+
+    #[test]
+    fn automatic_retry_entries_expire() {
+        let now = Instant::now();
+        let mut cooldown = AutomaticEvidenceRetryCooldown::default();
+        assert!(cooldown.allow_request(txid(1), now));
+        assert!(cooldown.allow_request(txid(1), now + AutomaticEvidenceRetryCooldown::RETENTION));
+        assert_eq!(cooldown.last_requested.len(), 1);
+    }
+
+    #[test]
+    fn automatic_retry_tracking_is_capped_and_evicts_oldest() {
+        let now = Instant::now();
+        let mut cooldown = AutomaticEvidenceRetryCooldown::default();
+        for index in 0..AutomaticEvidenceRetryCooldown::MAX_TRACKED as u64 {
+            assert!(cooldown.allow_request(txid(index), now + Duration::from_millis(index)));
         }
-        self.request_evidence_from_capable_peers(txid);
+
+        let after_inserts = now + Duration::from_secs(5);
+        assert!(cooldown.allow_request(
+            txid(AutomaticEvidenceRetryCooldown::MAX_TRACKED as u64),
+            after_inserts
+        ));
+        assert_eq!(
+            cooldown.last_requested.len(),
+            AutomaticEvidenceRetryCooldown::MAX_TRACKED
+        );
+        assert!(cooldown.allow_request(txid(0), after_inserts));
+    }
+
+    #[test]
+    fn failed_request_start_clears_only_its_own_cooldown_reservation() {
+        let now = Instant::now();
+        let mut cooldown = AutomaticEvidenceRetryCooldown::default();
+        assert!(cooldown.allow_request(txid(1), now));
+        let newer = now + AutomaticEvidenceRetryCooldown::COOLDOWN;
+        assert!(cooldown.allow_request(txid(1), newer));
+
+        cooldown.clear_if_matches(txid(1), now);
+        assert!(!cooldown.allow_request(txid(1), newer + Duration::from_secs(1)));
+
+        cooldown.clear_if_matches(txid(1), newer);
+        assert!(cooldown.allow_request(txid(1), newer + Duration::from_secs(1)));
     }
 }
 

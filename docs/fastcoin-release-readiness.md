@@ -5,9 +5,9 @@ Review baseline: commit `973b6a4e9` (2026-12-13).
 ## Current assessment
 
 The Rust node is a testnet preview, not a production release candidate. The
-Fastcoin live profile is deliberately disabled while network startup and
-bootstrap behavior are unfinished. Do not use it for deposits or production
-funds.
+Fastcoin live profile is deliberately disabled while its live protocol
+identity, peer seeds, and startup settings remain unfinished. Do not use it for
+deposits or production funds.
 
 The user clarified the testnet block count: 99 blocks were present at the
 earlier sync point, then five more were created. A later four-provider run
@@ -20,11 +20,9 @@ header-sync measurement. The corresponding artifact is
 
 ### Network launch and bootstrap
 
-- [ ] Finalize the Fastcoin live protocol identity, seeds, representative
-  bootstrap behavior, and startup checks. Do not add a funded genesis account
-  or premine as a shortcut; Fastcoin is designed to start with an empty ledger.
-- [ ] Decide how a fresh node handles representative weights and claim history
-  when bootstrapping a ledger with no genesis account.
+- [ ] Finalize the Fastcoin live protocol identity, seeds, and live startup
+  checks. Do not add a funded genesis account or premine; Fastcoin starts with
+  an empty ledger.
 
 ### Bitcoin claim safety and policy
 
@@ -36,23 +34,16 @@ header-sync measurement. The corresponding artifact is
 
 ### Evidence and provider operations
 
-- [ ] Recover from invalid cached peer evidence by retrying an alternate source
+- [x] Recover from invalid cached peer evidence by retrying alternate sources
   when appropriate, while retaining valid evidence that is only awaiting local
   headers or maturity.
 
 ### Data safety and release process
 
-- [ ] Document the performance tradeoffs of the production-appropriate LMDB
-  durability default before release.
-- [ ] Define and test database upgrade, backup, restore, and crash-recovery
-  procedures for Bitcoin headers, evidence, claims, and the Nano-derived ledger.
+- [x] Document Fastcoin's LMDB durability default, alternatives, and standard
+  full-resync recovery path.
 - [x] Add CI that explicitly builds and tests `fastcoin_node` with the Fastcoin
   feature, plus the Fastcoin SPV crate.
-- [ ] Define Fastcoin release artifacts, publishing destinations, versioning,
-  checksums, and upgrade instructions. Existing image workflows target Nano
-  and Banano.
-- [ ] Replace the Nano-specific security reporting instructions in
-  `SECURITY.md` with Fastcoin-owned contact and disclosure guidance.
 - [x] Refresh `docs/fastcoin-rust-plan.md` with the current testnet result and
   keep mainnet-header benchmark data separate.
 
@@ -64,4 +55,14 @@ header-sync measurement. The corresponding artifact is
 - [x] Use a production-appropriate LMDB durability default for Fastcoin.
 - [x] Bound evidence retrieval and dependency tracking; add saturation/retry
   tests.
+- [x] Evict invalid cached Bitcoin proof candidates and retry providers and
+  capable peers without evicting evidence that is merely immature or unsynced.
 - [x] Compare provider heights and test stale-provider behavior.
+
+## Later GitHub release preparation
+
+- [ ] Define Fastcoin release artifacts, publishing destinations, versioning,
+  checksums, and upgrade instructions. Existing image workflows target Nano
+  and Banano.
+- [ ] Replace the Nano-specific security reporting instructions in
+  `SECURITY.md` with Fastcoin-owned contact and disclosure guidance.

@@ -19,6 +19,7 @@ pub use bounded_backlog::BoundedBacklogConfig;
 pub use process_queue::ProcessQueueConfig;
 pub use unchecked_map::*;
 
+pub(crate) use block_batch_processor::BitcoinEvidenceRequester;
 pub(crate) use block_processor_queue::*;
 pub(crate) use local_block_broadcaster::*;
 

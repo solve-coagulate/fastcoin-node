@@ -9,9 +9,10 @@ use std::{
 use strum::{EnumCount, IntoEnumIterator};
 use tracing::{debug, trace};
 
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{Hash, sha256};
 use fastcoin_bitcoin_spv::{
-    BitcoinSpvVerifier, VerifiedClaim, decode_candidate, genesis_hash, txid_from_link_bytes,
+    BitcoinSpvVerifier, ClaimBlockError, ClaimError, VerifiedClaim, decode_candidate, genesis_hash,
+    txid_from_link_bytes,
 };
 use rsnano_ledger::{AnySet, BlockError, BlockSource, Ledger, LedgerSet, ProcessResult};
 use rsnano_nullable_clock::SteadyClock;
@@ -22,6 +23,18 @@ use rsnano_utils::stats::{StatsCollection, StatsSource};
 use super::{BlockContext, UncheckedBlockReenqueuer, UncheckedMap};
 use crate::bitcoin_provider_sync::BitcoinProviderSync;
 
+pub(crate) trait BitcoinEvidenceRequester: Send + Sync {
+    fn request_evidence(&self, txid: [u8; 32], account_public_key: [u8; 32]);
+}
+
+struct EvidenceRetry {
+    evidence_key: Option<BitcoinEvidenceKey>,
+    evidence_digest: Option<[u8; 32]>,
+    txid: [u8; 32],
+    account_public_key: [u8; 32],
+    error: Option<ClaimBlockError>,
+}
+
 pub(crate) struct BlockBatchProcessor {
     pub ledger: Arc<Ledger>,
     pub unchecked: Arc<Mutex<UncheckedMap>>,
@@ -31,6 +44,7 @@ pub(crate) struct BlockBatchProcessor {
     pub bitcoin_spv: Option<Arc<BitcoinSpvVerifier>>,
     pub bitcoin_header_update_lock: Arc<Mutex<()>>,
     pub bitcoin_provider_sync: Option<Arc<BitcoinProviderSync>>,
+    pub bitcoin_evidence_requester: Option<Arc<dyn BitcoinEvidenceRequester>>,
 }
 
 impl BlockBatchProcessor {
@@ -45,11 +59,13 @@ impl BlockBatchProcessor {
             bitcoin_spv: None,
             bitcoin_header_update_lock: Arc::new(Mutex::new(())),
             bitcoin_provider_sync: None,
+            bitcoin_evidence_requester: None,
         }
     }
 
     pub(crate) fn process_blocks(&mut self, batch: VecDeque<Arc<BlockContext>>) {
         let now = self.clock.now();
+        let mut evidence_retries: Vec<EvidenceRetry> = Vec::new();
 
         let process_result = with_bitcoin_header_update_lock(
             &self.bitcoin_header_update_lock,
@@ -57,7 +73,7 @@ impl BlockBatchProcessor {
             || {
                 self.roll_back_competitor_blocks(&batch);
 
-                let verified_claims = self.verified_claims(&batch);
+                let verified_claims = self.verified_claims(&batch, &mut evidence_retries);
                 let process_result = if verified_claims.is_empty() {
                     self.ledger
                         .process_batch(batch.iter().map(|c| (&c.block, c.source)))
@@ -86,6 +102,24 @@ impl BlockBatchProcessor {
                 process_result
             },
         );
+
+        // Retry after releasing the header lock because provider and peer
+        // requests acquire other node locks.
+        for retry in evidence_retries {
+            refresh_cached_evidence_if_needed(
+                &self.ledger,
+                retry.evidence_key,
+                retry.evidence_digest,
+                retry.error.as_ref(),
+                || {
+                    if let Some(requester) = &self.bitcoin_evidence_requester {
+                        requester.request_evidence(retry.txid, retry.account_public_key);
+                    } else if let Some(provider_sync) = &self.bitcoin_provider_sync {
+                        provider_sync.request_evidence(retry.txid, retry.account_public_key);
+                    }
+                },
+            );
+        }
 
         assert_eq!(process_result.len(), batch.len());
         let result: Vec<(Result<(), BlockError>, Arc<BlockContext>)> = process_result
@@ -175,6 +209,7 @@ impl BlockBatchProcessor {
     fn verified_claims(
         &self,
         batch: &VecDeque<Arc<BlockContext>>,
+        evidence_retries: &mut Vec<EvidenceRetry>,
     ) -> std::collections::HashMap<BlockHash, VerifiedClaim> {
         let mut claims = std::collections::HashMap::new();
         let Some(verifier) = &self.bitcoin_spv else {
@@ -222,7 +257,7 @@ impl BlockBatchProcessor {
                 bitcoin_genesis_hash: genesis_hash(verifier.config().network).to_byte_array(),
                 transaction_id: txid.to_byte_array(),
             };
-            let evidence = {
+            let (evidence, cached_candidate_invalid, evidence_digest) = {
                 let txn = self.ledger.store.begin_read();
                 match self
                     .ledger
@@ -230,30 +265,37 @@ impl BlockBatchProcessor {
                     .bitcoin_spv
                     .get_evidence(&txn, evidence_key)
                 {
-                    Ok(Some(payload)) => match decode_candidate(payload) {
-                        Ok(evidence)
-                            if evidence.network == verifier.config().network
-                                && evidence.transaction.claimed_txid == txid =>
-                        {
-                            Some(evidence)
+                    Ok(Some(payload)) => {
+                        let digest = evidence_payload_digest(payload);
+                        match decode_candidate(payload) {
+                            Ok(evidence)
+                                if evidence.network == verifier.config().network
+                                    && evidence.transaction.claimed_txid == txid =>
+                            {
+                                (Some(evidence), false, Some(digest))
+                            }
+                            Ok(_) => (None, true, Some(digest)),
+                            Err(error) => {
+                                tracing::warn!(%error, "Ignoring malformed cached Bitcoin evidence");
+                                (None, true, Some(digest))
+                            }
                         }
-                        Ok(_) => None,
-                        Err(error) => {
-                            tracing::warn!(%error, "Ignoring malformed cached Bitcoin evidence");
-                            None
-                        }
-                    },
-                    Ok(None) => None,
+                    }
+                    Ok(None) => (None, false, None),
                     Err(error) => {
                         tracing::warn!(%error, "Failed to read cached Bitcoin evidence");
-                        None
+                        (None, false, None)
                     }
                 }
             };
             let Some(evidence) = evidence else {
-                if let Some(provider_sync) = &self.bitcoin_provider_sync {
-                    provider_sync.request_evidence(txid.to_byte_array(), *account.as_bytes());
-                }
+                evidence_retries.push(EvidenceRetry {
+                    evidence_key: cached_candidate_invalid.then_some(evidence_key),
+                    evidence_digest,
+                    txid: txid.to_byte_array(),
+                    account_public_key: *account.as_bytes(),
+                    error: None,
+                });
                 continue;
             };
 
@@ -263,10 +305,74 @@ impl BlockBatchProcessor {
                 }
                 Err(error) => {
                     trace!(block_hash = %context.block.hash(), %error, "Bitcoin claim is not locally admissible yet");
+                    if should_retry_cached_candidate(&error) {
+                        evidence_retries.push(EvidenceRetry {
+                            evidence_key: Some(evidence_key),
+                            evidence_digest,
+                            txid: txid.to_byte_array(),
+                            account_public_key: *account.as_bytes(),
+                            error: Some(error),
+                        });
+                    }
                 }
             }
         }
         claims
+    }
+}
+
+fn should_retry_cached_candidate(error: &ClaimBlockError) -> bool {
+    matches!(
+        error,
+        ClaimBlockError::InvalidEvidence(
+            ClaimError::WrongNetwork
+                | ClaimError::TransactionTooLarge
+                | ClaimError::MalformedTransaction(_)
+                | ClaimError::TransactionIdMismatch
+                | ClaimError::MerkleProofTooDeep
+                | ClaimError::InvalidMerklePosition
+                | ClaimError::InvalidMerkleProof
+        )
+    )
+}
+
+fn refresh_cached_evidence_if_needed(
+    ledger: &Ledger,
+    key: Option<BitcoinEvidenceKey>,
+    expected_digest: Option<[u8; 32]>,
+    error: Option<&ClaimBlockError>,
+    request_alternate: impl FnOnce(),
+) -> bool {
+    if error.is_some_and(|error| !should_retry_cached_candidate(error)) {
+        return false;
+    }
+    if let (Some(key), Some(expected_digest)) = (key, expected_digest) {
+        discard_cached_evidence(ledger, key, expected_digest);
+    }
+    request_alternate();
+    true
+}
+
+fn evidence_payload_digest(payload: &[u8]) -> [u8; 32] {
+    sha256::Hash::hash(payload).to_byte_array()
+}
+
+fn discard_cached_evidence(ledger: &Ledger, key: BitcoinEvidenceKey, expected_digest: [u8; 32]) {
+    let mut txn = ledger.store.begin_write();
+    let still_expected = match ledger.store.bitcoin_spv.get_evidence(&txn, key) {
+        Ok(Some(payload)) => evidence_payload_digest(payload) == expected_digest,
+        Ok(None) => false,
+        Err(error) => {
+            tracing::warn!(%error, "Failed to re-read cached Bitcoin evidence before eviction");
+            false
+        }
+    };
+    if !still_expected {
+        return;
+    }
+    match ledger.store.bitcoin_spv.delete_evidence(&mut txn, key) {
+        Ok(()) => txn.commit(),
+        Err(error) => tracing::warn!(%error, "Failed to discard invalid cached Bitcoin evidence"),
     }
 }
 
@@ -289,7 +395,104 @@ fn with_bitcoin_header_update_lock<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn cached_evidence_key() -> BitcoinEvidenceKey {
+        BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [2; 32],
+        }
+    }
+
+    fn cache_candidate(ledger: &Ledger, key: BitcoinEvidenceKey) {
+        let mut txn = ledger.store.begin_write();
+        ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(&mut txn, key, b"untrusted candidate")
+            .unwrap();
+        txn.commit();
+    }
+
+    #[test]
+    fn invalid_cached_merkle_proof_is_evicted_and_alternate_is_requested() {
+        let ledger = Ledger::new_null();
+        let key = cached_evidence_key();
+        cache_candidate(&ledger, key);
+        let digest = evidence_payload_digest(b"untrusted candidate");
+        let request_count = AtomicUsize::new(0);
+        let error = ClaimBlockError::InvalidEvidence(ClaimError::InvalidMerkleProof);
+
+        assert!(refresh_cached_evidence_if_needed(
+            &ledger,
+            Some(key),
+            Some(digest),
+            Some(&error),
+            || {
+                request_count.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger.store.bitcoin_spv.get_evidence(&read, key).unwrap(),
+            None
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn immature_claim_keeps_cached_evidence_without_retrying() {
+        let ledger = Ledger::new_null();
+        let key = cached_evidence_key();
+        cache_candidate(&ledger, key);
+        let request_count = AtomicUsize::new(0);
+
+        assert!(!refresh_cached_evidence_if_needed(
+            &ledger,
+            Some(key),
+            Some(evidence_payload_digest(b"untrusted candidate")),
+            Some(&ClaimBlockError::Immature),
+            || {
+                request_count.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger.store.bitcoin_spv.get_evidence(&read, key).unwrap(),
+            Some(&b"untrusted candidate"[..])
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst), 0);
+        assert!(!should_retry_cached_candidate(&ClaimBlockError::NotSynced));
+        assert!(!should_retry_cached_candidate(
+            &ClaimBlockError::AmountMismatch
+        ));
+    }
+
+    #[test]
+    fn replacement_evidence_is_preserved_when_eviction_races_with_peer_cache() {
+        let ledger = Ledger::new_null();
+        let key = cached_evidence_key();
+        cache_candidate(&ledger, key);
+        let observed_digest = evidence_payload_digest(b"untrusted candidate");
+
+        let mut txn = ledger.store.begin_write();
+        ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(&mut txn, key, b"replacement evidence")
+            .unwrap();
+        txn.commit();
+
+        discard_cached_evidence(&ledger, key, observed_digest);
+
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger.store.bitcoin_spv.get_evidence(&read, key).unwrap(),
+            Some(&b"replacement evidence"[..])
+        );
+    }
 
     #[test]
     fn header_reorg_cannot_interleave_between_claim_verification_and_admission() {

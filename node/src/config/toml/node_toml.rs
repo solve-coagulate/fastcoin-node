@@ -351,7 +351,7 @@ impl NodeConfig {
             self.websocket_config.merge_toml(websocket_config_toml);
         }
         if let Some(lmdb_config_toml) = &toml.lmdb {
-            self.lmdb_config = lmdb_config_toml.into();
+            lmdb_config_toml.merge_into(&mut self.lmdb_config);
         }
         if let Some(vote_cache_toml) = &toml.vote_cache {
             self.vote_cache = vote_cache_toml.into();
@@ -702,6 +702,27 @@ mod tests {
         assert_eq!(frontier_cfg.consideration_count, 201);
         assert_eq!(sets.account_cooldown, Duration::from_millis(203));
         assert_eq!(sets.max_unblocked_accounts, 204);
+    }
+
+    #[test]
+    fn partial_lmdb_toml_preserves_fastcoin_durability_default() {
+        let mut config = NodeConfig::default_for(rsnano_types::NetworkType::FastcoinTestNetwork, 2);
+        let toml = NodeToml {
+            lmdb: Some(LmdbToml {
+                map_size: Some(1024),
+                max_databases: None,
+                sync: None,
+            }),
+            ..Default::default()
+        };
+
+        config.merge_toml(&toml);
+
+        assert_eq!(
+            config.lmdb_config.sync,
+            rsnano_store_lmdb::SyncStrategy::Always
+        );
+        assert_eq!(config.lmdb_config.map_size, 1024);
     }
 
     #[test]

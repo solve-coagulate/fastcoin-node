@@ -1026,18 +1026,6 @@ impl Node {
             true
         });
 
-        let block_processor = Arc::new(BlockProcessor::new(
-            block_processor_queue.clone(),
-            ledger.clone(),
-            unchecked.clone(),
-            unchecked_reenqueuer.clone(),
-            steady_clock.clone(),
-            bitcoin_spv.clone(),
-            header_update_lock.clone(),
-            bitcoin_provider_sync.clone(),
-        ));
-        block_processor.set_should_throttle(should_throttle_block_processor);
-
         let mut channel_event_handlers = EventHandlerRegistry::<ChannelEvent>::default();
         channel_event_handlers.add(inbound_message_queue.clone());
         channel_event_handlers.add(rep_tracker.clone());
@@ -1089,6 +1077,19 @@ impl Node {
             #[cfg(feature = "ledger_snapshots")]
             ledger_snapshots.clone(),
         ));
+
+        let block_processor = Arc::new(BlockProcessor::new(
+            block_processor_queue.clone(),
+            ledger.clone(),
+            unchecked.clone(),
+            unchecked_reenqueuer.clone(),
+            steady_clock.clone(),
+            bitcoin_spv.clone(),
+            header_update_lock.clone(),
+            bitcoin_provider_sync.clone(),
+            Some(network_message_processor.clone()),
+        ));
+        block_processor.set_should_throttle(should_throttle_block_processor);
 
         let network_threads = Arc::new(Mutex::new(NetworkThreads::new(
             network.clone(),
