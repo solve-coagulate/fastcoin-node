@@ -77,6 +77,19 @@ This file records the initial implementation choices for the Rust Fastcoin node.
   Fastcoin ledger blocks. They establish Bitcoin mainnet header-sync behavior,
   but do not establish Fastcoin live-ledger bootstrap or claim handling.
 
+## Live profile smoke check (2026-12-14)
+
+- Removed a stale CLI guard that rejected `--network fastcoin`, and added a
+  profile-selection test. A Rust node using the live profile connected to
+  `198.44.11.15:18075` from local P2P port `39175`; peer details showed
+  protocol version 22. Its local status RPC was bound to loopback port `39176`.
+- `block_count` remained `0` blocks, `0` cemented, and `0` unchecked. The
+  frontier scanner recorded 4,304 empty responses, with zero nonempty,
+  outdated, or new-account frontiers. Bootstrap requests continued. The node
+  exposes no sync-complete flag, and this result cannot distinguish an empty
+  remote ledger from a bootstrap failure. Config, LMDB, and wallet data are
+  under `target/fastcoin-live-sync/run-1/`.
+
 ## Provider proof verification record
 
 - On 2026-12-11, inspected Rust LMDB candidate evidence for Fastcoin receive block `B61280C9F724A95F8F2B2FE3E7812210FFEBF802F2FED4AD564FCF3069A8F3CD`, Bitcoin txid `3ae5b7baaacc7b33c31126f534a06dc72a24d65d4228dc613576e7f9c42d67ca`, account `CDA8C947A251E1A48BD0B240DE7EB9239C13F15DFD61272E1040DD3C7B52A682`, and raw balance increase `3874710000000000000000000000`.

@@ -25,10 +25,13 @@ header-sync measurement. The corresponding artifact is
 
 - [x] Configure the reference Fastcoin seed for the live profile, matching the
   C++ daemon's default peer behavior.
-- [ ] Run the Rust node against the active Fastcoin live network and verify its
-  seed handshake, ledger bootstrap, and Bitcoin-backed claim validation. Do
-  not add a funded genesis account or premine; Fastcoin starts with an empty
-  ledger.
+- [x] Enable selection of the active Fastcoin live profile and verify a Rust
+  P2P handshake with its reference seed.
+- [ ] Verify live ledger bootstrap and Bitcoin-backed claim validation. In the
+  initial smoke run, the seed returned only empty frontier lists; the Rust
+  node remained at zero blocks and continued issuing bootstrap requests. This
+  does not establish whether the remote live ledger is empty or the bootstrap
+  path is failing. Do not add a funded genesis account or premine.
 
 ### Bitcoin claim safety and policy
 

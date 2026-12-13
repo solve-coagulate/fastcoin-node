@@ -91,13 +91,6 @@ impl Cli {
             ));
         }
 
-        #[cfg(feature = "fastcoin")]
-        if network == NetworkType::FastcoinLiveNetwork {
-            return Err(anyhow!(
-                "Fastcoin live network is reserved until its genesis and network bootstrap settings are finalized and exercised"
-            ));
-        }
-
         Ok(network)
     }
 
@@ -135,6 +128,24 @@ pub(crate) fn build_node(args: &GlobalArgs) -> anyhow::Result<Node> {
 pub(crate) struct CliInfrastructure {
     pub key_factory: PrivateKeyFactory,
     pub console: Console,
+}
+
+#[cfg(all(test, feature = "fastcoin"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastcoin_live_profile_is_selectable() {
+        let args = CommandLineArgs {
+            network: Some("fastcoin".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Cli {}.get_network(&args).unwrap(),
+            NetworkType::FastcoinLiveNetwork
+        );
+    }
 }
 
 impl CliInfrastructure {
