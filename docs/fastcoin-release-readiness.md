@@ -4,10 +4,13 @@ Review baseline: commit `973b6a4e9` (2026-12-13).
 
 ## Current assessment
 
-The Rust node is a testnet preview, not a production release candidate. The
-Fastcoin live profile is deliberately disabled while its live protocol
-identity, peer seeds, and startup settings remain unfinished. Do not use it for
-deposits or production funds.
+Fastcoin's live network is active. The Rust `fastcoin` profile targets the
+existing live network, uses Bitcoin mainnet, and has the reference seed
+configured. Mainnet Bitcoin header sync has been benchmarked. The recorded
+Fastcoin ledger bootstrap result is from testnet, so end-to-end Rust live-ledger
+bootstrap and claim handling remain unverified. The Rust node is an early
+implementation, not a production release candidate; do not use it for deposits
+or production funds.
 
 The user clarified the testnet block count: 99 blocks were present at the
 earlier sync point, then five more were created. A later four-provider run
@@ -22,9 +25,10 @@ header-sync measurement. The corresponding artifact is
 
 - [x] Configure the reference Fastcoin seed for the live profile, matching the
   C++ daemon's default peer behavior.
-- [ ] Exercise live-profile startup and confirm its protocol identity, Bitcoin
-  mainnet binding, seed handshake, and bootstrap behavior. Do not add a funded
-  genesis account or premine; Fastcoin starts with an empty ledger.
+- [ ] Run the Rust node against the active Fastcoin live network and verify its
+  seed handshake, ledger bootstrap, and Bitcoin-backed claim validation. Do
+  not add a funded genesis account or premine; Fastcoin starts with an empty
+  ledger.
 
 ### Bitcoin claim safety and policy
 
