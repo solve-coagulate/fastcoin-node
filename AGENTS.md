@@ -9,6 +9,7 @@
 ## Pushing branches to GitHub
 
 - Check `git remote -v` before pushing. This checkout's `origin` uses HTTPS, and Git uses the macOS `osxkeychain` credential helper. The connected GitHub app account is separate from Git's HTTPS push credentials.
+- Remote branches from earlier work do not prove that this shell still has a usable Git credential; credential availability can differ across sessions or expire. Check the active transport and credential helper before concluding why a push worked previously.
 - Push a branch with `git push origin <branch>` when Git has a valid GitHub credential. A sandbox/network permission escalation does not supply a missing GitHub login.
 - If Git reports `could not read Username for 'https://github.com': Device not configured`, check `gh auth status -h github.com` if the GitHub CLI is installed. If checking `git credential fill`, pipe it through a filter that reports only whether credential fields are present; never print its raw output.
 - Restore Git transport authentication before retrying: authenticate GitHub CLI with `gh auth login -h github.com -p https`, then configure Git with `gh auth setup-git`; alternatively configure a working SSH key and switch `origin` to its SSH URL. Verify the selected transport before retrying the push.
