@@ -5,6 +5,7 @@ use http_callbacks::HttpCallbacks;
 use rsnano_node::{
     CompositeNodeEventHandler, Node, NodeBuilder, NodeCallbacks, NodeEvent, NodeEventHandler,
     config::{DaemonConfig, NetworkType, NodeFlags},
+    telemetry::rsnano_version_string,
 };
 use rsnano_rpc_server::{RpcServerConfig, run_rpc_server};
 use rsnano_utils::get_cpu_count;
@@ -73,7 +74,7 @@ impl DaemonBuilder {
             DaemonConfig::load_from_data_path(self.network, parallelism, &data_path)?;
         let rpc_config = RpcServerConfig::load_from_data_path(self.network, &data_path)?;
 
-        info!("Starting up RsNano node...");
+        info!("Starting up {} node...", rsnano_version_string());
 
         info!(
             "Hardware concurrency: {} (configured: {})",
