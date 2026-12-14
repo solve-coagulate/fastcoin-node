@@ -1200,6 +1200,11 @@ impl Node {
             network_params.network_identifier(),
             if network_params.network.current_network.is_fastcoin() {
                 rsnano_messages::FASTCOIN_BITCOIN_CAPABILITIES
+                    | if bitcoin_provider_sync.is_some() {
+                        rsnano_messages::CAPABILITY_BITCOIN_ACCOUNT_SEARCH
+                    } else {
+                        0
+                    }
             } else {
                 0
             },
@@ -1877,6 +1882,8 @@ impl Node {
     }
 
     pub fn process_local(&self, block: Block) -> Result<(), BlockError> {
+        self.network_message_processor
+            .announce_bitcoin_account(&block);
         self.block_processor_queue
             .push_blocking(Arc::new(block), BlockSource::Local)
             .map_err(|_| BlockError::BadSignature)?

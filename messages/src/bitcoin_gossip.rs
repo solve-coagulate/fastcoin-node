@@ -584,6 +584,65 @@ mod tests {
     }
 
     #[test]
+    fn account_discovery_records_preserve_cpp_request_routing_fields() {
+        let genesis = [1; 32];
+        let account = [2; 32];
+        let txid = [3; 32];
+        let request_id = [4; 32];
+        let announcement = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountAnnouncement,
+            genesis,
+            account,
+            request_id,
+            [0; 32],
+            &[5; 217],
+        )
+        .unwrap();
+        let decoded_announcement = BitcoinGossipChunk::decode(&announcement[0]).unwrap();
+        assert_eq!(
+            decoded_announcement.kind,
+            BitcoinGossipKind::AccountAnnouncement
+        );
+        assert_eq!(decoded_announcement.txid, account);
+        assert_eq!(decoded_announcement.block_hash, request_id);
+        assert_eq!(decoded_announcement.account, account);
+
+        let mut result_body = account.to_vec();
+        result_body.extend_from_slice(&[6; 80]);
+        let result = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountResult,
+            genesis,
+            txid,
+            request_id,
+            [0; 32],
+            &result_body,
+        )
+        .unwrap();
+        let decoded_result = BitcoinGossipChunk::decode(&result[0]).unwrap();
+        assert_eq!(decoded_result.kind, BitcoinGossipKind::AccountResult);
+        assert_eq!(decoded_result.txid, txid);
+        assert_eq!(decoded_result.account, account);
+        assert_eq!(decoded_result.block_hash, request_id);
+
+        let mut evidence_body = account.to_vec();
+        evidence_body.extend_from_slice(&[7; 80]);
+        let evidence = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountEvidence,
+            genesis,
+            txid,
+            request_id,
+            [0; 32],
+            &evidence_body,
+        )
+        .unwrap();
+        let decoded_evidence = BitcoinGossipChunk::decode(&evidence[0]).unwrap();
+        assert_eq!(decoded_evidence.kind, BitcoinGossipKind::AccountEvidence);
+        assert_eq!(decoded_evidence.txid, txid);
+        assert_eq!(decoded_evidence.account, account);
+        assert_eq!(decoded_evidence.block_hash, request_id);
+    }
+
+    #[test]
     fn account_inventory_summary_matches_cpp_big_endian_layout() {
         let summary = BitcoinAccountInventorySummary {
             account: [1; 32],
