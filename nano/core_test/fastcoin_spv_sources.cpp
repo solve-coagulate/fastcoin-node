@@ -925,23 +925,33 @@ TEST (fastcoin_bitcoin_gossip, inventory_exchanges_new_inclusion_for_same_txid_w
 		stale_evidence.inclusion_block_hash = stale_inclusion_hash;
 		receiver->store.fastcoin_bitcoin_evidence.put (transaction, stale_evidence);
 	}
+	// Neither side needs a candidate row to exchange inclusion evidence.
+	for (auto const & node : { provider, receiver })
+	{
+		auto transaction = node->store.tx_begin_read ();
+		EXPECT_FALSE (node->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid));
+	}
 	provider->bootstrap.reset ();
 	receiver->bootstrap.reset ();
 
 	auto const sync_error = system.poll_until_true (10s, [&] {
-		auto transaction = receiver->store.tx_begin_read ();
-		return receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, txid).has_value ();
+		auto receiver_transaction = receiver->store.tx_begin_read ();
+		auto provider_transaction = provider->store.tx_begin_read ();
+		return receiver->store.fastcoin_pending_bitcoin_evidence.get_for_inclusion (receiver_transaction, genesis, txid, inclusion_hash).has_value ()
+		&& provider->store.fastcoin_pending_bitcoin_evidence.get_for_inclusion (provider_transaction, genesis, txid, stale_inclusion_hash).has_value ();
 	});
 	EXPECT_FALSE (sync_error);
 	{
 		auto transaction = receiver->store.tx_begin_read ();
-		auto const pending = receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, txid);
+		auto const pending = receiver->store.fastcoin_pending_bitcoin_evidence.get_for_inclusion (transaction, genesis, txid, inclusion_hash);
 		ASSERT_TRUE (pending);
 		EXPECT_EQ (pending->inclusion_block_hash, inclusion_hash);
 	}
 	{
 		auto transaction = provider->store.tx_begin_read ();
-		EXPECT_FALSE (provider->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid));
+		auto const pending = provider->store.fastcoin_pending_bitcoin_evidence.get_for_inclusion (transaction, genesis, txid, stale_inclusion_hash);
+		ASSERT_TRUE (pending);
+		EXPECT_EQ (pending->inclusion_block_hash, stale_inclusion_hash);
 	}
 }
 
