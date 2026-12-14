@@ -4,12 +4,13 @@ use electrum_client::{
     Batch, Client, ConfigBuilder, ElectrumApi, Error as ElectrumError, GetMerkleRes, Param,
     raw_client::{ElectrumSslStream, RawClient, ToSocketAddrsDomain},
 };
-use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicUsize, Ordering},
-};
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -22,6 +23,10 @@ const MAX_DISCOVERED_HEADER_PROBE: u32 = 2_000;
 const HEADER_CONNECTION_LANES: usize = 4;
 const PROVIDER_COOLDOWN_MAX: Duration = Duration::from_secs(5 * 60);
 const PROVIDER_BAD_DATA_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const MAX_ACCOUNT_HISTORY_TRANSACTIONS: usize = 128;
+const MAX_ACCOUNT_HISTORY_BATCH_SIZE: usize = 16;
+const MAX_ACCOUNT_HISTORY_RAW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ACCOUNT_HISTORY_TRANSACTION_BYTES: usize = 4_000_000;
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum BitcoinProviderError {
@@ -50,8 +55,41 @@ pub struct ProviderHealthSnapshot {
     pub height_latency_ms: Option<f64>,
     pub header_latency_ms: Option<f64>,
     pub evidence_latency_ms: Option<f64>,
+    pub account_history_latency_ms: Option<f64>,
     pub consecutive_failures: u32,
     pub cooldown_remaining_seconds: Option<u64>,
+}
+
+/// One transaction reported by an Electrum history query for an account burn script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinAccountHistoryEntry {
+    pub txid: Txid,
+    /// Electrum reports zero for mempool transactions and positive heights for
+    /// confirmed transactions. Negative heights are retained as unconfirmed.
+    pub height: i32,
+    /// Raw transactions are fetched in a bounded batch. Missing bytes leave the
+    /// txid visible but make the account scan incomplete.
+    pub raw_transaction: Option<Vec<u8>>,
+}
+
+/// Provider account-history results. Each supported burn script has its own
+/// completeness bit because some Electrum servers do not index OP_RETURN.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BitcoinAccountHistory {
+    pub transactions: Vec<BitcoinAccountHistoryEntry>,
+    pub p2wsh_history_complete: bool,
+    pub op_return_history_complete: bool,
+    pub raw_transactions_complete: bool,
+    pub truncated: bool,
+}
+
+impl BitcoinAccountHistory {
+    pub fn is_complete(&self) -> bool {
+        self.p2wsh_history_complete
+            && self.op_return_history_complete
+            && self.raw_transactions_complete
+            && !self.truncated
+    }
 }
 
 /// Supplies candidate Bitcoin evidence. Returned data is never trusted directly.
@@ -71,6 +109,18 @@ pub trait BitcoinEvidenceProvider: Send + Sync {
         txid: Txid,
         account_public_key: [u8; 32],
     ) -> Result<BitcoinEvidence, BitcoinProviderError>;
+
+    /// Find Bitcoin transactions paying to either supported burn script for an
+    /// account. Providers without address-history support return an error.
+    async fn fetch_account_history(
+        &self,
+        _network: BitcoinNetwork,
+        _account_public_key: [u8; 32],
+    ) -> Result<BitcoinAccountHistory, BitcoinProviderError> {
+        Err(BitcoinProviderError::NoData(
+            "provider does not support account history".to_owned(),
+        ))
+    }
 
     /// Return advertised SSL Electrum endpoints for bounded peer discovery.
     async fn discover_peers(
@@ -480,6 +530,164 @@ impl BitcoinEvidenceProvider for ElectrumProvider {
         .await
     }
 
+    async fn fetch_account_history(
+        &self,
+        network: BitcoinNetwork,
+        account_public_key: [u8; 32],
+    ) -> Result<BitcoinAccountHistory, BitcoinProviderError> {
+        self.with_client(network, move |client| {
+            let p2wsh_script = burn_script(0x00, &account_public_key);
+            let op_return_script = burn_script(0x6a, &account_public_key);
+            let mut history = BitcoinAccountHistory::default();
+            let mut transactions = BTreeMap::<Txid, i32>::new();
+
+            for (script, complete) in [
+                (&p2wsh_script, &mut history.p2wsh_history_complete),
+                (&op_return_script, &mut history.op_return_history_complete),
+            ] {
+                match client.script_get_history(script) {
+                    Ok(entries) => {
+                        *complete = true;
+                        for entry in entries {
+                            if !transactions.contains_key(&entry.tx_hash)
+                                && transactions.len() >= MAX_ACCOUNT_HISTORY_TRANSACTIONS
+                            {
+                                history.truncated = true;
+                                continue;
+                            }
+                            transactions
+                                .entry(entry.tx_hash)
+                                .and_modify(|height| *height = (*height).max(entry.height))
+                                .or_insert(entry.height);
+                        }
+                    }
+                    Err(error) => tracing::debug!(
+                        %error,
+                        network = network.name(),
+                        "Electrum account burn-script history lookup failed"
+                    ),
+                }
+            }
+
+            if !history.p2wsh_history_complete && !history.op_return_history_complete {
+                return Err(BitcoinProviderError::Unavailable(
+                    "Electrum could not query either supported burn script".to_owned(),
+                ));
+            }
+
+            let ordered: Vec<_> = transactions.into_iter().collect();
+            if ordered.is_empty() {
+                history.raw_transactions_complete = true;
+                return Ok(history);
+            }
+
+            history.raw_transactions_complete = true;
+            let mut total_raw_bytes = 0usize;
+            let mut stop_fetching = false;
+            for batch_entries in ordered.chunks(MAX_ACCOUNT_HISTORY_BATCH_SIZE) {
+                if stop_fetching {
+                    history.raw_transactions_complete = false;
+                    history.transactions.extend(
+                        batch_entries.iter().map(|(txid, height)| {
+                            BitcoinAccountHistoryEntry {
+                                txid: *txid,
+                                height: *height,
+                                raw_transaction: None,
+                            }
+                        }),
+                    );
+                    continue;
+                }
+                let mut batch = Batch::default();
+                for (txid, _) in batch_entries {
+                    batch.raw(
+                        "blockchain.transaction.get".to_owned(),
+                        vec![Param::String(txid.to_string()), Param::Bool(false)],
+                    );
+                }
+                let responses = match client.batch_call(&batch) {
+                    Ok(mut responses) => {
+                        if responses.len() != batch_entries.len() {
+                            history.raw_transactions_complete = false;
+                            tracing::debug!(
+                                expected = batch_entries.len(),
+                                received = responses.len(),
+                                "Electrum returned the wrong number of transaction results for account history"
+                            );
+                        }
+                        responses.truncate(batch_entries.len());
+                        let mut padded = vec![None; batch_entries.len()];
+                        for (slot, response) in padded.iter_mut().zip(responses) {
+                            *slot = Some(response);
+                        }
+                        padded
+                    }
+                    Err(error) => {
+                        history.raw_transactions_complete = false;
+                        tracing::debug!(%error, "Electrum account history transaction batch failed");
+                        vec![None; batch_entries.len()]
+                    }
+                };
+
+                if responses.iter().all(Option::is_none) {
+                    stop_fetching = true;
+                }
+                for (index, (txid, height)) in batch_entries.iter().enumerate() {
+                    let mut raw_transaction = if !stop_fetching {
+                        responses
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|hex| {
+                                if hex.len() > MAX_ACCOUNT_HISTORY_TRANSACTION_BYTES * 2 {
+                                    None
+                                } else {
+                                    Vec::<u8>::from_hex(hex).ok()
+                                }
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(raw) = &raw_transaction {
+                        if raw.len() > MAX_ACCOUNT_HISTORY_TRANSACTION_BYTES
+                            || total_raw_bytes.saturating_add(raw.len())
+                                > MAX_ACCOUNT_HISTORY_RAW_BYTES
+                        {
+                            raw_transaction = None;
+                            history.raw_transactions_complete = false;
+                            history.truncated = true;
+                            stop_fetching = true;
+                        } else {
+                            total_raw_bytes += raw.len();
+                        }
+                    }
+                    if raw_transaction.is_none() {
+                        history.raw_transactions_complete = false;
+                    }
+                    history.transactions.push(BitcoinAccountHistoryEntry {
+                        txid: *txid,
+                        height: *height,
+                        raw_transaction,
+                    });
+                }
+            }
+            history.transactions.sort_by(|a, b| {
+                let order_height = |height: i32| {
+                    if height <= 0 {
+                        u32::MAX
+                    } else {
+                        height as u32
+                    }
+                };
+                order_height(b.height)
+                    .cmp(&order_height(a.height))
+                    .then_with(|| a.txid.cmp(&b.txid))
+            });
+            Ok(history)
+        })
+        .await
+    }
+
     async fn fetch_evidence(
         &self,
         network: BitcoinNetwork,
@@ -833,12 +1041,14 @@ enum ProviderOperation {
     HeaderProbe,
     HeaderBatch,
     Evidence,
+    AccountHistory,
 }
 #[derive(Default)]
 struct ProviderHealth {
     height_latency_ms: Option<f64>,
     header_latency_ms: Option<f64>,
     evidence_latency_ms: Option<f64>,
+    account_history_latency_ms: Option<f64>,
     failures: u32,
     cooldown_until: Option<Instant>,
     quarantined_until: Option<Instant>,
@@ -858,6 +1068,7 @@ impl ProviderHealth {
                     ProviderOperation::HeaderProbe => None,
                     ProviderOperation::HeaderBatch => Some(&mut self.header_latency_ms),
                     ProviderOperation::Evidence => Some(&mut self.evidence_latency_ms),
+                    ProviderOperation::AccountHistory => Some(&mut self.account_history_latency_ms),
                 };
                 if let Some(latency) = latency {
                     let sample = elapsed.as_secs_f64() * 1000.0;
@@ -893,6 +1104,7 @@ impl ProviderHealth {
             ProviderOperation::HeaderProbe => None,
             ProviderOperation::HeaderBatch => self.header_latency_ms,
             ProviderOperation::Evidence => self.evidence_latency_ms,
+            ProviderOperation::AccountHistory => self.account_history_latency_ms,
         }
     }
 }
@@ -1180,6 +1392,7 @@ impl FailoverBitcoinProvider {
                     height_latency_ms: health.height_latency_ms,
                     header_latency_ms: health.header_latency_ms,
                     evidence_latency_ms: health.evidence_latency_ms,
+                    account_history_latency_ms: health.account_history_latency_ms,
                     consecutive_failures: health.failures,
                     cooldown_remaining_seconds: [health.quarantined_until, health.cooldown_until]
                         .into_iter()
@@ -1299,6 +1512,83 @@ impl BitcoinEvidenceProvider for FailoverBitcoinProvider {
         }
         Err(error.unwrap_or(BitcoinProviderError::NoEndpoints))
     }
+
+    async fn fetch_account_history(
+        &self,
+        network: BitcoinNetwork,
+        account_public_key: [u8; 32],
+    ) -> Result<BitcoinAccountHistory, BitcoinProviderError> {
+        let records = self.ordered(false, ProviderOperation::AccountHistory);
+        if records.is_empty() {
+            return Err(BitcoinProviderError::NoEndpoints);
+        }
+
+        let mut merged = BitcoinAccountHistory::default();
+        let mut transactions = BTreeMap::<Txid, BitcoinAccountHistoryEntry>::new();
+        let mut successful_providers = 0;
+        let mut last_error = None;
+        for record in records {
+            let provider = record.providers[0].clone();
+            match Self::call(
+                record,
+                provider,
+                ProviderOperation::AccountHistory,
+                |provider| async move {
+                    provider
+                        .fetch_account_history(network, account_public_key)
+                        .await
+                },
+            )
+            .await
+            {
+                Ok(history) => {
+                    successful_providers += 1;
+                    merged.p2wsh_history_complete |= history.p2wsh_history_complete;
+                    merged.op_return_history_complete |= history.op_return_history_complete;
+                    merged.truncated |= history.truncated;
+                    for entry in history.transactions {
+                        if let Some(existing) = transactions.get_mut(&entry.txid) {
+                            existing.height = existing.height.max(entry.height);
+                            if existing.raw_transaction.is_none() {
+                                existing.raw_transaction = entry.raw_transaction;
+                            }
+                        } else if transactions.len() < MAX_ACCOUNT_HISTORY_TRANSACTIONS {
+                            transactions.insert(entry.txid, entry);
+                        } else {
+                            merged.truncated = true;
+                        }
+                    }
+                    if merged.p2wsh_history_complete
+                        && merged.op_return_history_complete
+                        && !merged.truncated
+                        && transactions
+                            .values()
+                            .all(|item| item.raw_transaction.is_some())
+                    {
+                        break;
+                    }
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        if successful_providers == 0 {
+            return Err(last_error.unwrap_or(BitcoinProviderError::NoEndpoints));
+        }
+        merged.raw_transactions_complete = transactions
+            .values()
+            .all(|item| item.raw_transaction.is_some());
+        merged.transactions = transactions.into_values().collect();
+        merged.transactions.sort_by(|a, b| {
+            let order_height = |height: i32| {
+                if height <= 0 { u32::MAX } else { height as u32 }
+            };
+            order_height(b.height)
+                .cmp(&order_height(a.height))
+                .then_with(|| a.txid.cmp(&b.txid))
+        });
+        Ok(merged)
+    }
     async fn fetch_header(
         &self,
         network: BitcoinNetwork,
@@ -1376,9 +1666,10 @@ mod electrum_mock_tests {
     use serde_json::{Value, json};
 
     use super::{
-        BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork, BitcoinProviderError,
-        ElectrumProvider, FailoverBitcoinProvider, ProviderHealth, ProviderOperation,
-        ProviderRecord, evict_stale_discovered_providers, is_public_ip, missing_evidence_error,
+        BitcoinAccountHistory, BitcoinAccountHistoryEntry, BitcoinEvidence,
+        BitcoinEvidenceProvider, BitcoinNetwork, BitcoinProviderError, ElectrumProvider,
+        FailoverBitcoinProvider, ProviderHealth, ProviderOperation, ProviderRecord,
+        evict_stale_discovered_providers, is_public_ip, missing_evidence_error,
         parse_discovered_peers, resolve_public_electrum_endpoint, select_new_discovery_candidates,
     };
     use crate::genesis_hash;
@@ -1390,6 +1681,10 @@ mod electrum_mock_tests {
 
     struct TipProvider {
         height: Result<u32, BitcoinProviderError>,
+    }
+
+    struct AccountHistoryProvider {
+        history: BitcoinAccountHistory,
     }
 
     #[async_trait]
@@ -1417,6 +1712,39 @@ mod electrum_mock_tests {
         ) -> Result<Vec<[u8; 80]>, BitcoinProviderError> {
             Err(BitcoinProviderError::Unavailable(
                 "unused in tip test".to_owned(),
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl BitcoinEvidenceProvider for AccountHistoryProvider {
+        async fn fetch_evidence(
+            &self,
+            _network: BitcoinNetwork,
+            _txid: bitcoin::Txid,
+            _account_public_key: [u8; 32],
+        ) -> Result<BitcoinEvidence, BitcoinProviderError> {
+            Err(BitcoinProviderError::Unavailable(
+                "unused in account history test".to_owned(),
+            ))
+        }
+
+        async fn fetch_account_history(
+            &self,
+            _network: BitcoinNetwork,
+            _account_public_key: [u8; 32],
+        ) -> Result<BitcoinAccountHistory, BitcoinProviderError> {
+            Ok(self.history.clone())
+        }
+
+        async fn fetch_headers(
+            &self,
+            _network: BitcoinNetwork,
+            _start_height: u32,
+            _count: u32,
+        ) -> Result<Vec<[u8; 80]>, BitcoinProviderError> {
+            Err(BitcoinProviderError::Unavailable(
+                "unused in account history test".to_owned(),
             ))
         }
     }
@@ -1536,6 +1864,39 @@ mod electrum_mock_tests {
             runtime.block_on(failover.best_height(BitcoinNetwork::Regtest)),
             Ok(100)
         );
+    }
+
+    #[test]
+    fn account_history_reports_partial_script_coverage() {
+        let txid = Txid::from_byte_array([9; 32]);
+        let provider: Arc<dyn BitcoinEvidenceProvider> = Arc::new(AccountHistoryProvider {
+            history: BitcoinAccountHistory {
+                transactions: vec![BitcoinAccountHistoryEntry {
+                    txid,
+                    height: 0,
+                    raw_transaction: Some(vec![1, 2, 3]),
+                }],
+                p2wsh_history_complete: true,
+                op_return_history_complete: false,
+                raw_transactions_complete: true,
+                truncated: false,
+            },
+        });
+        let failover = FailoverBitcoinProvider::new(vec![provider]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let history = runtime
+            .block_on(failover.fetch_account_history(BitcoinNetwork::Regtest, [7; 32]))
+            .unwrap();
+
+        assert!(history.p2wsh_history_complete);
+        assert!(!history.op_return_history_complete);
+        assert!(!history.is_complete());
+        assert_eq!(history.transactions.len(), 1);
+        assert_eq!(history.transactions[0].txid, txid);
+        assert_eq!(history.transactions[0].raw_transaction, Some(vec![1, 2, 3]));
     }
 
     #[test]

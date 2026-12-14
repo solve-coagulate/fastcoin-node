@@ -641,6 +641,13 @@ impl NanoRpcClient {
         self.request(&RpcCommand::Receive(args)).await
     }
 
+    pub async fn fastcoin_deposits(
+        &self,
+        args: FastcoinDepositsArgs,
+    ) -> Result<FastcoinDepositsResponse> {
+        self.request(&RpcCommand::fastcoin_deposits(args)).await
+    }
+
     pub async fn send(&self, args: SendArgs) -> Result<BlockDto> {
         self.request(&RpcCommand::send(args)).await
     }

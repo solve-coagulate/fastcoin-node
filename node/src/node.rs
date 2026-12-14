@@ -10,11 +10,11 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::hashes::Hash;
+use bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
 use bounded_vec_deque::BoundedVecDeque;
 use fastcoin_bitcoin_spv::{
-    BitcoinSpvConfig, BitcoinSpvVerifier, ClaimStatus, decode_candidate, genesis_hash,
-    txid_from_link_bytes,
+    BitcoinSpvConfig, BitcoinSpvVerifier, ClaimOutput, ClaimStatus, decode_candidate,
+    encode_candidate, genesis_hash, txid_from_link_bytes, verify_claim_outputs,
 };
 use num_format::{Locale, ToFormattedString};
 use tracing::{error, info, warn};
@@ -36,7 +36,7 @@ use rsnano_nullable_lmdb::{
     EnvironmentFlags, EnvironmentOptions, LmdbEnvironment, LmdbEnvironmentFactory,
 };
 use rsnano_output_tracker::OutputListenerMt;
-use rsnano_store_lmdb::BitcoinEvidenceKey;
+use rsnano_store_lmdb::{BitcoinEvidenceKey, BitcoinOutpointKey};
 use rsnano_types::{
     Account, Amount, Block, BlockHash, NetworkType, NodeId, Peer, PrivateKey, QualifiedRoot, Root,
     SavedBlock, Vote, VoteError, WorkNonce, WorkRequest, currency_constants::CURRENCY_NAME,
@@ -106,6 +106,8 @@ use crate::{
     },
     work::WorkFactory,
 };
+
+const MAX_DEPOSIT_EVIDENCE_FETCHES_PER_LOOKUP: usize = 16;
 
 #[allow(dead_code)]
 pub struct Node {
@@ -184,6 +186,46 @@ pub(crate) struct NodeArgs {
     pub flags: NodeFlags,
     pub callbacks: NodeCallbacks,
     pub event_sender: Option<SyncSender<NodeEvent>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinDepositLookup {
+    pub providers_configured: bool,
+    pub p2wsh_history_complete: bool,
+    pub op_return_history_complete: bool,
+    pub transaction_data_complete: bool,
+    pub truncated: bool,
+    pub bitcoin_tip_height: Option<u32>,
+    pub required_confirmations: Option<u32>,
+    pub deposits: Vec<BitcoinDeposit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinDeposit {
+    pub txid: bitcoin::Txid,
+    pub height: Option<u32>,
+    pub confirmations: Option<u32>,
+    pub status: BitcoinDepositStatus,
+    pub claimable: bool,
+    pub outputs: Vec<BitcoinDepositOutput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BitcoinDepositStatus {
+    Unconfirmed,
+    EvidenceUnavailable,
+    HeadersNotSynced,
+    Immature,
+    Verified,
+    InvalidEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinDepositOutput {
+    pub vout: u32,
+    pub satoshis: u64,
+    pub fastcoin_raw: u128,
+    pub claimed_by: Option<BlockHash>,
 }
 
 impl NodeArgs {
@@ -274,6 +316,220 @@ impl Node {
         }
         self.wallets
             .receive_verified_claim(wallet_id, account, verified_claim, work)
+    }
+
+    /// Discover Bitcoin burn transactions for an account through this node's
+    /// configured SPV providers. Provider history and transaction bytes are
+    /// untrusted; only evidence accepted by this node's verifier is reported as
+    /// verified, mature, or claimable.
+    pub fn discover_bitcoin_deposits(
+        &self,
+        account: Account,
+    ) -> anyhow::Result<BitcoinDepositLookup> {
+        anyhow::ensure!(
+            self.network_params.network.current_network.is_fastcoin(),
+            "Bitcoin deposits are only available on Fastcoin networks"
+        );
+
+        let Some(verifier) = self.bitcoin_spv.as_ref() else {
+            return Ok(BitcoinDepositLookup {
+                providers_configured: false,
+                p2wsh_history_complete: false,
+                op_return_history_complete: false,
+                transaction_data_complete: false,
+                truncated: false,
+                bitcoin_tip_height: None,
+                required_confirmations: None,
+                deposits: Vec::new(),
+            });
+        };
+
+        let config = self.bitcoin_spv_config.as_ref();
+        let providers_configured =
+            config.is_some_and(|config| !config.provider_endpoints.is_empty());
+        let mut lookup = BitcoinDepositLookup {
+            providers_configured,
+            p2wsh_history_complete: false,
+            op_return_history_complete: false,
+            transaction_data_complete: false,
+            truncated: false,
+            bitcoin_tip_height: Some(verifier.tip_height()),
+            required_confirmations: Some(verifier.config().minimum_confirmations),
+            deposits: Vec::new(),
+        };
+
+        let Some(provider_sync) = self.bitcoin_provider_sync.as_ref() else {
+            return Ok(lookup);
+        };
+        let history = match provider_sync.fetch_account_history(*account.as_bytes()) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::debug!(%error, %account, "Bitcoin account deposit discovery failed");
+                return Ok(lookup);
+            }
+        };
+        lookup.p2wsh_history_complete = history.p2wsh_history_complete;
+        lookup.op_return_history_complete = history.op_return_history_complete;
+        lookup.transaction_data_complete = history.raw_transactions_complete;
+        lookup.truncated = history.truncated;
+
+        let bitcoin_genesis = genesis_hash(verifier.config().network).to_byte_array();
+        let read_txn = self.ledger.store.begin_read();
+        let mut evidence_fetches = 0;
+        for candidate in history.transactions {
+            let Some(raw_transaction) = candidate.raw_transaction else {
+                continue;
+            };
+            if raw_transaction.len() > 4_000_000 {
+                lookup.transaction_data_complete = false;
+                continue;
+            }
+            let transaction: Transaction = match deserialize::<Transaction>(&raw_transaction) {
+                Ok(transaction) if transaction.compute_txid() == candidate.txid => transaction,
+                _ => {
+                    lookup.transaction_data_complete = false;
+                    continue;
+                }
+            };
+            let mut candidate_outputs = match verify_claim_outputs(
+                &transaction,
+                account.as_bytes(),
+                genesis_hash(verifier.config().network),
+                candidate.txid,
+            ) {
+                Ok(outputs) => outputs,
+                // Electrum script history also reports transactions that spend
+                // from a script without paying back into the burn script.
+                Err(_) => continue,
+            };
+
+            let mut height = u32::try_from(candidate.height)
+                .ok()
+                .filter(|height| *height > 0);
+            let mut confirmations = None;
+            let mut status = if height.is_none() {
+                BitcoinDepositStatus::Unconfirmed
+            } else {
+                BitcoinDepositStatus::EvidenceUnavailable
+            };
+
+            if height.is_some() {
+                let evidence_key = BitcoinEvidenceKey {
+                    bitcoin_genesis_hash: bitcoin_genesis,
+                    transaction_id: candidate.txid.to_byte_array(),
+                };
+                let cached_payload = self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .get_evidence(&read_txn, evidence_key)?;
+                let cached_evidence = cached_payload
+                    .as_deref()
+                    .and_then(|payload| decode_candidate(payload).ok())
+                    .filter(|evidence| {
+                        evidence.network == verifier.config().network
+                            && evidence.transaction.claimed_txid == candidate.txid
+                            && !matches!(
+                                verifier.verify_claim(evidence, account.as_bytes()),
+                                ClaimStatus::Invalid(_)
+                            )
+                    });
+                let evidence = match cached_evidence {
+                    Some(evidence) => Some(evidence),
+                    None if evidence_fetches < MAX_DEPOSIT_EVIDENCE_FETCHES_PER_LOOKUP => {
+                        evidence_fetches += 1;
+                        provider_sync
+                            .fetch_evidence(candidate.txid, *account.as_bytes())
+                            .ok()
+                    }
+                    None => None,
+                };
+
+                if let Some(evidence) = evidence {
+                    if evidence.network != verifier.config().network
+                        || evidence.transaction.claimed_txid != candidate.txid
+                    {
+                        status = BitcoinDepositStatus::InvalidEvidence;
+                    } else {
+                        height = Some(evidence.merkle_proof.block_height);
+                        if let Ok(payload) = encode_candidate(&evidence) {
+                            let mut write_txn = self.ledger.store.begin_write();
+                            self.ledger.store.bitcoin_spv.put_evidence(
+                                &mut write_txn,
+                                evidence_key,
+                                &payload,
+                            )?;
+                            write_txn.commit();
+                        }
+                        match verifier.verify_claim(&evidence, account.as_bytes()) {
+                            ClaimStatus::Valid { outputs } => {
+                                candidate_outputs = outputs;
+                                confirmations = Some(
+                                    verifier
+                                        .tip_height()
+                                        .saturating_sub(evidence.merkle_proof.block_height)
+                                        .saturating_add(1),
+                                );
+                                status = BitcoinDepositStatus::Verified;
+                            }
+                            ClaimStatus::Immature {
+                                outputs,
+                                confirmations: seen,
+                                ..
+                            } => {
+                                candidate_outputs = outputs;
+                                confirmations = Some(seen);
+                                status = BitcoinDepositStatus::Immature;
+                            }
+                            ClaimStatus::NotSynced => {
+                                status = BitcoinDepositStatus::HeadersNotSynced;
+                            }
+                            ClaimStatus::Invalid(_) => {
+                                status = BitcoinDepositStatus::InvalidEvidence;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let outputs: Vec<_> = candidate_outputs
+                .into_iter()
+                .map(|output: ClaimOutput| {
+                    let outpoint = BitcoinOutpointKey {
+                        bitcoin_genesis_hash: bitcoin_genesis,
+                        transaction_id: output.outpoint.txid.to_byte_array(),
+                        output_index: output.outpoint.vout,
+                    };
+                    let claimed_by = self
+                        .ledger
+                        .store
+                        .bitcoin_spv
+                        .get_claim_for_outpoint(&read_txn, outpoint)?
+                        .map(BlockHash::from_bytes);
+                    anyhow::Ok(BitcoinDepositOutput {
+                        vout: output.outpoint.vout,
+                        satoshis: output.satoshis,
+                        fastcoin_raw: output.raw_amount,
+                        claimed_by,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let claimable = status == BitcoinDepositStatus::Verified
+                && !outputs.is_empty()
+                && outputs.iter().all(|output| output.claimed_by.is_none());
+            lookup.deposits.push(BitcoinDeposit {
+                txid: candidate.txid,
+                height,
+                confirmations,
+                status,
+                claimable,
+                outputs,
+            });
+        }
+        lookup
+            .deposits
+            .sort_by(|a, b| b.height.cmp(&a.height).then_with(|| a.txid.cmp(&b.txid)));
+        Ok(lookup)
     }
 
     pub fn new_null() -> Self {

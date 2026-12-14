@@ -333,11 +333,14 @@ impl EventHandler<ChannelEvent> for Telemetry {
 
 build_info::build_info!(fn build_info);
 
-#[cfg(not(feature = "banano"))]
+#[cfg(all(not(feature = "banano"), not(feature = "fastcoin")))]
 const NODE_NAME: &str = "RsNano";
 
 #[cfg(feature = "banano")]
 const NODE_NAME: &str = "RsBan";
+
+#[cfg(feature = "fastcoin")]
+const NODE_NAME: &str = "rsfast";
 
 pub fn rsnano_version_string() -> String {
     let version = &build_info().crate_info.version;

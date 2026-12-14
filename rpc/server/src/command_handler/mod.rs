@@ -1,3 +1,4 @@
+mod fastcoin_deposits;
 mod ledger;
 mod node;
 mod utils;
@@ -42,6 +43,7 @@ impl RpcCommandHandler {
     fn call_handler(&self, command: RpcCommand) -> anyhow::Result<serde_json::Value> {
         self.check_control_enabled(&command)?;
         let response = match command {
+            RpcCommand::FastcoinDeposits(args) => to_value(self.fastcoin_deposits(args)?),
             RpcCommand::AccountBalance(args) => to_value(self.account_balance(args)),
             RpcCommand::AccountBlockCount(args) => to_value(self.account_block_count(args)?),
             RpcCommand::AccountCreate(args) => to_value(self.account_create(args)?),
@@ -199,6 +201,7 @@ fn requires_control(command: &RpcCommand) -> bool {
         | RpcCommand::BlockCreate(_)
         | RpcCommand::BootstrapLazy(_)
         | RpcCommand::DatabaseTxnTracker(_)
+        | RpcCommand::FastcoinDeposits(_)
         | RpcCommand::Keepalive(_)
         | RpcCommand::Ledger(_)
         | RpcCommand::NodeId

@@ -27,7 +27,7 @@ banano = [
 	"rsnano_node/banano",
 	"rsnano_daemon/banano",
 ]
-fastcoin = ["rsnano_types/fastcoin", "dep:fastcoin_bitcoin_spv"]
+fastcoin = ["rsnano_types/fastcoin", "rsnano_node/fastcoin", "dep:fastcoin_bitcoin_spv"]
 
 [dependencies]
 rsnano_types = { path = "../types" }

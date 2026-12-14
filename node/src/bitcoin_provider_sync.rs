@@ -8,9 +8,10 @@ use crate::block_processing::UncheckedBlockReenqueuer;
 use crate::bootstrap::bootstrapper::Bootstrapper;
 use bitcoin::{Txid, hashes::Hash};
 use fastcoin_bitcoin_spv::{
-    BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork, BitcoinSpvConfig, BitcoinSpvVerifier,
-    FailoverBitcoinProvider, HeaderAcceptance, HeaderChainError, ProviderHeaderBatch,
-    encode_candidate, genesis_hash, link_bytes_from_txid,
+    BitcoinAccountHistory, BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork,
+    BitcoinProviderError, BitcoinSpvConfig, BitcoinSpvVerifier, FailoverBitcoinProvider,
+    HeaderAcceptance, HeaderChainError, ProviderHeaderBatch, encode_candidate, genesis_hash,
+    link_bytes_from_txid,
 };
 use rsnano_ledger::Ledger;
 use rsnano_store_lmdb::BitcoinActiveTip;
@@ -239,6 +240,50 @@ impl BitcoinProviderSync {
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();
         }
+    }
+
+    /// Search configured Electrum providers for transactions paying to either
+    /// burn script for an account. This runs from an RPC blocking worker, so it
+    /// can wait on the node's async provider pool without blocking a Tokio I/O
+    /// thread.
+    pub(crate) fn fetch_account_history(
+        &self,
+        account_public_key: [u8; 32],
+    ) -> Result<BitcoinAccountHistory, BitcoinProviderError> {
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?
+            .clone()
+            .ok_or_else(|| {
+                BitcoinProviderError::Unavailable("Bitcoin provider sync is not running".to_owned())
+            })?;
+        runtime.block_on(
+            self.provider
+                .fetch_account_history(self.network, account_public_key),
+        )
+    }
+
+    /// Fetch locally untrusted evidence for one discovered transaction. The
+    /// caller must verify it against the local header chain before reporting it
+    /// as mature or claimable.
+    pub(crate) fn fetch_evidence(
+        &self,
+        txid: Txid,
+        account_public_key: [u8; 32],
+    ) -> Result<BitcoinEvidence, BitcoinProviderError> {
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?
+            .clone()
+            .ok_or_else(|| {
+                BitcoinProviderError::Unavailable("Bitcoin provider sync is not running".to_owned())
+            })?;
+        runtime.block_on(
+            self.provider
+                .fetch_evidence(self.network, txid, account_public_key),
+        )
     }
 
     /// Fetch a candidate transaction and proof using the optional direct SPV

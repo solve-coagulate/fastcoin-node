@@ -6,6 +6,7 @@ edition = "2024"
 
 [features]
 output_tracking = []
+fastcoin = ["rsnano_types/fastcoin"]
 banano = [
 	"rsnano_types/banano",
 	"rsnano_store_lmdb/banano",

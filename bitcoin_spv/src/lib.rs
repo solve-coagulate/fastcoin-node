@@ -37,7 +37,8 @@ pub use header_chain::{
     HeaderChainError, genesis_hash,
 };
 pub use provider::{
-    BitcoinEvidenceProvider, BitcoinProviderError, ElectrumProvider, FailoverBitcoinProvider,
-    ProviderHeaderBatch, ProviderHealthSnapshot,
+    BitcoinAccountHistory, BitcoinAccountHistoryEntry, BitcoinEvidenceProvider,
+    BitcoinProviderError, ElectrumProvider, FailoverBitcoinProvider, ProviderHeaderBatch,
+    ProviderHealthSnapshot,
 };
 pub use verifier::{BitcoinSpvVerifier, BitcoinSpvVerifierError, StagedBitcoinHeader};
