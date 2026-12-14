@@ -44,11 +44,11 @@ namespace fastcoin
 		bool mature{};
 		uint32_t claimed_output_count{};
 		uint64_t unclaimed_satoshis{};
-	uint32_t provider_height{};
-	uint32_t provider_transaction_position{};
-	uint64_t provider_history_order{};
-	uint64_t first_seen{};
-	std::vector<uint8_t> raw_transaction;
+		uint32_t provider_height{};
+		uint32_t provider_transaction_position{};
+		uint64_t provider_history_order{};
+		uint64_t first_seen{};
+		std::vector<uint8_t> raw_transaction;
 	};
 
 	struct wallet_deposit_page

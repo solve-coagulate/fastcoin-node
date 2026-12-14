@@ -8,8 +8,8 @@
 #include <nano/lib/utility.hpp>
 #include <nano/lib/walletconfig.hpp>
 #include <nano/lib/work_version.hpp>
-#include <nano/node/cementing_set.hpp>
 #include <nano/node/bootstrap/bootstrap_service.hpp>
+#include <nano/node/cementing_set.hpp>
 #include <nano/node/election.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>

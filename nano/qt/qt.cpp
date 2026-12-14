@@ -216,10 +216,10 @@ private:
 																					: QStringLiteral ("0 confirmations");
 			auto const txid = QString::fromStdString (deposit.txid.to_string ());
 			auto const text = QStringLiteral ("%1 sats · %2 unclaimed · %3 output(s) · %4 · %5…")
-											   .arg (static_cast<qulonglong> (deposit.satoshis))
-											   .arg (static_cast<qulonglong> (deposit.unclaimed_satoshis))
-											   .arg (deposit.output_count)
-												   .arg (state, txid.left (16));
+							  .arg (static_cast<qulonglong> (deposit.satoshis))
+							  .arg (static_cast<qulonglong> (deposit.unclaimed_satoshis))
+							  .arg (deposit.output_count)
+							  .arg (state, txid.left (16));
 			if (i >= static_cast<std::size_t> (outputs.count ()))
 				new QListWidgetItem (text, &outputs);
 			else if (auto * item = outputs.item (static_cast<int> (i)); item->text () != text)
@@ -246,7 +246,7 @@ private:
 		if (!page.providers_available && rows.empty ())
 		{
 			if (auto owner = wallet.lock (); owner && owner->node.config.fastcoin_bitcoin_enabled
-			&& owner->node.config.fastcoin_bitcoin_p2p_enabled && owner->node.config.fastcoin_bitcoin_account_discovery_enabled)
+				&& owner->node.config.fastcoin_bitcoin_p2p_enabled && owner->node.config.fastcoin_bitcoin_account_discovery_enabled)
 			{
 				auto const now = std::chrono::steady_clock::now ();
 				bool const cooldown_elapsed = last_discovery_attempt == std::chrono::steady_clock::time_point{}

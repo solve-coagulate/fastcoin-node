@@ -1623,23 +1623,23 @@ bool persist_candidates, bool include_raw_transactions)
 				raw = candidate->raw_transaction;
 		}
 		if (query_spv)
-		for (auto const & server : config.fastcoin_bitcoin_spv_servers)
-		{
-			if (stop_requested.load ())
-				break;
-			if (raw)
-				break;
-			try
+			for (auto const & server : config.fastcoin_bitcoin_spv_servers)
 			{
-				auto const response = electrum_call (server, "blockchain.transaction.get", "[\"" + txid.to_string () + "\"]", config.fastcoin_bitcoin_spv_timeout_ms);
-				raw = decode_hex_bytes (electrum_string (response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
+				if (stop_requested.load ())
+					break;
 				if (raw)
 					break;
+				try
+				{
+					auto const response = electrum_call (server, "blockchain.transaction.get", "[\"" + txid.to_string () + "\"]", config.fastcoin_bitcoin_spv_timeout_ms);
+					raw = decode_hex_bytes (electrum_string (response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
+					if (raw)
+						break;
+				}
+				catch (std::exception const &)
+				{
+				}
 			}
-			catch (std::exception const &)
-			{
-			}
-		}
 		if (!raw)
 			continue;
 		nano::bitcoin::hash_bytes parsed_txid{};
