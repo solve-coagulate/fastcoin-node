@@ -2,8 +2,8 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddrV6,
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,6 +33,7 @@ use rsnano_network::{Channel, ChannelId, Network, TrafficType};
 use rsnano_store_lmdb::{BitcoinCandidate, BitcoinCandidateKey, BitcoinEvidenceKey};
 use rsnano_types::{Account, Block, BlockBase, BlockHash, PendingKey, VoteDelivery};
 use rsnano_utils::stats::{DetailType, Direction, StatType, Stats};
+use rsnano_utils::thread_pool::ThreadPool;
 use rsnano_work::WorkThresholds;
 
 #[cfg(feature = "ledger_snapshots")]
@@ -48,6 +49,8 @@ use crate::{
     transport::MessageSender,
     wallets::WalletRepresentatives,
 };
+
+static BITCOIN_ACCOUNT_SEARCH_WORKERS: OnceLock<ThreadPool> = OnceLock::new();
 use rsnano_ledger::{AnySet, BlockSource, Ledger, LedgerSet};
 
 /// Process messages that were received from other nodes in the network
@@ -80,6 +83,12 @@ pub struct NetworkMessageProcessor {
     bitcoin_account_discovery_routes:
         Mutex<HashMap<([u8; 32], [u8; 32]), BitcoinAccountDiscoveryRoute>>,
     bitcoin_account_discovery_cooldowns: Mutex<HashMap<[u8; 32], Instant>>,
+    pending_bitcoin_account_announcements:
+        Mutex<HashMap<([u8; 32], [u8; 32]), PendingBitcoinAccountAnnouncement>>,
+    bitcoin_account_announcement_flushes: Mutex<HashMap<ChannelId, Instant>>,
+    pending_bitcoin_watch_proofs: Mutex<HashMap<([u8; 32], [u8; 32], [u8; 32]), (Instant, u32)>>,
+    active_bitcoin_account_searches: AtomicUsize,
+    announced_bitcoin_watch_proofs: Mutex<HashMap<([u8; 32], [u8; 32], [u8; 32]), Instant>>,
     bitcoin_inventory_announced_peers: Mutex<HashMap<ChannelId, Instant>>,
     received_bitcoin_inventory_requests: Mutex<HashMap<(ChannelId, [u8; 32]), Instant>>,
     seen_bitcoin_spend_alerts: Mutex<HashMap<[u8; 32], Instant>>,
@@ -113,6 +122,23 @@ struct BitcoinAccountDiscoveryRoute {
     expires: Instant,
     results: HashSet<[u8; 32]>,
     proofs: HashSet<([u8; 32], [u8; 32])>,
+    pending_proofs: HashMap<([u8; 32], [u8; 32]), u32>,
+}
+
+struct PendingBitcoinAccountAnnouncement {
+    announcement: Vec<u8>,
+    expires: Instant,
+    sent_peers: HashSet<ChannelId>,
+}
+
+struct BitcoinAccountSearchGuard(Arc<NetworkMessageProcessor>);
+
+impl Drop for BitcoinAccountSearchGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_bitcoin_account_searches
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +204,8 @@ impl NetworkMessageProcessor {
     const MAX_GOSSIP_TRANSFERS: usize = 256;
     const MAX_GOSSIP_TRANSFER_BYTES: usize = 32 * 1024 * 1024;
     const MAX_ACCOUNT_DISCOVERY_ITEMS_PER_ROUTE: usize = 256;
+    const MAX_CONCURRENT_ACCOUNT_SEARCHES: usize = 8;
+    const MAX_PENDING_WATCH_PROOFS: usize = 10_000;
     const GOSSIP_TRANSFER_RETENTION: Duration = Duration::from_secs(60);
 
     /// Request candidate evidence from configured providers and capable peers.
@@ -567,19 +595,37 @@ impl NetworkMessageProcessor {
         );
     }
 
-    fn process_bitcoin_gossip_ack(&self, response: AscPullAck, channel: &Arc<Channel>) -> bool {
+    fn process_bitcoin_gossip_ack(
+        self: &Arc<Self>,
+        response: AscPullAck,
+        channel: &Arc<Channel>,
+    ) -> bool {
         let AscPullAckType::BitcoinGossip(payload) = response.pull_type else {
             return false;
         };
-        if channel.remote_capabilities() & CAPABILITY_BITCOIN_ACCOUNT_INVENTORY == 0
-            || !payload.blocks.is_empty()
-        {
+        if !payload.blocks.is_empty() {
             return true;
         }
         for record in payload.evidence_records {
             let Ok(chunk) = BitcoinGossipChunk::decode(&record) else {
                 continue;
             };
+            let required_capability = match chunk.kind {
+                BitcoinGossipKind::Candidate
+                | BitcoinGossipKind::Proof
+                | BitcoinGossipKind::SpendAlert => CAPABILITY_BITCOIN_CANDIDATE_GOSSIP,
+                BitcoinGossipKind::AccountAnnouncement
+                | BitcoinGossipKind::AccountResult
+                | BitcoinGossipKind::AccountEvidence => CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY,
+                BitcoinGossipKind::AccountInventory
+                | BitcoinGossipKind::AccountInventoryRequest
+                | BitcoinGossipKind::AccountInventoryCandidate
+                | BitcoinGossipKind::AccountInventoryRaw
+                | BitcoinGossipKind::AccountInventoryProof => CAPABILITY_BITCOIN_ACCOUNT_INVENTORY,
+            };
+            if channel.remote_capabilities() & required_capability == 0 {
+                continue;
+            }
             let Some(body) = self.add_bitcoin_gossip_chunk(channel.channel_id(), chunk.clone())
             else {
                 continue;
@@ -672,7 +718,7 @@ impl NetworkMessageProcessor {
     }
 
     fn process_bitcoin_gossip_body(
-        &self,
+        self: &Arc<Self>,
         channel: &Arc<Channel>,
         chunk: BitcoinGossipChunk,
         body: &[u8],
@@ -830,7 +876,10 @@ impl NetworkMessageProcessor {
                     {
                         return;
                     }
-                    if self.persist_bitcoin_evidence_candidate(&evidence).is_ok() {
+                    if self
+                        .persist_bitcoin_evidence_candidate(&evidence, Some(account))
+                        .is_ok()
+                    {
                         self.put_bitcoin_candidate(
                             bitcoin_genesis,
                             account,
@@ -912,7 +961,7 @@ impl NetworkMessageProcessor {
         }
     }
 
-    pub(crate) fn announce_bitcoin_account(&self, announcement: &Block) -> bool {
+    pub(crate) fn announce_bitcoin_account(self: &Arc<Self>, announcement: &Block) -> bool {
         let Some(verifier) = &self.bitcoin_spv else {
             return false;
         };
@@ -932,6 +981,19 @@ impl NetworkMessageProcessor {
             return false;
         }
 
+        let now = Instant::now();
+        {
+            let mut cooldowns = self.bitcoin_account_discovery_cooldowns.lock().unwrap();
+            cooldowns.retain(|_, expiry| *expiry > now);
+            if cooldowns.contains_key(&account_bytes) {
+                return true;
+            }
+            if cooldowns.len() >= 10_000 {
+                cooldowns.clear();
+            }
+            cooldowns.insert(account_bytes, now + Duration::from_secs(30));
+        }
+
         let channels = self
             .network
             .read()
@@ -943,26 +1005,33 @@ impl NetworkMessageProcessor {
             })
             .collect::<Vec<_>>();
         let targets = channels;
-        if targets.is_empty() {
-            return false;
-        }
-
         let mut request_id = [0; 32];
         rand::rng().fill(&mut request_id);
         if request_id == [0; 32] {
             request_id[0] = 1;
         }
-        let peers = targets.iter().map(|channel| channel.channel_id()).collect();
         self.remember_bitcoin_discovery_route(
             account_bytes,
             request_id,
             announcement_bytes.clone(),
             None,
-            peers,
+            HashSet::new(),
         );
+        if !targets.is_empty()
+            && let Some(route) = self
+                .bitcoin_account_discovery_routes
+                .lock()
+                .unwrap()
+                .get_mut(&(account_bytes, request_id))
+        {
+            route
+                .peers
+                .extend(targets.iter().map(|channel| channel.channel_id()));
+        }
         let genesis = genesis_hash(verifier.config().network).to_byte_array();
+        let mut sent_peers = HashSet::new();
         for channel in &targets {
-            self.send_bitcoin_gossip_record(
+            if self.send_bitcoin_gossip_record(
                 channel,
                 BitcoinGossipKind::AccountAnnouncement,
                 genesis,
@@ -970,19 +1039,153 @@ impl NetworkMessageProcessor {
                 request_id,
                 [0; 32],
                 &announcement_bytes,
+            ) {
+                sent_peers.insert(channel.channel_id());
+            } else if let Some(route) = self
+                .bitcoin_account_discovery_routes
+                .lock()
+                .unwrap()
+                .get_mut(&(account_bytes, request_id))
+            {
+                route.peers.remove(&channel.channel_id());
+            }
+        }
+        if targets.is_empty() || sent_peers.len() != targets.len() {
+            let now = Instant::now();
+            let mut pending = self.pending_bitcoin_account_announcements.lock().unwrap();
+            pending.retain(|_, item| item.expires > now);
+            if pending.len() >= 1_000
+                && let Some(oldest) = pending
+                    .iter()
+                    .min_by_key(|(_, item)| item.expires)
+                    .map(|(key, _)| *key)
+            {
+                pending.remove(&oldest);
+            }
+            pending.insert(
+                (account_bytes, request_id),
+                PendingBitcoinAccountAnnouncement {
+                    announcement: announcement_bytes.clone(),
+                    expires: now + Duration::from_secs(120),
+                    sent_peers,
+                },
             );
         }
 
         // A locally configured provider can search immediately while the
         // announcement also asks capable peers to search or relay it.
         if self.bitcoin_provider_sync.is_some() {
-            self.search_bitcoin_account(account_bytes, request_id, &announcement_bytes, None);
+            self.schedule_bitcoin_account_search(
+                account_bytes,
+                request_id,
+                announcement_bytes,
+                None,
+            );
         }
         true
     }
 
+    fn announce_pending_bitcoin_accounts_to_peer(&self, channel: &Arc<Channel>) {
+        if channel.remote_capabilities() & CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY == 0 {
+            return;
+        }
+        let Some(verifier) = &self.bitcoin_spv else {
+            return;
+        };
+        let now = Instant::now();
+        {
+            let mut flushes = self.bitcoin_account_announcement_flushes.lock().unwrap();
+            flushes
+                .retain(|_, last| now.saturating_duration_since(*last) < Duration::from_secs(60));
+            if flushes
+                .get(&channel.channel_id())
+                .is_some_and(|last| now.saturating_duration_since(*last) < Duration::from_secs(5))
+            {
+                return;
+            }
+            if flushes.len() >= 4096 {
+                if let Some(oldest) = flushes
+                    .iter()
+                    .min_by_key(|(_, last)| **last)
+                    .map(|(peer, _)| *peer)
+                {
+                    flushes.remove(&oldest);
+                }
+            }
+            flushes.insert(channel.channel_id(), now);
+        }
+        let pending = {
+            let mut pending = self.pending_bitcoin_account_announcements.lock().unwrap();
+            pending.retain(|_, item| item.expires > now);
+            pending
+                .iter()
+                .filter_map(|((account, request_id), item)| {
+                    (!item.sent_peers.contains(&channel.channel_id()))
+                        .then(|| (*account, *request_id, item.announcement.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let bitcoin_genesis = genesis_hash(verifier.config().network).to_byte_array();
+        for (account, request_id, announcement) in pending {
+            let sent = {
+                let mut routes = self.bitcoin_account_discovery_routes.lock().unwrap();
+                routes.retain(|_, route| route.expires > now);
+                if !routes.contains_key(&(account, request_id)) {
+                    if routes.len() >= 1_000 {
+                        if let Some(oldest) = routes
+                            .iter()
+                            .min_by_key(|(_, route)| route.expires)
+                            .map(|(key, _)| *key)
+                        {
+                            routes.remove(&oldest);
+                        }
+                    }
+                    routes.insert(
+                        (account, request_id),
+                        BitcoinAccountDiscoveryRoute {
+                            announcement: announcement.clone(),
+                            upstream: None,
+                            peers: HashSet::new(),
+                            expires: now + Duration::from_secs(120),
+                            results: HashSet::new(),
+                            proofs: HashSet::new(),
+                            pending_proofs: HashMap::new(),
+                        },
+                    );
+                }
+                let route = routes.get_mut(&(account, request_id)).unwrap();
+                route.announcement.clone_from(&announcement);
+                route.expires = now + Duration::from_secs(120);
+                route.peers.insert(channel.channel_id());
+                let sent = self.send_bitcoin_gossip_record(
+                    channel,
+                    BitcoinGossipKind::AccountAnnouncement,
+                    bitcoin_genesis,
+                    account,
+                    request_id,
+                    [0; 32],
+                    &announcement,
+                );
+                if !sent {
+                    route.peers.remove(&channel.channel_id());
+                }
+                sent
+            };
+            if sent {
+                if let Some(item) = self
+                    .pending_bitcoin_account_announcements
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(account, request_id))
+                {
+                    item.sent_peers.insert(channel.channel_id());
+                }
+            }
+        }
+    }
+
     fn process_bitcoin_account_discovery(
-        &self,
+        self: &Arc<Self>,
         channel: &Arc<Channel>,
         chunk: BitcoinGossipChunk,
         body: &[u8],
@@ -1059,7 +1262,12 @@ impl NetworkMessageProcessor {
                     bitcoin_genesis,
                 );
                 if self.bitcoin_provider_sync.is_some() {
-                    self.search_bitcoin_account(account, chunk.block_hash, body, Some(channel));
+                    self.schedule_bitcoin_account_search(
+                        account,
+                        chunk.block_hash,
+                        body.to_vec(),
+                        Some(channel.clone()),
+                    );
                 }
             }
             BitcoinGossipKind::AccountResult => {
@@ -1067,9 +1275,12 @@ impl NetworkMessageProcessor {
                     return;
                 }
                 let account = chunk.account;
-                let Some(route) =
-                    self.get_discovery_route(account, chunk.block_hash, channel.channel_id())
-                else {
+                let Some((announcement, upstream)) = self.discovery_update_context(
+                    account,
+                    chunk.block_hash,
+                    channel.channel_id(),
+                    bitcoin_genesis,
+                ) else {
                     return;
                 };
                 if self
@@ -1097,22 +1308,39 @@ impl NetworkMessageProcessor {
                 {
                     return;
                 }
-                let Some((_, upstream)) = self.reserve_discovery_result(
-                    account,
-                    chunk.block_hash,
-                    chunk.txid,
-                    channel.channel_id(),
-                ) else {
-                    return;
+                let upstream = if chunk.block_hash != [0; 32] {
+                    let Some((_, upstream)) = self.reserve_discovery_result(
+                        account,
+                        chunk.block_hash,
+                        chunk.txid,
+                        channel.channel_id(),
+                    ) else {
+                        return;
+                    };
+                    upstream
+                } else {
+                    upstream
                 };
-                self.put_bitcoin_candidate(
+                let candidate_changed = self.put_bitcoin_candidate(
                     bitcoin_genesis,
                     account,
                     chunk.txid,
                     raw_transaction,
-                    &route.0,
+                    &announcement,
                 );
-                if let Some(upstream) = upstream
+                if chunk.block_hash == [0; 32] && candidate_changed {
+                    self.broadcast_bitcoin_gossip_record(
+                        BitcoinGossipKind::AccountResult,
+                        bitcoin_genesis,
+                        chunk.txid,
+                        [0; 32],
+                        [0; 32],
+                        body,
+                        Some(channel.channel_id()),
+                    );
+                }
+                if chunk.block_hash != [0; 32]
+                    && let Some(upstream) = upstream
                     && upstream != channel.channel_id()
                 {
                     self.relay_discovery_record(
@@ -1121,6 +1349,7 @@ impl NetworkMessageProcessor {
                         bitcoin_genesis,
                         chunk.txid,
                         chunk.block_hash,
+                        [0; 32],
                         body,
                     );
                 }
@@ -1166,26 +1395,149 @@ impl NetworkMessageProcessor {
                     return;
                 }
                 let inclusion_hash = evidence.merkle_proof.block_hash.to_byte_array();
-                let Some(route) =
-                    self.get_discovery_route(account, chunk.block_hash, channel.channel_id())
-                else {
+                let Some((announcement, upstream)) = self.discovery_update_context(
+                    account,
+                    chunk.block_hash,
+                    channel.channel_id(),
+                    bitcoin_genesis,
+                ) else {
                     return;
                 };
-                let status = verifier.verify_claim(&evidence, &account);
-                if matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::Invalid(_)) {
-                    return;
-                }
-                if self.persist_bitcoin_evidence_candidate(&evidence).is_err() {
+                // A proof can independently establish the raw transaction's
+                // account output, even while local Bitcoin headers are missing.
+                let (raw_result_allowed, raw_result_upstream) = if chunk.block_hash == [0; 32] {
+                    (true, None)
+                } else if let Some((_, upstream)) = self.reserve_discovery_result(
+                    account,
+                    chunk.block_hash,
+                    chunk.txid,
+                    channel.channel_id(),
+                ) {
+                    (true, upstream)
+                } else {
+                    let routes = self.bitcoin_account_discovery_routes.lock().unwrap();
+                    let existing = routes.get(&(account, chunk.block_hash)).filter(|route| {
+                        route.expires > Instant::now()
+                            && route.peers.contains(&channel.channel_id())
+                            && route.results.contains(&chunk.txid)
+                    });
+                    existing.map_or((false, None), |_| (true, None))
+                };
+                if !raw_result_allowed {
                     return;
                 }
                 let raw_transaction = &evidence.transaction.raw_transaction;
-                self.put_bitcoin_candidate(
+                let candidate_changed = self.put_bitcoin_candidate(
                     bitcoin_genesis,
                     account,
                     chunk.txid,
                     raw_transaction,
-                    &route.0,
+                    &announcement,
                 );
+                if chunk.block_hash == [0; 32] && candidate_changed {
+                    let mut raw_body = Vec::with_capacity(32 + raw_transaction.len());
+                    raw_body.extend_from_slice(&account);
+                    raw_body.extend_from_slice(raw_transaction);
+                    self.broadcast_bitcoin_gossip_record(
+                        BitcoinGossipKind::AccountResult,
+                        bitcoin_genesis,
+                        chunk.txid,
+                        [0; 32],
+                        [0; 32],
+                        &raw_body,
+                        Some(channel.channel_id()),
+                    );
+                }
+                if chunk.block_hash != [0; 32]
+                    && let Some(upstream) = raw_result_upstream
+                    && upstream != channel.channel_id()
+                {
+                    let mut raw_body = Vec::with_capacity(32 + raw_transaction.len());
+                    raw_body.extend_from_slice(&account);
+                    raw_body.extend_from_slice(raw_transaction);
+                    self.relay_discovery_record(
+                        upstream,
+                        BitcoinGossipKind::AccountResult,
+                        bitcoin_genesis,
+                        chunk.txid,
+                        chunk.block_hash,
+                        [0; 32],
+                        &raw_body,
+                    );
+                }
+                let status = verifier.verify_claim(&evidence, &account);
+                if matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::Invalid(_)) {
+                    return;
+                }
+                let route_proof = matches!(
+                    &status,
+                    fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                        | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
+                ) && chunk.block_hash != [0; 32];
+                if route_proof
+                    && self
+                        .reserve_discovery_proof(
+                            account,
+                            chunk.block_hash,
+                            chunk.txid,
+                            inclusion_hash,
+                            channel.channel_id(),
+                        )
+                        .is_none()
+                {
+                    return;
+                }
+                if matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::NotSynced)
+                    && chunk.block_hash != [0; 32]
+                    && !self.reserve_pending_discovery_proof(
+                        account,
+                        chunk.block_hash,
+                        chunk.txid,
+                        inclusion_hash,
+                        evidence.merkle_proof.block_height,
+                        channel.channel_id(),
+                    )
+                {
+                    return;
+                }
+                let pending_watch_proof =
+                    matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::NotSynced)
+                        && chunk.block_hash == [0; 32];
+                if pending_watch_proof
+                    && !self.reserve_pending_watch_proof(
+                        account,
+                        chunk.txid,
+                        inclusion_hash,
+                        evidence.merkle_proof.block_height,
+                    )
+                {
+                    return;
+                }
+                if self
+                    .persist_bitcoin_evidence_candidate(&evidence, Some(account))
+                    .is_err()
+                {
+                    if route_proof {
+                        self.release_discovery_proof(
+                            account,
+                            chunk.block_hash,
+                            chunk.txid,
+                            inclusion_hash,
+                        );
+                    } else if matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::NotSynced)
+                        && chunk.block_hash != [0; 32]
+                    {
+                        self.release_pending_discovery_proof(
+                            account,
+                            chunk.block_hash,
+                            chunk.txid,
+                            inclusion_hash,
+                        );
+                    } else if pending_watch_proof {
+                        self.release_pending_watch_proof(account, chunk.txid, inclusion_hash);
+                    }
+                    return;
+                }
                 // Evidence received before this node has the relevant Bitcoin
                 // headers is cached and checked again as headers arrive. Keep it
                 // out of the relayed, verified discovery path until then.
@@ -1199,16 +1551,8 @@ impl NetworkMessageProcessor {
                 ) {
                     return;
                 }
-                let Some((_, upstream)) = self.reserve_discovery_proof(
-                    account,
-                    chunk.block_hash,
-                    chunk.txid,
-                    inclusion_hash,
-                    channel.channel_id(),
-                ) else {
-                    return;
-                };
-                if let Some(upstream) = upstream
+                if route_proof
+                    && let Some(upstream) = upstream
                     && upstream != channel.channel_id()
                 {
                     self.relay_discovery_record(
@@ -1217,8 +1561,28 @@ impl NetworkMessageProcessor {
                         bitcoin_genesis,
                         chunk.txid,
                         chunk.block_hash,
+                        inclusion_hash,
                         body,
                     );
+                }
+                if chunk.block_hash == [0; 32]
+                    && self.reserve_watch_proof_announcement(account, chunk.txid, inclusion_hash)
+                {
+                    let sent = self.broadcast_bitcoin_gossip_record(
+                        BitcoinGossipKind::AccountEvidence,
+                        bitcoin_genesis,
+                        chunk.txid,
+                        [0; 32],
+                        inclusion_hash,
+                        body,
+                        Some(channel.channel_id()),
+                    );
+                    if !sent {
+                        self.announced_bitcoin_watch_proofs
+                            .lock()
+                            .unwrap()
+                            .remove(&(account, chunk.txid, inclusion_hash));
+                    }
                 }
             }
             _ => {}
@@ -1254,6 +1618,7 @@ impl NetworkMessageProcessor {
                 expires: now + Duration::from_secs(120),
                 results: HashSet::new(),
                 proofs: HashSet::new(),
+                pending_proofs: HashMap::new(),
             },
         );
     }
@@ -1293,6 +1658,43 @@ impl NetworkMessageProcessor {
         Some((route.announcement.clone(), route.upstream))
     }
 
+    fn discovery_update_context(
+        &self,
+        account: [u8; 32],
+        request_id: [u8; 32],
+        source: ChannelId,
+        bitcoin_genesis: [u8; 32],
+    ) -> Option<(Vec<u8>, Option<ChannelId>)> {
+        if request_id != [0; 32] {
+            return self.get_discovery_route(account, request_id, source);
+        }
+
+        let now = Instant::now();
+        if let Some((_, route)) = self
+            .bitcoin_account_discovery_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((route_account, _), route)| {
+                *route_account == account && route.expires > now && route.peers.contains(&source)
+            })
+        {
+            return Some((route.announcement.clone(), route.upstream));
+        }
+
+        let read_txn = self.ledger.store.begin_read();
+        self.ledger
+            .store
+            .bitcoin_spv
+            .iter_candidates(&read_txn, &bitcoin_genesis, &account)
+            .ok()?
+            .flatten()
+            .find_map(|(_, candidate)| {
+                (!candidate.account_announcement.is_empty())
+                    .then_some((candidate.account_announcement, None))
+            })
+    }
+
     fn reserve_discovery_proof(
         &self,
         account: [u8; 32],
@@ -1306,14 +1708,87 @@ impl NetworkMessageProcessor {
         if route.expires <= Instant::now() || !route.peers.contains(&source) {
             return None;
         }
-        if route.proofs.len() >= Self::MAX_ACCOUNT_DISCOVERY_ITEMS_PER_ROUTE {
+        let proof_identity = (txid, inclusion_hash);
+        if route.pending_proofs.remove(&proof_identity).is_some() {
+            route.proofs.insert(proof_identity);
+            return Some((route.announcement.clone(), route.upstream));
+        }
+        if route.proofs.len() + route.pending_proofs.len()
+            >= Self::MAX_ACCOUNT_DISCOVERY_ITEMS_PER_ROUTE
+        {
             return None;
         }
-        let proof_identity = (txid, inclusion_hash);
         if !route.proofs.insert(proof_identity) {
             return None;
         }
         Some((route.announcement.clone(), route.upstream))
+    }
+
+    fn reserve_pending_discovery_proof(
+        &self,
+        account: [u8; 32],
+        request_id: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+        height: u32,
+        source: ChannelId,
+    ) -> bool {
+        let mut routes = self.bitcoin_account_discovery_routes.lock().unwrap();
+        let Some(route) = routes.get_mut(&(account, request_id)) else {
+            return false;
+        };
+        if route.expires <= Instant::now() || !route.peers.contains(&source) {
+            return false;
+        }
+        let proof_identity = (txid, inclusion_hash);
+        if route.proofs.contains(&proof_identity)
+            || route.pending_proofs.contains_key(&proof_identity)
+        {
+            return false;
+        }
+        if route.proofs.len() + route.pending_proofs.len()
+            >= Self::MAX_ACCOUNT_DISCOVERY_ITEMS_PER_ROUTE
+        {
+            return false;
+        }
+        route
+            .pending_proofs
+            .insert(proof_identity, height)
+            .is_none()
+    }
+
+    fn release_discovery_proof(
+        &self,
+        account: [u8; 32],
+        request_id: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+    ) {
+        if let Some(route) = self
+            .bitcoin_account_discovery_routes
+            .lock()
+            .unwrap()
+            .get_mut(&(account, request_id))
+        {
+            route.proofs.remove(&(txid, inclusion_hash));
+        }
+    }
+
+    fn release_pending_discovery_proof(
+        &self,
+        account: [u8; 32],
+        request_id: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+    ) {
+        if let Some(route) = self
+            .bitcoin_account_discovery_routes
+            .lock()
+            .unwrap()
+            .get_mut(&(account, request_id))
+        {
+            route.pending_proofs.remove(&(txid, inclusion_hash));
+        }
     }
 
     fn relay_discovery_record(
@@ -1323,8 +1798,9 @@ impl NetworkMessageProcessor {
         bitcoin_genesis: [u8; 32],
         txid: [u8; 32],
         request_id: [u8; 32],
+        inclusion_hash: [u8; 32],
         body: &[u8],
-    ) {
+    ) -> bool {
         let target = self
             .network
             .read()
@@ -1339,9 +1815,11 @@ impl NetworkMessageProcessor {
                 bitcoin_genesis,
                 txid,
                 request_id,
-                [0; 32],
+                inclusion_hash,
                 body,
-            );
+            )
+        } else {
+            false
         }
     }
 
@@ -1438,10 +1916,53 @@ impl NetworkMessageProcessor {
                 bitcoin_genesis,
                 key.transaction_id,
                 request_id,
-                [0; 32],
+                evidence.merkle_proof.block_hash.to_byte_array(),
                 &body,
             );
         }
+    }
+
+    fn schedule_bitcoin_account_search(
+        self: &Arc<Self>,
+        account: [u8; 32],
+        request_id: [u8; 32],
+        announcement: Vec<u8>,
+        response_to: Option<Arc<Channel>>,
+    ) {
+        if self.bitcoin_provider_sync.is_none() || self.bitcoin_spv.is_none() {
+            return;
+        }
+        let mut active = self.active_bitcoin_account_searches.load(Ordering::Acquire);
+        loop {
+            if active >= Self::MAX_CONCURRENT_ACCOUNT_SEARCHES {
+                return;
+            }
+            match self.active_bitcoin_account_searches.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => active = actual,
+            }
+        }
+        let processor = Arc::clone(self);
+        let workers = BITCOIN_ACCOUNT_SEARCH_WORKERS.get_or_init(|| {
+            ThreadPool::new(
+                Self::MAX_CONCURRENT_ACCOUNT_SEARCHES,
+                "Bitcoin account search",
+            )
+        });
+        workers.execute(move || {
+            let _guard = BitcoinAccountSearchGuard(processor.clone());
+            processor.search_bitcoin_account(
+                account,
+                request_id,
+                &announcement,
+                response_to.as_ref(),
+            );
+        });
     }
 
     fn search_bitcoin_account(
@@ -1456,8 +1977,8 @@ impl NetworkMessageProcessor {
         else {
             return;
         };
-        // The provider API is blocking by design and this discovery work runs on
-        // the network message worker, away from Tokio's I/O threads.
+        // Provider lookups block, so the caller schedules this work on a bounded
+        // background pool instead of holding a P2P message worker.
         let Ok(history) = provider_sync.fetch_account_history(account) else {
             return;
         };
@@ -1510,12 +2031,19 @@ impl NetworkMessageProcessor {
             if evidence.network != verifier.config().network
                 || evidence.transaction.claimed_txid != entry.txid
                 || evidence.transaction.raw_transaction != raw_transaction
-                || self.persist_bitcoin_evidence_candidate(&evidence).is_err()
+            {
+                continue;
+            }
+            let status = verifier.verify_claim(&evidence, &account);
+            if matches!(&status, fastcoin_bitcoin_spv::ClaimStatus::Invalid(_))
+                || self
+                    .persist_bitcoin_evidence_candidate(&evidence, Some(account))
+                    .is_err()
             {
                 continue;
             }
             if !matches!(
-                verifier.verify_claim(&evidence, &account),
+                status,
                 fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
                     | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
             ) {
@@ -1534,7 +2062,7 @@ impl NetworkMessageProcessor {
                     bitcoin_genesis,
                     txid,
                     request_id,
-                    [0; 32],
+                    evidence.merkle_proof.block_hash.to_byte_array(),
                     &body,
                 );
             }
@@ -1819,13 +2347,17 @@ impl NetworkMessageProcessor {
                 if accounts.is_empty() {
                     return;
                 }
-                let proof_verified = accounts.iter().any(|account| {
-                    matches!(
-                        verifier.verify_claim(&evidence, account),
-                        fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
-                            | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
-                    )
-                });
+                let verified_account = accounts
+                    .iter()
+                    .find(|account| {
+                        matches!(
+                            verifier.verify_claim(&evidence, account),
+                            fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                                | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
+                        )
+                    })
+                    .copied();
+                let proof_verified = verified_account.is_some();
                 let evidence_key = BitcoinEvidenceKey {
                     bitcoin_genesis_hash: bitcoin_genesis,
                     transaction_id: chunk.txid,
@@ -1843,7 +2375,13 @@ impl NetworkMessageProcessor {
                     .flatten()
                     .is_none_or(|existing| existing != encoded_evidence.as_slice());
                 drop(read_txn);
-                if self.persist_bitcoin_evidence_candidate(&evidence).is_err() {
+                if self
+                    .persist_bitcoin_evidence_candidate(
+                        &evidence,
+                        Some(verified_account.unwrap_or(accounts[0])),
+                    )
+                    .is_err()
+                {
                     return;
                 }
                 let mut candidate_inserted = false;
@@ -2009,7 +2547,20 @@ impl NetworkMessageProcessor {
         inclusion_hash: [u8; 32],
         body: &[u8],
         exclude: Option<ChannelId>,
-    ) {
+    ) -> bool {
+        let required_capability = match kind {
+            BitcoinGossipKind::Candidate
+            | BitcoinGossipKind::Proof
+            | BitcoinGossipKind::SpendAlert => CAPABILITY_BITCOIN_CANDIDATE_GOSSIP,
+            BitcoinGossipKind::AccountAnnouncement
+            | BitcoinGossipKind::AccountResult
+            | BitcoinGossipKind::AccountEvidence => CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY,
+            BitcoinGossipKind::AccountInventory
+            | BitcoinGossipKind::AccountInventoryRequest
+            | BitcoinGossipKind::AccountInventoryCandidate
+            | BitcoinGossipKind::AccountInventoryRaw
+            | BitcoinGossipKind::AccountInventoryProof => CAPABILITY_BITCOIN_ACCOUNT_INVENTORY,
+        };
         let channels = self
             .network
             .read()
@@ -2018,11 +2569,12 @@ impl NetworkMessageProcessor {
             .into_iter()
             .filter(|channel| {
                 exclude.is_none_or(|exclude| channel.channel_id() != exclude)
-                    && channel.remote_capabilities() & CAPABILITY_BITCOIN_CANDIDATE_GOSSIP != 0
+                    && channel.remote_capabilities() & required_capability != 0
             })
             .collect::<Vec<_>>();
+        let mut sent = false;
         for channel in channels {
-            self.send_bitcoin_gossip_record(
+            sent |= self.send_bitcoin_gossip_record(
                 &channel,
                 kind,
                 bitcoin_genesis,
@@ -2032,6 +2584,7 @@ impl NetworkMessageProcessor {
                 body,
             );
         }
+        sent
     }
 
     pub(crate) fn announce_bitcoin_candidate(
@@ -2044,6 +2597,37 @@ impl NetworkMessageProcessor {
             genesis_hash(verifier.config().network).to_byte_array() != bitcoin_genesis
         }) {
             return;
+        }
+        let Ok(transaction) =
+            bitcoin::consensus::deserialize::<bitcoin::Transaction>(raw_transaction)
+        else {
+            return;
+        };
+        if transaction.compute_txid().to_byte_array() != txid {
+            return;
+        }
+        for account in bitcoin_accounts_from_outputs(&transaction) {
+            if self
+                .ledger
+                .any()
+                .account_head(&Account::from_bytes(account))
+                .is_some()
+                || !self.local_candidate_has_announcement(bitcoin_genesis, account, txid)
+            {
+                continue;
+            }
+            let mut body = Vec::with_capacity(32 + raw_transaction.len());
+            body.extend_from_slice(&account);
+            body.extend_from_slice(raw_transaction);
+            self.broadcast_bitcoin_gossip_record(
+                BitcoinGossipKind::AccountResult,
+                bitcoin_genesis,
+                txid,
+                [0; 32],
+                [0; 32],
+                &body,
+                None,
+            );
         }
         self.broadcast_bitcoin_gossip_record(
             BitcoinGossipKind::Candidate,
@@ -2073,6 +2657,25 @@ impl NetworkMessageProcessor {
             evidence.transaction.claimed_txid.to_byte_array(),
             evidence.merkle_proof.block_hash.to_byte_array(),
         );
+        let bitcoin_genesis = genesis_hash(evidence.network).to_byte_array();
+        if self.local_candidate_has_announcement(bitcoin_genesis, account, identity.0) {
+            if self.reserve_watch_proof_announcement(account, identity.0, identity.1)
+                && let Ok(proof) = encode_peer_candidate(evidence)
+            {
+                let mut body = Vec::with_capacity(32 + proof.len());
+                body.extend_from_slice(&account);
+                body.extend_from_slice(&proof);
+                self.broadcast_bitcoin_gossip_record(
+                    BitcoinGossipKind::AccountEvidence,
+                    bitcoin_genesis,
+                    identity.0,
+                    [0; 32],
+                    identity.1,
+                    &body,
+                    None,
+                );
+            }
+        }
         {
             let mut announced = self.announced_bitcoin_proofs.lock().unwrap();
             let now = Instant::now();
@@ -2097,7 +2700,7 @@ impl NetworkMessageProcessor {
         };
         self.broadcast_bitcoin_gossip_record(
             BitcoinGossipKind::Proof,
-            genesis_hash(evidence.network).to_byte_array(),
+            bitcoin_genesis,
             identity.0,
             identity.1,
             [0; 32],
@@ -2363,6 +2966,72 @@ impl NetworkMessageProcessor {
             .is_some_and(|candidate| !candidate.account_announcement.is_empty())
     }
 
+    fn reserve_watch_proof_announcement(
+        &self,
+        account: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+    ) -> bool {
+        let identity = (account, txid, inclusion_hash);
+        let mut announced = self.announced_bitcoin_watch_proofs.lock().unwrap();
+        let now = Instant::now();
+        announced.retain(|_, sent| now.saturating_duration_since(*sent) < Duration::from_secs(600));
+        if announced.contains_key(&identity) {
+            return false;
+        }
+        if announced.len() >= 10_000
+            && let Some(oldest) = announced
+                .iter()
+                .min_by_key(|(_, sent)| **sent)
+                .map(|(identity, _)| *identity)
+        {
+            announced.remove(&oldest);
+        }
+        announced.insert(identity, now);
+        true
+    }
+
+    fn reserve_pending_watch_proof(
+        &self,
+        account: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+        height: u32,
+    ) -> bool {
+        let now = Instant::now();
+        let mut pending = self.pending_bitcoin_watch_proofs.lock().unwrap();
+        pending.retain(|_, (created, _)| {
+            now.saturating_duration_since(*created) < Duration::from_secs(600)
+        });
+        let identity = (account, txid, inclusion_hash);
+        if pending.contains_key(&identity) {
+            return false;
+        }
+        if pending.len() >= Self::MAX_PENDING_WATCH_PROOFS {
+            if let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, (created, _))| *created)
+                .map(|(identity, _)| *identity)
+            {
+                pending.remove(&oldest);
+            }
+        }
+        pending.insert(identity, (now, height));
+        true
+    }
+
+    fn release_pending_watch_proof(
+        &self,
+        account: [u8; 32],
+        txid: [u8; 32],
+        inclusion_hash: [u8; 32],
+    ) {
+        self.pending_bitcoin_watch_proofs
+            .lock()
+            .unwrap()
+            .remove(&(account, txid, inclusion_hash));
+    }
+
     fn send_bitcoin_gossip_record(
         &self,
         channel: &Arc<Channel>,
@@ -2466,7 +3135,10 @@ impl NetworkMessageProcessor {
                     if evidence.transaction.claimed_txid.to_byte_array() != txid {
                         continue;
                     }
-                    if self.persist_bitcoin_evidence_candidate(&evidence).is_ok() {
+                    if self
+                        .persist_bitcoin_evidence_candidate(&evidence, None)
+                        .is_ok()
+                    {
                         evidence_received = true;
                     }
                 }
@@ -2634,7 +3306,11 @@ impl NetworkMessageProcessor {
         }
     }
 
-    fn persist_bitcoin_evidence_candidate(&self, evidence: &BitcoinEvidence) -> anyhow::Result<()> {
+    fn persist_bitcoin_evidence_candidate(
+        &self,
+        evidence: &BitcoinEvidence,
+        account_hint: Option<[u8; 32]>,
+    ) -> anyhow::Result<()> {
         let dependency =
             BlockHash::from_bytes(link_bytes_from_txid(evidence.transaction.claimed_txid));
         let payload = encode_candidate(evidence)?;
@@ -2646,33 +3322,128 @@ impl NetworkMessageProcessor {
             .bitcoin_spv
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Bitcoin SPV verifier is unavailable"))?;
+        anyhow::ensure!(
+            evidence.network == verifier.config().network,
+            "Bitcoin evidence is for the wrong network"
+        );
+        let transaction = bitcoin::consensus::deserialize::<bitcoin::Transaction>(
+            &evidence.transaction.raw_transaction,
+        )?;
+        let accounts = bitcoin_accounts_from_outputs(&transaction);
+        anyhow::ensure!(
+            !accounts.is_empty(),
+            "Bitcoin evidence has no Fastcoin burn output"
+        );
+        if let Some(account) = account_hint {
+            anyhow::ensure!(
+                accounts.contains(&account),
+                "Bitcoin evidence has no burn output for the requested account"
+            );
+        }
+        let account_candidates = account_hint
+            .map(|account| vec![account])
+            .unwrap_or(accounts);
         let inclusion_height = evidence.merkle_proof.block_height;
         let proof_is_ready = {
             let _update_guard = self.header_update_lock.lock().unwrap();
+            let mut new_status = None;
+            for account in &account_candidates {
+                let status = verifier.verify_claim(evidence, account);
+                match &status {
+                    fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                    | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
+                    | fastcoin_bitcoin_spv::ClaimStatus::NotSynced => {
+                        new_status = Some(status);
+                        break;
+                    }
+                    fastcoin_bitcoin_spv::ClaimStatus::Invalid(error)
+                        if matches!(
+                            error,
+                            fastcoin_bitcoin_spv::ClaimError::NoMatchingBurnOutput
+                                | fastcoin_bitcoin_spv::ClaimError::AmountOverflow
+                        ) => {}
+                    fastcoin_bitcoin_spv::ClaimStatus::Invalid(_) => {
+                        // Network, transaction ID, header, and Merkle failures
+                        // are independent of the account; retrying every output
+                        // would repeat the same full transaction verification.
+                        new_status = Some(status);
+                        break;
+                    }
+                }
+            }
+            let new_status =
+                new_status.ok_or_else(|| anyhow::anyhow!("Bitcoin evidence is invalid"))?;
+            let new_evidence_is_usable = matches!(
+                &new_status,
+                fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                    | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. }
+            );
+            let new_evidence_is_waiting_for_headers =
+                matches!(&new_status, fastcoin_bitcoin_spv::ClaimStatus::NotSynced);
+            anyhow::ensure!(
+                new_evidence_is_usable || new_evidence_is_waiting_for_headers,
+                "Bitcoin evidence is invalid"
+            );
+            let read_txn = self.ledger.store.begin_read();
+            let existing = self
+                .ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read_txn, key)?
+                .map(|payload| payload.to_vec());
+            drop(read_txn);
+            let existing_evidence_is_usable = existing
+                .as_deref()
+                .and_then(|payload| decode_candidate(payload).ok())
+                .is_some_and(|existing| {
+                    let Ok(existing_transaction) =
+                        bitcoin::consensus::deserialize::<bitcoin::Transaction>(
+                            &existing.transaction.raw_transaction,
+                        )
+                    else {
+                        return false;
+                    };
+                    let existing_accounts = bitcoin_accounts_from_outputs(&existing_transaction);
+                    if existing_accounts.is_empty() {
+                        return false;
+                    }
+                    for account in &existing_accounts {
+                        match verifier.verify_claim(&existing, account) {
+                            fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                            | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. } => return true,
+                            fastcoin_bitcoin_spv::ClaimStatus::Invalid(
+                                fastcoin_bitcoin_spv::ClaimError::NoMatchingBurnOutput
+                                | fastcoin_bitcoin_spv::ClaimError::AmountOverflow,
+                            ) => {}
+                            _ => return false,
+                        }
+                    }
+                    false
+                });
+            if existing_evidence_is_usable && !new_evidence_is_usable {
+                return Ok(());
+            }
+            let mature_height = inclusion_height
+                .saturating_add(verifier.config().minimum_confirmations.saturating_sub(1));
+            let proof_is_ready = verifier.tip_height() >= mature_height
+                && verifier.active_hash_bytes(inclusion_height)
+                    == Some(evidence.merkle_proof.block_hash.to_byte_array());
+            let mut pending = self.pending_peer_evidence_dependencies.lock().unwrap();
+            if !proof_is_ready
+                && !pending.contains_key(&dependency)
+                && pending.len() >= Self::MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES
+            {
+                anyhow::bail!("too many peer Bitcoin proofs are waiting for headers");
+            }
             let mut txn = self.ledger.store.begin_write();
             self.ledger
                 .store
                 .bitcoin_spv
                 .put_evidence(&mut txn, key, &payload)?;
             txn.commit();
-
-            let mature_height = inclusion_height
-                .saturating_add(verifier.config().minimum_confirmations.saturating_sub(1));
-            let proof_is_ready = verifier.tip_height() >= mature_height
-                && verifier.active_hash_bytes(inclusion_height)
-                    == Some(evidence.merkle_proof.block_hash.to_byte_array());
             if proof_is_ready {
-                self.pending_peer_evidence_dependencies
-                    .lock()
-                    .unwrap()
-                    .remove(&dependency);
+                pending.remove(&dependency);
             } else {
-                let mut pending = self.pending_peer_evidence_dependencies.lock().unwrap();
-                if !pending.contains_key(&dependency)
-                    && pending.len() >= Self::MAX_PENDING_PEER_EVIDENCE_DEPENDENCIES
-                {
-                    anyhow::bail!("too many peer Bitcoin proofs are waiting for headers");
-                }
                 pending.insert(
                     dependency,
                     (
@@ -2736,6 +3507,188 @@ impl NetworkMessageProcessor {
                         .entry(dependency)
                         .or_insert((inclusion_height, inclusion_hash));
                 }
+            }
+        }
+        self.relay_pending_discovery_proofs();
+    }
+
+    fn relay_pending_discovery_proofs(&self) {
+        let Some(verifier) = &self.bitcoin_spv else {
+            return;
+        };
+        let now = Instant::now();
+        let (pending_routes, pending_watch) = {
+            let routes = self.bitcoin_account_discovery_routes.lock().unwrap();
+            let routes = routes
+                .iter()
+                .filter(|(_, route)| route.expires > now)
+                .flat_map(|((account, request_id), route)| {
+                    route
+                        .pending_proofs
+                        .iter()
+                        .filter(|((_, inclusion_hash), height)| {
+                            verifier.active_hash_bytes(**height) == Some(*inclusion_hash)
+                        })
+                        .map(|((txid, inclusion_hash), height)| {
+                            (*account, *request_id, *txid, *inclusion_hash, *height)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .take(256)
+                .collect::<Vec<_>>();
+            let mut watch = self.pending_bitcoin_watch_proofs.lock().unwrap();
+            watch.retain(|_, (created, _)| {
+                now.saturating_duration_since(*created) < Duration::from_secs(600)
+            });
+            let watch = watch
+                .iter()
+                .filter(|((_, _, inclusion_hash), (_, height))| {
+                    verifier.active_hash_bytes(*height) == Some(*inclusion_hash)
+                })
+                .map(|(identity, (_, height))| (*identity, *height))
+                .take(256)
+                .collect::<Vec<_>>();
+            (routes, watch)
+        };
+        let bitcoin_genesis = genesis_hash(verifier.config().network).to_byte_array();
+        let read_txn = self.ledger.store.begin_read();
+        for (account, request_id, txid, inclusion_hash, _height) in pending_routes {
+            let key = BitcoinEvidenceKey {
+                bitcoin_genesis_hash: bitcoin_genesis,
+                transaction_id: txid,
+            };
+            let evidence = self
+                .ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read_txn, key)
+                .ok()
+                .flatten()
+                .and_then(|payload| decode_candidate(payload).ok());
+            let Some(evidence) = evidence else {
+                self.release_pending_discovery_proof(account, request_id, txid, inclusion_hash);
+                continue;
+            };
+            if evidence.merkle_proof.block_hash.to_byte_array() != inclusion_hash {
+                self.release_pending_discovery_proof(account, request_id, txid, inclusion_hash);
+                continue;
+            }
+            match verifier.verify_claim(&evidence, &account) {
+                fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. } => {}
+                fastcoin_bitcoin_spv::ClaimStatus::NotSynced => continue,
+                fastcoin_bitcoin_spv::ClaimStatus::Invalid(_) => {
+                    self.release_pending_discovery_proof(account, request_id, txid, inclusion_hash);
+                    continue;
+                }
+            }
+            let Ok(proof) = encode_peer_candidate(&evidence) else {
+                self.release_pending_discovery_proof(account, request_id, txid, inclusion_hash);
+                continue;
+            };
+            let mut body = Vec::with_capacity(32 + proof.len());
+            body.extend_from_slice(&account);
+            body.extend_from_slice(&proof);
+            let target = {
+                let mut routes = self.bitcoin_account_discovery_routes.lock().unwrap();
+                let Some(route) = routes.get_mut(&(account, request_id)) else {
+                    continue;
+                };
+                if route.expires <= Instant::now()
+                    || route
+                        .pending_proofs
+                        .remove(&(txid, inclusion_hash))
+                        .is_none()
+                {
+                    continue;
+                }
+                if route.proofs.len() >= Self::MAX_ACCOUNT_DISCOVERY_ITEMS_PER_ROUTE {
+                    continue;
+                }
+                route.proofs.insert((txid, inclusion_hash));
+                route.upstream
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            if !self.relay_discovery_record(
+                target,
+                BitcoinGossipKind::AccountEvidence,
+                bitcoin_genesis,
+                txid,
+                request_id,
+                inclusion_hash,
+                &body,
+            ) {
+                if let Some(route) = self
+                    .bitcoin_account_discovery_routes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(account, request_id))
+                {
+                    if route.proofs.remove(&(txid, inclusion_hash)) {
+                        route
+                            .pending_proofs
+                            .insert((txid, inclusion_hash), evidence.merkle_proof.block_height);
+                    }
+                }
+            }
+        }
+        for ((account, txid, inclusion_hash), _height) in pending_watch {
+            let key = BitcoinEvidenceKey {
+                bitcoin_genesis_hash: bitcoin_genesis,
+                transaction_id: txid,
+            };
+            let evidence = self
+                .ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read_txn, key)
+                .ok()
+                .flatten()
+                .and_then(|payload| decode_candidate(payload).ok());
+            let Some(evidence) = evidence else {
+                self.release_pending_watch_proof(account, txid, inclusion_hash);
+                continue;
+            };
+            if evidence.merkle_proof.block_hash.to_byte_array() != inclusion_hash {
+                self.release_pending_watch_proof(account, txid, inclusion_hash);
+                continue;
+            }
+            match verifier.verify_claim(&evidence, &account) {
+                fastcoin_bitcoin_spv::ClaimStatus::Valid { .. }
+                | fastcoin_bitcoin_spv::ClaimStatus::Immature { .. } => {}
+                fastcoin_bitcoin_spv::ClaimStatus::NotSynced => continue,
+                fastcoin_bitcoin_spv::ClaimStatus::Invalid(_) => {
+                    self.release_pending_watch_proof(account, txid, inclusion_hash);
+                    continue;
+                }
+            }
+            let Ok(proof) = encode_peer_candidate(&evidence) else {
+                self.release_pending_watch_proof(account, txid, inclusion_hash);
+                continue;
+            };
+            let mut body = Vec::with_capacity(32 + proof.len());
+            body.extend_from_slice(&account);
+            body.extend_from_slice(&proof);
+            if !self.reserve_watch_proof_announcement(account, txid, inclusion_hash) {
+                continue;
+            }
+            if self.broadcast_bitcoin_gossip_record(
+                BitcoinGossipKind::AccountEvidence,
+                bitcoin_genesis,
+                txid,
+                [0; 32],
+                inclusion_hash,
+                &body,
+                None,
+            ) {
+                self.release_pending_watch_proof(account, txid, inclusion_hash);
+            } else {
+                self.announced_bitcoin_watch_proofs
+                    .lock()
+                    .unwrap()
+                    .remove(&(account, txid, inclusion_hash));
             }
         }
     }
@@ -2814,6 +3767,11 @@ impl NetworkMessageProcessor {
             bitcoin_gossip_transfers: Mutex::new(HashMap::new()),
             bitcoin_account_discovery_routes: Mutex::new(HashMap::new()),
             bitcoin_account_discovery_cooldowns: Mutex::new(HashMap::new()),
+            pending_bitcoin_account_announcements: Mutex::new(HashMap::new()),
+            bitcoin_account_announcement_flushes: Mutex::new(HashMap::new()),
+            pending_bitcoin_watch_proofs: Mutex::new(HashMap::new()),
+            active_bitcoin_account_searches: AtomicUsize::new(0),
+            announced_bitcoin_watch_proofs: Mutex::new(HashMap::new()),
             bitcoin_inventory_announced_peers: Mutex::new(HashMap::new()),
             received_bitcoin_inventory_requests: Mutex::new(HashMap::new()),
             seen_bitcoin_spend_alerts: Mutex::new(HashMap::new()),
@@ -2823,12 +3781,13 @@ impl NetworkMessageProcessor {
         }
     }
 
-    pub fn process(&self, message: Message, channel: &Arc<Channel>) {
+    pub fn process(self: &Arc<Self>, message: Message, channel: &Arc<Channel>) {
         // The handshake is consumed by NanoDataReceiver before established messages reach this
         // processor, so use the first established message to begin peer header sync.
         if channel.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS != 0 {
             self.request_headers_from_peer(channel);
         }
+        self.announce_pending_bitcoin_accounts_to_peer(channel);
         if channel.remote_capabilities() & CAPABILITY_BITCOIN_ACCOUNT_INVENTORY != 0 {
             let now = Instant::now();
             let should_announce = {
@@ -3059,13 +4018,18 @@ impl NetworkMessageProcessor {
 
 fn bitcoin_accounts_from_outputs(transaction: &bitcoin::Transaction) -> Vec<[u8; 32]> {
     let mut accounts = Vec::new();
+    let mut seen = HashSet::new();
     for output in &transaction.output {
         let script = output.script_pubkey.as_bytes();
-        if script.len() != 34 || (script[0] != 0x00 && script[0] != 0x6a) || script[1] != 0x20 {
+        if output.value.to_sat() == 0
+            || script.len() != 34
+            || (script[0] != 0x00 && script[0] != 0x6a)
+            || script[1] != 0x20
+        {
             continue;
         }
         let account: [u8; 32] = script[2..].try_into().unwrap();
-        if !accounts.contains(&account) {
+        if seen.insert(account) {
             accounts.push(account);
         }
     }
@@ -3342,8 +4306,8 @@ mod tests {
 
     fn create_network_message_processor(
         ledger_snapshots: LedgerSnapshots,
-    ) -> NetworkMessageProcessor {
-        NetworkMessageProcessor::new(
+    ) -> Arc<NetworkMessageProcessor> {
+        Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
@@ -3362,14 +4326,28 @@ mod tests {
             Arc::new(Mutex::new(())),
             Arc::new(Mutex::new(MessageSender::new_null())),
             ledger_snapshots.into(),
-        )
+        ))
     }
 }
 
 #[cfg(test)]
 mod bitcoin_account_discovery_tests {
     use super::*;
-    use fastcoin_bitcoin_spv::{BitcoinNetwork, BitcoinSpvConfig};
+    use bitcoin::{
+        Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxMerkleNode, TxOut, Witness,
+        block::{Header, Version},
+        consensus::serialize,
+        hashes::Hash,
+        pow::CompactTarget,
+        transaction,
+    };
+    use fastcoin_bitcoin_spv::{
+        BitcoinEvidence, BitcoinNetwork, BitcoinSpvConfig, BitcoinTransaction, MerkleProof,
+        encode_peer_candidate,
+    };
+    use rsnano_network::ChannelDirection;
+    use rsnano_nullable_clock::Timestamp;
+    use std::net::{Ipv6Addr, SocketAddrV6};
 
     #[test]
     fn signed_announcement_creates_a_bounded_route_for_cpp_peers() {
@@ -3396,7 +4374,7 @@ mod bitcoin_account_discovery_tests {
             })
             .unwrap(),
         );
-        let processor = NetworkMessageProcessor::new(
+        let processor = Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
@@ -3416,7 +4394,7 @@ mod bitcoin_account_discovery_tests {
             Arc::new(Mutex::new(MessageSender::new_null())),
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
-        );
+        ));
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY);
         let request_id = [0x7a; 32];
@@ -3432,14 +4410,14 @@ mod bitcoin_account_discovery_tests {
         .unwrap()
         .pop()
         .unwrap();
-        let chunk = BitcoinGossipChunk::decode(&record).unwrap();
-
-        processor.process_bitcoin_account_discovery(
-            &channel,
-            chunk,
-            &announcement_bytes,
-            bitcoin_genesis,
-        );
+        let response = AscPullAck {
+            id: 0,
+            pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                blocks: Default::default(),
+                evidence_records: vec![record],
+            }),
+        };
+        assert!(processor.process_bitcoin_gossip_ack(response, &channel));
 
         let routes = processor.bitcoin_account_discovery_routes.lock().unwrap();
         let route = routes.get(&(account, request_id)).unwrap();
@@ -3457,11 +4435,399 @@ mod bitcoin_account_discovery_tests {
                     .map(|item| [item as u8; 32]),
             );
         }
+        let watch_update = processor
+            .discovery_update_context(account, [0; 32], channel.channel_id(), bitcoin_genesis)
+            .unwrap();
+        assert_eq!(watch_update.0, announcement_bytes);
+        let proof_txid = [0x44; 32];
+        let inclusion_hash = [0x55; 32];
+        assert!(processor.reserve_pending_discovery_proof(
+            account,
+            request_id,
+            proof_txid,
+            inclusion_hash,
+            123,
+            channel.channel_id(),
+        ));
+        processor.release_pending_discovery_proof(account, request_id, proof_txid, inclusion_hash);
+        assert!(processor.reserve_pending_discovery_proof(
+            account,
+            request_id,
+            proof_txid,
+            inclusion_hash,
+            123,
+            channel.channel_id(),
+        ));
         assert!(
             processor
-                .reserve_discovery_result(account, request_id, [0xff; 32], channel.channel_id())
+                .reserve_discovery_proof(
+                    account,
+                    request_id,
+                    proof_txid,
+                    inclusion_hash,
+                    channel.channel_id(),
+                )
+                .is_some()
+        );
+        processor.release_discovery_proof(account, request_id, proof_txid, inclusion_hash);
+        assert!(
+            processor
+                .reserve_discovery_proof(
+                    account,
+                    request_id,
+                    proof_txid,
+                    inclusion_hash,
+                    channel.channel_id(),
+                )
+                .is_some()
+        );
+        assert!(
+            processor
+                .reserve_discovery_result(
+                    account,
+                    request_id,
+                    std::array::from_fn(|index| index as u8),
+                    channel.channel_id(),
+                )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn failed_announcement_enqueue_keeps_a_route_and_pending_retry() {
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+        let processor = Arc::new(NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(Network::new_null()).into(),
+            NetworkFilter::default().into(),
+            BlockProcessorQueue::new_null().into(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::none(),
+            Arc::new(Ledger::new_null()),
+            Some(verifier),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(MessageSender::new_null())),
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        ));
+        let key = rsnano_types::PrivateKey::new();
+        let announcement: Block = rsnano_types::StateBlockArgs {
+            key: &key,
+            previous: BlockHash::ZERO,
+            representative: rsnano_types::PublicKey::ZERO,
+            balance: rsnano_types::Amount::ZERO,
+            link: rsnano_types::Link::ZERO,
+            work: rsnano_types::WorkNonce::from(0),
+        }
+        .into();
+        assert!(processor.announce_bitcoin_account(&announcement));
+        let account = *announcement.account_field().unwrap().as_bytes();
+        let request_id = processor
+            .pending_bitcoin_account_announcements
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|(queued_account, _)| queued_account == &account)
+            .unwrap()
+            .1;
+
+        let channel = Arc::new(Channel::new_test_instance());
+        channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY);
+        channel.close();
+        processor.announce_pending_bitcoin_accounts_to_peer(&channel);
+
+        assert!(
+            processor
+                .pending_bitcoin_account_announcements
+                .lock()
+                .unwrap()
+                .get(&(account, request_id))
+                .unwrap()
+                .sent_peers
+                .is_empty()
+        );
+        assert!(
+            !processor
+                .bitcoin_account_discovery_routes
+                .lock()
+                .unwrap()
+                .get(&(account, request_id))
+                .unwrap()
+                .peers
+                .contains(&channel.channel_id())
+        );
+        let retry_channel = Arc::new(Channel::new_test_instance());
+        retry_channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY);
+        processor
+            .bitcoin_account_announcement_flushes
+            .lock()
+            .unwrap()
+            .clear();
+        processor.announce_pending_bitcoin_accounts_to_peer(&retry_channel);
+        assert!(
+            processor
+                .pending_bitcoin_account_announcements
+                .lock()
+                .unwrap()
+                .get(&(account, request_id))
+                .unwrap()
+                .sent_peers
+                .contains(&retry_channel.channel_id())
+        );
+        assert!(
+            processor
+                .get_discovery_route(account, request_id, retry_channel.channel_id())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn proof_received_before_headers_is_relayed_after_header_acceptance() {
+        let config = BitcoinSpvConfig {
+            network: BitcoinNetwork::Regtest,
+            minimum_confirmations: 1_008,
+            provider_endpoints: Vec::new(),
+            discover_providers: false,
+            use_discovered_providers_for_evidence: false,
+        };
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config.clone()).unwrap());
+        let key = rsnano_types::PrivateKey::from(42);
+        let account = *key.account().as_bytes();
+        let announcement: Block = rsnano_types::StateBlockArgs {
+            key: &key,
+            previous: BlockHash::ZERO,
+            representative: rsnano_types::PublicKey::ZERO,
+            balance: rsnano_types::Amount::ZERO,
+            link: rsnano_types::Link::ZERO,
+            work: rsnano_types::WorkNonce::from(0),
+        }
+        .into();
+        let mut announcement_bytes = Vec::new();
+        announcement.serialize(&mut announcement_bytes).unwrap();
+
+        let mut burn_script = vec![0x00, 0x20];
+        burn_script.extend_from_slice(&account);
+        let transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1),
+                script_pubkey: ScriptBuf::from_bytes(burn_script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let mut header = Header {
+            version: Version::from_consensus(1),
+            prev_blockhash: verifier.genesis_hash(),
+            merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+            time: 1_296_688_603,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        let miner = BitcoinSpvVerifier::new(config).unwrap();
+        loop {
+            match miner.accept_typed_header(&header, 2_000_000_000) {
+                Ok(_) => break,
+                Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                    header.nonce += 1;
+                }
+                Err(error) => panic!("unexpected regtest header error: {error}"),
+            }
+        }
+        let evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: MerkleProof {
+                block_height: 1,
+                block_hash: header.block_hash(),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+
+        let mut network = Network::new_null();
+        let endpoint = |port| SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
+        let (upstream, _) = network
+            .add(
+                endpoint(31_001),
+                endpoint(31_002),
+                ChannelDirection::Outbound,
+                Timestamp::new_test_instance(),
+            )
+            .unwrap();
+        let (source, _) = network
+            .add(
+                endpoint(32_001),
+                endpoint(32_002),
+                ChannelDirection::Outbound,
+                Timestamp::new_test_instance(),
+            )
+            .unwrap();
+        upstream.set_mode(rsnano_network::ChannelMode::Established);
+        source.set_mode(rsnano_network::ChannelMode::Established);
+        upstream.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY);
+        source.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY);
+        let sender = MessageSender::new_null();
+        let sent = sender.track();
+        let processor = Arc::new(NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(network).into(),
+            NetworkFilter::default().into(),
+            BlockProcessorQueue::new_null().into(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::none(),
+            Arc::new(Ledger::new_null()),
+            Some(verifier.clone()),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(sender)),
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        ));
+        let request_id = [0x7a; 32];
+        processor.remember_bitcoin_discovery_route(
+            account,
+            request_id,
+            announcement_bytes,
+            Some(upstream.channel_id()),
+            HashSet::from([source.channel_id()]),
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(&account);
+        body.extend_from_slice(&encode_peer_candidate(&evidence).unwrap());
+        let record = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountEvidence,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+            txid.to_byte_array(),
+            request_id,
+            evidence.merkle_proof.block_hash.to_byte_array(),
+            &body,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let chunk = BitcoinGossipChunk::decode(&record).unwrap();
+        processor.process_bitcoin_account_discovery(
+            &source,
+            chunk,
+            &body,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+        );
+        assert!(
+            processor
+                .bitcoin_account_discovery_routes
+                .lock()
+                .unwrap()
+                .get(&(account, request_id))
+                .unwrap()
+                .pending_proofs
+                .contains_key(&(
+                    txid.to_byte_array(),
+                    evidence.merkle_proof.block_hash.to_byte_array()
+                ))
+        );
+        let watch_record = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountEvidence,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+            txid.to_byte_array(),
+            [0; 32],
+            evidence.merkle_proof.block_hash.to_byte_array(),
+            &body,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        processor.process_bitcoin_account_discovery(
+            &source,
+            BitcoinGossipChunk::decode(&watch_record).unwrap(),
+            &body,
+            genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+        );
+        assert!(
+            processor
+                .pending_bitcoin_watch_proofs
+                .lock()
+                .unwrap()
+                .contains_key(&(
+                    account,
+                    txid.to_byte_array(),
+                    evidence.merkle_proof.block_hash.to_byte_array()
+                ))
+        );
+
+        let upstream_capacity_before_headers = upstream.free_capacity(TrafficType::Generic);
+        verifier
+            .accept_typed_header(&header, 2_000_000_000)
+            .unwrap();
+        processor.wake_peer_evidence_dependencies();
+        assert!(
+            upstream.free_capacity(TrafficType::Generic)
+                <= upstream_capacity_before_headers.saturating_sub(2)
+        );
+
+        let proof_records = sent
+            .output()
+            .into_iter()
+            .filter_map(|event| {
+                if event.channel_id != upstream.channel_id() {
+                    return None;
+                }
+                match event.message {
+                    Message::AscPullAck(ack) => match ack.pull_type {
+                        AscPullAckType::BitcoinGossip(payload) => Some(payload.evidence_records),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            })
+            .flatten()
+            .filter_map(|record| BitcoinGossipChunk::decode(&record).ok())
+            .collect::<Vec<_>>();
+        assert!(proof_records.iter().any(|chunk| {
+            chunk.kind == BitcoinGossipKind::AccountEvidence
+                && chunk.account == account
+                && chunk.txid == txid.to_byte_array()
+                && chunk.block_hash == request_id
+                && chunk.inclusion_hash == evidence.merkle_proof.block_hash.to_byte_array()
+        }));
+        assert!(proof_records.iter().any(|chunk| {
+            chunk.kind == BitcoinGossipKind::AccountEvidence
+                && chunk.account == account
+                && chunk.txid == txid.to_byte_array()
+                && chunk.block_hash == [0; 32]
+                && chunk.inclusion_hash == evidence.merkle_proof.block_hash.to_byte_array()
+        }));
     }
 }
 
@@ -3524,7 +4890,7 @@ mod bitcoin_header_peer_tests {
         }));
         let sender = Arc::new(Mutex::new(message_sender));
         let sent = sender.lock().unwrap().track();
-        let processor = NetworkMessageProcessor::new(
+        let processor = Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
@@ -3544,7 +4910,7 @@ mod bitcoin_header_peer_tests {
             sender,
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
-        );
+        ));
 
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
@@ -3864,7 +5230,7 @@ mod bitcoin_header_peer_tests {
 
         let sender = Arc::new(Mutex::new(MessageSender::new_null()));
         let sent = sender.lock().unwrap().track();
-        let processor = NetworkMessageProcessor::new(
+        let processor = Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
@@ -3884,7 +5250,7 @@ mod bitcoin_header_peer_tests {
             sender,
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
-        );
+        ));
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
         const REQUEST_ID: u64 = 76;
@@ -4221,7 +5587,7 @@ mod bitcoin_peer_retry_tests {
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
         let sender = Arc::new(Mutex::new(MessageSender::new_null()));
         let sent = sender.lock().unwrap().track();
-        let processor = NetworkMessageProcessor::new(
+        let processor = Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(network).into(),
             NetworkFilter::default().into(),
@@ -4241,7 +5607,7 @@ mod bitcoin_peer_retry_tests {
             sender,
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
-        );
+        ));
         let request_id = 92;
         *processor.last_bitcoin_peer_retry_check.lock().unwrap() =
             Instant::now() - Duration::from_secs(2);
@@ -4290,7 +5656,7 @@ mod bitcoin_peer_retry_tests {
         );
         let sender = Arc::new(Mutex::new(MessageSender::new_null()));
         let sent = sender.lock().unwrap().track();
-        let processor = NetworkMessageProcessor::new(
+        let processor = Arc::new(NetworkMessageProcessor::new(
             Stats::default().into(),
             RwLock::new(Network::new_null()).into(),
             NetworkFilter::default().into(),
@@ -4310,7 +5676,7 @@ mod bitcoin_peer_retry_tests {
             sender,
             #[cfg(feature = "ledger_snapshots")]
             LedgerSnapshots::new_null().into(),
-        );
+        ));
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
 

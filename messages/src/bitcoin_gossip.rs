@@ -631,7 +631,7 @@ mod tests {
             genesis,
             txid,
             request_id,
-            [0; 32],
+            [8; 32],
             &evidence_body,
         )
         .unwrap();
@@ -640,6 +640,7 @@ mod tests {
         assert_eq!(decoded_evidence.txid, txid);
         assert_eq!(decoded_evidence.account, account);
         assert_eq!(decoded_evidence.block_hash, request_id);
+        assert_eq!(decoded_evidence.inclusion_hash, [8; 32]);
     }
 
     #[test]

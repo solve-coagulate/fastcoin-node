@@ -63,6 +63,10 @@ impl RpcCommandHandler {
             bail!("Block work is less than threshold");
         }
 
+        if is_async && self.node.submit_bitcoin_account_announcement(&block) {
+            return Ok(serde_json::to_value(StartedResponse::new(true))?);
+        }
+
         if !is_async {
             let hash = block.hash();
             let result = self.node.process_local(block.clone());

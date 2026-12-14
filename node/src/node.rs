@@ -1198,7 +1198,7 @@ impl Node {
             node_id_key.clone(),
             latest_keepalives.clone(),
             network_params.network_identifier(),
-            if network_params.network.current_network.is_fastcoin() {
+            if network_params.network.current_network.is_fastcoin() && bitcoin_spv.is_some() {
                 rsnano_messages::FASTCOIN_BITCOIN_CAPABILITIES
                     | if bitcoin_provider_sync.is_some() {
                         rsnano_messages::CAPABILITY_BITCOIN_ACCOUNT_SEARCH
@@ -1882,12 +1882,20 @@ impl Node {
     }
 
     pub fn process_local(&self, block: Block) -> Result<(), BlockError> {
-        self.network_message_processor
-            .announce_bitcoin_account(&block);
+        if self.submit_bitcoin_account_announcement(&block) {
+            return Ok(());
+        }
         self.block_processor_queue
             .push_blocking(Arc::new(block), BlockSource::Local)
             .map_err(|_| BlockError::BadSignature)?
             .map(|_| {})
+    }
+
+    /// Submit a signed null-state account announcement for Bitcoin discovery.
+    /// Such a block is a P2P request and must not be inserted into the ledger.
+    pub fn submit_bitcoin_account_announcement(&self, block: &Block) -> bool {
+        self.network_message_processor
+            .announce_bitcoin_account(block)
     }
 
     pub fn try_process(&self, block: Block) -> Result<SavedBlock, BlockError> {
@@ -2395,6 +2403,40 @@ mod tests {
         };
 
         assert!(error.to_string().contains("claim evidence is not cached"));
+    }
+
+    #[test]
+    fn signed_account_announcement_is_accepted_without_ledger_insertion() {
+        let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
+        let args = NodeArgs {
+            config: NodeConfig::new(None, &network_params, 2),
+            network_params,
+            bitcoin_spv_config: Some(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            }),
+            ..NodeArgs::create_test_instance()
+        };
+        let node = Node::new(args, true, NodeIdKeyFile::new_null());
+        let key = PrivateKey::from(8102);
+        let mut announcement: Block = rsnano_types::StateBlockArgs {
+            key: &key,
+            previous: BlockHash::ZERO,
+            representative: rsnano_types::PublicKey::ZERO,
+            balance: Amount::ZERO,
+            link: rsnano_types::Link::ZERO,
+            work: WorkNonce::from(0),
+        }
+        .into();
+        let root = announcement.root();
+        announcement.set_work(node.work_generate_dev(root));
+        let hash = announcement.hash();
+
+        assert!(node.process_local(announcement).is_ok());
+        assert!(!node.ledger.any().block_exists(&hash));
     }
 
     #[test]
