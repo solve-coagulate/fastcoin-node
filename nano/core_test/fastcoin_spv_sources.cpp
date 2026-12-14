@@ -888,8 +888,8 @@ TEST (fastcoin_bitcoin_gossip, inventory_exchanges_new_inclusion_for_same_txid_w
 		config.fastcoin_bitcoin_gossip_enabled = false;
 		return config;
 	};
-	auto provider = system.add_node (make_config ());
-	auto receiver = system.add_node (make_config ());
+	auto provider = system.make_disconnected_node (make_config (), nano::node_flags{});
+	auto receiver = system.make_disconnected_node (make_config (), nano::node_flags{});
 	nano::keypair owner;
 	auto const raw = make_burn_transaction (owner.pub, 42);
 	nano::bitcoin::hash_bytes txid{};
@@ -933,6 +933,7 @@ TEST (fastcoin_bitcoin_gossip, inventory_exchanges_new_inclusion_for_same_txid_w
 	}
 	provider->bootstrap.reset ();
 	receiver->bootstrap.reset ();
+	ASSERT_TRUE (provider->network.merge_peer (receiver->network.endpoint ()));
 
 	auto const sync_error = system.poll_until_true (10s, [&] {
 		auto receiver_transaction = receiver->store.tx_begin_read ();
