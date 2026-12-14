@@ -188,6 +188,7 @@ public: // Dependencies
 	bool fastcoin_bitcoin_evidence_enabled;
 	bool fastcoin_bitcoin_gossip_enabled;
 	bool fastcoin_bitcoin_account_discovery_enabled;
+	bool fastcoin_bitcoin_account_inventory_enabled;
 
 public: // Strategies
 	std::unique_ptr<nano::bootstrap::priority_strategy> priority_strat_impl;

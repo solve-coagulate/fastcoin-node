@@ -55,6 +55,7 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 	fastcoin_bitcoin_evidence_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_evidence_enabled },
 	fastcoin_bitcoin_gossip_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_gossip_enabled },
 	fastcoin_bitcoin_account_discovery_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_account_discovery_enabled },
+	fastcoin_bitcoin_account_inventory_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_account_inventory_enabled },
 	priority_strat_impl{ std::make_unique<priority_strategy> (*this) },
 	priority_strat{ *priority_strat_impl },
 	database_strat_impl{ std::make_unique<database_strategy> (*this) },
@@ -706,7 +707,7 @@ void bootstrap_context::maintenance (nano::unique_lock<nano::mutex> & lock)
 
 	accounts.decay_blocking ();
 
-	topo_strat.maintenance ();
+	topo_strat.maintenance (lock);
 
 	auto const now = std::chrono::steady_clock::now ();
 	auto should_timeout = [&] (async_tag const & tag) {

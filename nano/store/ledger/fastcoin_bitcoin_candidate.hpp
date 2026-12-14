@@ -27,6 +27,14 @@ struct fastcoin_bitcoin_candidate
 	std::vector<uint8_t> account_announcement;
 };
 
+struct fastcoin_bitcoin_candidate_id
+{
+	nano::bitcoin::hash_bytes bitcoin_genesis{};
+	nano::account account{};
+	nano::bitcoin::hash_bytes txid{};
+	bool has_account_announcement{};
+};
+
 class fastcoin_bitcoin_candidate_view
 {
 public:
@@ -36,6 +44,9 @@ public:
 	bool del (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &, nano::bitcoin::hash_bytes const &);
 	void clear_account_announcement (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &);
 	std::vector<fastcoin_bitcoin_candidate> all (nano::store::transaction const &) const;
+	std::vector<fastcoin_bitcoin_candidate> for_account (nano::store::transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &) const;
+	std::vector<fastcoin_bitcoin_candidate_id> all_ids (nano::store::transaction const &) const;
+	std::vector<fastcoin_bitcoin_candidate_id> for_account_ids (nano::store::transaction const &, nano::bitcoin::hash_bytes const &, nano::account const &) const;
 
 	static constexpr size_t max_raw_transaction_size = 4'000'000;
 	static constexpr size_t max_total_raw_transaction_bytes = 64 * 1024 * 1024;

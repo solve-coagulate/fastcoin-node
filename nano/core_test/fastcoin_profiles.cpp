@@ -139,10 +139,12 @@ TEST (fastcoin_profiles, canonical_mainnet_and_testnet_parameters)
 		EXPECT_TRUE (config.fastcoin_bitcoin_headers_enabled);
 		EXPECT_TRUE (config.fastcoin_bitcoin_evidence_enabled);
 		EXPECT_TRUE (config.fastcoin_bitcoin_gossip_enabled);
+		EXPECT_TRUE (config.fastcoin_bitcoin_account_inventory_enabled);
 		config.fastcoin_bitcoin_p2p_enabled = false;
 		config.fastcoin_bitcoin_headers_enabled = false;
 		config.fastcoin_bitcoin_evidence_enabled = false;
 		config.fastcoin_bitcoin_gossip_enabled = false;
+		config.fastcoin_bitcoin_account_inventory_enabled = false;
 		nano::tomlconfig serialized;
 		ASSERT_FALSE (config.serialize_toml (serialized));
 		std::ostringstream output;
@@ -159,6 +161,7 @@ TEST (fastcoin_profiles, canonical_mainnet_and_testnet_parameters)
 		EXPECT_FALSE (roundtrip.fastcoin_bitcoin_headers_enabled);
 		EXPECT_FALSE (roundtrip.fastcoin_bitcoin_evidence_enabled);
 		EXPECT_FALSE (roundtrip.fastcoin_bitcoin_gossip_enabled);
+		EXPECT_FALSE (roundtrip.fastcoin_bitcoin_account_inventory_enabled);
 	}
 }
 

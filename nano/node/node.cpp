@@ -1117,6 +1117,10 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 			caps.reset (nano::node_capabilities::bitcoin_account_discovery);
 			caps.reset (nano::node_capabilities::bitcoin_account_search);
 		}
+		if (!config.fastcoin_bitcoin_enabled || !config.fastcoin_bitcoin_p2p_enabled || !config.fastcoin_bitcoin_account_inventory_enabled)
+		{
+			caps.reset (nano::node_capabilities::bitcoin_account_inventory);
+		}
 		if (config.fastcoin_bitcoin_spv_servers.empty ())
 			caps.reset (nano::node_capabilities::bitcoin_account_search);
 		return caps;
@@ -1146,6 +1150,10 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 		caps.set (nano::node_capabilities::bitcoin_account_discovery);
 		if (!config.fastcoin_bitcoin_spv_servers.empty ())
 			caps.set (nano::node_capabilities::bitcoin_account_search);
+	}
+	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_account_inventory_enabled)
+	{
+		caps.set (nano::node_capabilities::bitcoin_account_inventory);
 	}
 	return caps;
 }

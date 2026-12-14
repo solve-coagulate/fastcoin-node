@@ -279,6 +279,26 @@ std::vector<fastcoin_bitcoin_evidence> fastcoin_bitcoin_evidence_view::all (nano
 	return result;
 }
 
+void fastcoin_bitcoin_evidence_view::for_each (nano::store::transaction const & txn, std::function<void (fastcoin_bitcoin_evidence const &)> const & action) const
+{
+	for (auto iterator = backend.begin (txn, table), end = backend.end (txn, table); iterator != end; ++iterator)
+	{
+		auto const entry = *iterator;
+		if (entry.first.size () != legacy_key_size && entry.first.size () != inclusion_key_size)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin evidence key size" };
+		nano::bufferstream stream{ reinterpret_cast<uint8_t const *> (entry.first.data ()), entry.first.size () };
+		nano::bitcoin::hash_bytes genesis{};
+		nano::bitcoin::hash_bytes txid{};
+		nano::read (stream, genesis);
+		nano::read (stream, txid);
+		auto record = deserialize_value (nano::store::db_val{ entry.second }, genesis, txid);
+		if (entry.first.size () == inclusion_key_size
+		&& !std::equal (record.inclusion_block_hash.begin (), record.inclusion_block_hash.end (), static_cast<uint8_t const *> (entry.first.data ()) + legacy_key_size))
+			throw std::runtime_error{ "Fastcoin Bitcoin evidence key does not match its inclusion block" };
+		action (record);
+	}
+}
+
 size_t fastcoin_bitcoin_evidence_view::count (nano::store::transaction const & txn) const
 {
 	return backend.count (txn, table);

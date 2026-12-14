@@ -4,6 +4,7 @@
 #include <nano/store/backend.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -46,6 +47,7 @@ public:
 	/** Insert into a bounded pending table, evicting its oldest record when full. */
 	bool put_if_capacity (nano::store::write_transaction const &, fastcoin_bitcoin_evidence const &, size_t max_records, std::optional<fastcoin_bitcoin_evidence> * evicted = nullptr);
 	std::vector<fastcoin_bitcoin_evidence> all (nano::store::transaction const &) const;
+	void for_each (nano::store::transaction const &, std::function<void (fastcoin_bitcoin_evidence const &)> const &) const;
 	size_t count (nano::store::transaction const &) const;
 
 	static constexpr size_t max_raw_transaction_size = 4'000'000;

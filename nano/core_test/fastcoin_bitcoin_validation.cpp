@@ -415,6 +415,12 @@ TEST (fastcoin_bitcoin_transaction, detects_known_op0_witness_script_preimages)
 		candidate.account_announcement = { 1, 2, 3, 4 };
 		store->fastcoin_bitcoin_candidate.put (txn, candidate, 10);
 		ASSERT_EQ (store->fastcoin_bitcoin_candidate.get (txn, genesis, account, parent_txid)->account_announcement, candidate.account_announcement);
+		auto const all_ids = store->fastcoin_bitcoin_candidate.all_ids (txn);
+		ASSERT_EQ (all_ids.size (), 1);
+		EXPECT_TRUE (all_ids.front ().has_account_announcement);
+		auto const account_ids = store->fastcoin_bitcoin_candidate.for_account_ids (txn, genesis, account);
+		ASSERT_EQ (account_ids.size (), 1);
+		EXPECT_EQ (account_ids.front ().txid, parent_txid);
 		store->fastcoin_bitcoin_candidate.clear_account_announcement (txn, genesis, account);
 		EXPECT_TRUE (store->fastcoin_bitcoin_candidate.get (txn, genesis, account, parent_txid)->account_announcement.empty ());
 	}

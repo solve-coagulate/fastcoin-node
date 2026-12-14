@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <list>
 
 #include <flatbuffers/flatbuffers.h>
@@ -50,9 +51,14 @@ public:
 		node.logger.debug (nano::log::type::ipc, "Creating session with id: {}", session_id.load ());
 	}
 
-	~session () override
+	~session () override = default;
+
+	void start ()
 	{
-		close ();
+		auto self = this->shared_from_this ();
+		boost::asio::dispatch (strand, [self] {
+			self->read_next_request ();
+		});
 	}
 
 	SOCKET_TYPE & get_socket ()
@@ -411,9 +417,12 @@ public:
 	/** Shut down and close socket. This is also called if the timer expires. */
 	void close () override
 	{
-		boost::system::error_code ec_ignored;
-		socket.shutdown (boost::asio::ip::tcp::socket::shutdown_both, ec_ignored);
-		socket.close (ec_ignored);
+		auto self = this->shared_from_this ();
+		boost::asio::dispatch (strand, [self] {
+			boost::system::error_code ec_ignored;
+			self->socket.shutdown (boost::asio::ip::tcp::socket::shutdown_both, ec_ignored);
+			self->socket.close (ec_ignored);
+		});
 	}
 
 private:
@@ -476,15 +485,17 @@ class socket_transport : public nano::ipc::transport
 public:
 	socket_transport (nano::ipc::ipc_server & server_a, ENDPOINT_TYPE endpoint_a, nano::ipc::ipc_config_transport & config_transport_a, int concurrency_a) :
 		server (server_a),
-		config_transport (config_transport_a)
+		config_transport (config_transport_a),
+		io_ctx (std::make_shared<boost::asio::io_context> ()),
+		acceptor_strand (boost::asio::make_strand (*io_ctx))
 	{
-		io_ctx = std::make_shared<boost::asio::io_context> ();
-
 		boost::asio::socket_base::reuse_address option (true);
 		boost::asio::socket_base::keep_alive option_keepalive (true);
 		acceptor = std::make_unique<ACCEPTOR_TYPE> (context (), endpoint_a);
 		acceptor->set_option (option);
 		acceptor->set_option (option_keepalive);
+		if constexpr (std::is_same_v<ACCEPTOR_TYPE, boost::asio::ip::tcp::acceptor>)
+			listening_port_value = acceptor->local_endpoint ().port ();
 		accept ();
 
 		runner = std::make_unique<nano::thread_runner> (io_ctx, server.logger, static_cast<unsigned> (std::max (1, concurrency_a)), nano::thread_role::name::io_ipc);
@@ -498,41 +509,44 @@ public:
 
 	void accept ()
 	{
-		// Prepare the next session
-		auto new_session (std::make_shared<session<SOCKET_TYPE>> (server, io_ctx, config_transport));
+		boost::asio::dispatch (acceptor_strand, [this] {
+			// Prepare the next session
+			auto new_session (std::make_shared<session<SOCKET_TYPE>> (server, io_ctx, config_transport));
 
-		// Track session immediately so it can be closed on shutdown
-		{
-			auto sessions_locked = sessions.lock ();
-			sessions_locked->remove_if ([] (auto const & ws) { return ws.expired (); });
-			sessions_locked->push_back (new_session);
-		}
+			std::weak_ptr<nano::node> nano_weak = server.node.shared ();
+			acceptor->async_accept (new_session->get_socket (), boost::asio::bind_executor (acceptor_strand, [this, new_session, nano_weak] (boost::system::error_code const & ec) {
+				auto node = nano_weak.lock ();
+				if (!node || stopped.load ())
+				{
+					return;
+				}
 
-		std::weak_ptr<nano::node> nano_weak = server.node.shared ();
-		acceptor->async_accept (new_session->get_socket (), [this, new_session, nano_weak] (boost::system::error_code const & ec) {
-			auto node = nano_weak.lock ();
-			if (!node)
-			{
-				return;
-			}
+				if (!ec)
+				{
+					// Only accepted sockets are closed by stop(). The acceptor strand serializes
+					// registration against shutdown, and session::start serializes the first read
+					// against a subsequent close on the session strand.
+					{
+						auto sessions_locked = sessions.lock ();
+						sessions_locked->remove_if ([] (auto const & ws) { return ws.expired (); });
+						sessions_locked->push_back (new_session);
+					}
+					new_session->start ();
+				}
+				else if (ec != boost::asio::error::operation_aborted)
+				{
+					node->logger.error (nano::log::type::ipc, "Acceptor error: {}", ec.message ());
+				}
 
-			if (!ec)
-			{
-				new_session->read_next_request ();
-			}
-			else
-			{
-				node->logger.error (nano::log::type::ipc, "Acceptor error: {}", ec.message ());
-			}
-
-			if (ec != boost::asio::error::operation_aborted && acceptor->is_open ())
-			{
-				accept ();
-			}
-			else
-			{
-				node->logger.info (nano::log::type::ipc, "Shutting down");
-			}
+				if (ec != boost::asio::error::operation_aborted && acceptor->is_open ())
+				{
+					accept ();
+				}
+				else
+				{
+					node->logger.info (nano::log::type::ipc, "Shutting down");
+				}
+			}));
 		});
 	}
 
@@ -540,21 +554,30 @@ public:
 	{
 		release_assert (io_ctx);
 		release_assert (runner);
+		if (stopped.exchange (true))
+			return;
 
-		acceptor->close ();
+		std::promise<void> stopped_promise;
+		auto stopped_future = stopped_promise.get_future ();
+		boost::asio::post (acceptor_strand, [this, &stopped_promise] {
+			boost::system::error_code ignored;
+			acceptor->close (ignored);
 
-		// Close all active sessions to cancel pending async operations
-		{
-			auto sessions_locked = sessions.lock ();
-			for (auto & session_weak : sessions_locked.get ())
+			// Close all active sessions to cancel pending async operations
 			{
-				if (auto session = session_weak.lock ())
+				auto sessions_locked = sessions.lock ();
+				for (auto & session_weak : sessions_locked.get ())
 				{
-					session->close ();
+					if (auto session = session_weak.lock ())
+					{
+						session->close ();
+					}
 				}
+				sessions_locked->clear ();
 			}
-			sessions_locked->clear ();
-		}
+			stopped_promise.set_value ();
+		});
+		stopped_future.wait ();
 
 		// Let io_context drain naturally - don't call io_ctx->stop()
 		// The cancelled handlers need to run to release their captured shared_ptrs
@@ -569,7 +592,10 @@ private:
 	std::unique_ptr<nano::thread_runner> runner;
 	std::shared_ptr<boost::asio::io_context> io_ctx;
 	std::unique_ptr<ACCEPTOR_TYPE> acceptor;
+	boost::asio::strand<boost::asio::io_context::executor_type> acceptor_strand;
 	nano::locked<std::list<std::weak_ptr<session<SOCKET_TYPE>>>> sessions;
+	std::optional<std::uint16_t> listening_port_value;
+	std::atomic_bool stopped{ false };
 };
 
 using tcp_socket_transport = socket_transport<boost::asio::ip::tcp::acceptor, boost::asio::ip::tcp::socket, boost::asio::ip::tcp::endpoint>;
@@ -580,13 +606,7 @@ using domain_socket_transport = socket_transport<boost::asio::local::stream_prot
 template <typename ACCEPTOR_TYPE, typename SOCKET_TYPE, typename ENDPOINT_TYPE>
 std::optional<std::uint16_t> socket_transport<ACCEPTOR_TYPE, SOCKET_TYPE, ENDPOINT_TYPE>::listening_port () const
 {
-	using self = socket_transport<ACCEPTOR_TYPE, SOCKET_TYPE, ENDPOINT_TYPE>;
-	if constexpr (std::is_same_v<self, tcp_socket_transport>)
-	{
-		return acceptor->local_endpoint ().port ();
-	}
-
-	return std::nullopt;
+	return listening_port_value;
 }
 
 }

@@ -391,6 +391,7 @@ TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_candidate_gossip));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_discovery));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_search));
+	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_inventory));
 	EXPECT_EQ (1, provider.connection_count ());
 	EXPECT_TRUE (node->fastcoin_bitcoin_service_impl->is_synchronized ());
 	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
@@ -416,6 +417,7 @@ TEST (fastcoin_spv_sources, startup_backfills_persisted_claim_evidence)
 	auto node = std::make_shared<nano::node> (nano::unique_path (), config, system.work, nano::node_flags{});
 	EXPECT_TRUE (node->get_capabilities ().test (nano::node_capabilities::bitcoin_account_discovery));
 	EXPECT_TRUE (node->get_capabilities ().test (nano::node_capabilities::bitcoin_account_search));
+	EXPECT_TRUE (node->get_capabilities ().test (nano::node_capabilities::bitcoin_account_inventory));
 
 	nano::keypair owner;
 	nano::link const link{ nano::block_hash{ 123 } };
@@ -557,6 +559,63 @@ TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed
 	}
 }
 
+TEST (fastcoin_bitcoin_gossip, inventory_candidate_rejects_unsolicited_signed_zero_height_account)
+{
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	auto target = system.make_disconnected_node (config, nano::node_flags{});
+	nano::keypair owner;
+	auto const raw = make_burn_transaction (owner.pub, 42);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw, txid, outputs));
+	auto const announcement = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{}, nano::account{}, nano::amount{}, nano::link{},
+	owner.prv, owner.pub, system.work.generate (owner.pub).value ());
+	std::vector<uint8_t> announcement_bytes;
+	nano::vectorstream announcement_stream{ announcement_bytes };
+	nano::serialize_block (announcement_stream, *announcement);
+	release_assert (announcement_stream.pubsync () == 0);
+
+	std::vector<uint8_t> body;
+	nano::vectorstream body_stream{ body };
+	nano::write (body_stream, owner.pub);
+	nano::write_big_endian (body_stream, static_cast<uint16_t> (announcement_bytes.size ()));
+	nano::write (body_stream, announcement_bytes);
+	nano::write (body_stream, raw);
+	release_assert (body_stream.pubsync () == 0);
+	std::vector<uint8_t> record;
+	nano::vectorstream record_stream{ record };
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	nano::write (record_stream, uint8_t{ 2 });
+	nano::write (record_stream, uint8_t{ 9 });
+	nano::write (record_stream, genesis);
+	nano::write (record_stream, txid);
+	nano::write (record_stream, nano::bitcoin::hash_bytes{});
+	nano::write (record_stream, owner.pub);
+	nano::write (record_stream, nano::bitcoin::hash_bytes{});
+	nano::write_big_endian (record_stream, static_cast<uint32_t> (body.size ()));
+	nano::write_big_endian (record_stream, uint32_t{ 0 });
+	nano::write (record_stream, body);
+	release_assert (record_stream.pubsync () == 0);
+	nano::messages::asc_pull_ack message{ target->network_params.network };
+	message.type = nano::messages::asc_pull_type::bitcoin_gossip;
+	nano::messages::asc_pull_ack::blocks_random_evidence_payload payload;
+	payload.evidence_records.push_back (std::move (record));
+	message.payload = std::move (payload);
+	nano::transport::peer_info peer;
+	peer.capabilities.set (nano::node_capabilities::bitcoin_account_inventory);
+	auto channel = std::make_shared<nano::transport::fake::channel> (*target, peer);
+	target->bootstrap.process (message, channel);
+
+	auto transaction = target->store.tx_begin_read ();
+	auto const candidate = target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
+	EXPECT_FALSE (candidate);
+	EXPECT_FALSE (target->store.account.get (transaction, owner.pub));
+}
+
 TEST (fastcoin_bitcoin_gossip, p2p_can_be_disabled_without_disabling_local_claim_service)
 {
 	nano::test::system system;
@@ -674,9 +733,11 @@ TEST (fastcoin_bitcoin_gossip, signed_account_discovery_returns_a_cached_transac
 	EXPECT_FALSE (nano::validate_message (owner.pub, announcement->hash (), announcement->signature));
 	EXPECT_GE (params.work.difficulty (*announcement), params.work.threshold_entry (announcement->work_version (), nano::block_type::state));
 	ASSERT_TRUE (wallet_node->bootstrap.bitcoin_account_discovery_available ());
-	ASSERT_NE (wallet_node->network.find_node_id (provider->get_node_id ()), nullptr);
+	auto const provider_channel = wallet_node->network.find_node_id (provider->get_node_id ());
+	ASSERT_NE (provider_channel, nullptr);
+	ASSERT_TRUE (provider_channel->get_flags ().test (nano::node_capabilities::bitcoin_account_inventory));
 	ASSERT_TRUE (wallet_node->bootstrap.announce_bitcoin_account (*announcement));
-	auto const synced = system.poll_until_true (5s, [&] {
+	auto const sync_error = system.poll_until_true (5s, [&] {
 		auto transaction = wallet_node->store.tx_begin_read ();
 		auto const candidate = wallet_node->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
 		return candidate && candidate->raw_transaction == raw && !candidate->account_announcement.empty ();
@@ -686,7 +747,204 @@ TEST (fastcoin_bitcoin_gossip, signed_account_discovery_returns_a_cached_transac
 		auto const cached = provider->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
 		EXPECT_TRUE (cached && !cached->account_announcement.empty ()) << "provider did not accept the signed announcement";
 	}
-	EXPECT_FALSE (synced);
+	EXPECT_FALSE (sync_error);
+}
+
+TEST (fastcoin_bitcoin_gossip, inventory_backfills_preloaded_open_account_without_discovery_or_candidate_gossip)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	auto make_config = [&] {
+		nano::node_config config{ params };
+		config.peering_port = system.get_available_port ();
+		config.fastcoin_bitcoin_enabled = true;
+		config.fastcoin_bitcoin_network = "regtest";
+		config.fastcoin_bitcoin_account_discovery_enabled = false;
+		config.fastcoin_bitcoin_gossip_enabled = false;
+		return config;
+	};
+	auto provider = system.add_node (make_config ());
+	auto receiver = system.add_node (make_config ());
+
+	nano::keypair owner;
+	auto const raw = make_burn_transaction (owner.pub, 42);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw, txid, outputs));
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	for (auto const & node : { provider, receiver })
+	{
+		auto transaction = node->store.tx_begin_write ();
+		node->store.account.put (transaction, owner.pub, nano::account_info{});
+	}
+	{
+		auto transaction = provider->store.tx_begin_write ();
+		nano::store::ledger::fastcoin_bitcoin_candidate candidate;
+		candidate.bitcoin_genesis = genesis;
+		candidate.account = owner.pub;
+		candidate.txid = txid;
+		candidate.raw_transaction = raw;
+		provider->store.fastcoin_bitcoin_candidate.put (transaction, candidate, 1'000);
+	}
+	auto const provider_channel = receiver->network.find_node_id (provider->get_node_id ());
+	ASSERT_NE (provider_channel, nullptr);
+	ASSERT_TRUE (provider_channel->get_flags ().test (nano::node_capabilities::bitcoin_account_inventory));
+	EXPECT_FALSE (provider_channel->get_flags ().test (nano::node_capabilities::bitcoin_account_discovery));
+	EXPECT_FALSE (provider_channel->get_flags ().test (nano::node_capabilities::bitcoin_candidate_gossip));
+	provider->bootstrap.reset ();
+	receiver->bootstrap.reset ();
+
+	auto const sync_error = system.poll_until_true (30s, [&] {
+		auto transaction = receiver->store.tx_begin_read ();
+		auto const candidate = receiver->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);
+		return candidate && candidate->raw_transaction == raw;
+	});
+	EXPECT_FALSE (sync_error);
+}
+
+TEST (fastcoin_bitcoin_gossip, inventory_continues_candidates_and_proofs_after_the_response_record_limit)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	auto make_config = [&] {
+		nano::node_config config{ params };
+		config.peering_port = system.get_available_port ();
+		config.fastcoin_bitcoin_enabled = true;
+		config.fastcoin_bitcoin_network = "regtest";
+		config.fastcoin_bitcoin_account_discovery_enabled = false;
+		config.fastcoin_bitcoin_gossip_enabled = false;
+		return config;
+	};
+	auto provider = system.add_node (make_config ());
+	auto receiver = system.add_node (make_config ());
+	nano::keypair owner;
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	std::vector<std::pair<nano::bitcoin::hash_bytes, std::vector<uint8_t>>> candidates;
+	for (uint32_t i = 0; i < 512; ++i)
+	{
+		auto const raw = make_burn_transaction (owner.pub, 42 + i);
+		nano::bitcoin::hash_bytes txid{};
+		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+		ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw, txid, outputs));
+		candidates.emplace_back (txid, raw);
+	}
+	for (auto const & node : { provider, receiver })
+	{
+		auto transaction = node->store.tx_begin_write ();
+		node->store.account.put (transaction, owner.pub, nano::account_info{});
+	}
+	{
+		auto transaction = provider->store.tx_begin_write ();
+		for (auto const & [txid, raw] : candidates)
+		{
+			nano::store::ledger::fastcoin_bitcoin_candidate candidate;
+			candidate.bitcoin_genesis = genesis;
+			candidate.account = owner.pub;
+			candidate.txid = txid;
+			candidate.raw_transaction = raw;
+			provider->store.fastcoin_bitcoin_candidate.put (transaction, candidate, 1'000);
+		}
+		nano::store::ledger::fastcoin_bitcoin_evidence evidence;
+		evidence.bitcoin_genesis = genesis;
+		evidence.txid = candidates.front ().first;
+		evidence.raw_transaction = candidates.front ().second;
+		evidence.inclusion_height = 1;
+		evidence.inclusion_block_hash = nano::bitcoin::hash_bytes{ 0x42 };
+		provider->store.fastcoin_bitcoin_evidence.put (transaction, evidence);
+	}
+	provider->bootstrap.reset ();
+	receiver->bootstrap.reset ();
+
+	auto const proof_error = system.poll_until_true (12s, [&] {
+		auto transaction = receiver->store.tx_begin_read ();
+		return receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, candidates.front ().first).has_value ();
+	});
+	EXPECT_FALSE (proof_error) << "proof was starved by candidate records across the response limit";
+	{
+		auto transaction = receiver->store.tx_begin_read ();
+		EXPECT_LT (receiver->store.fastcoin_bitcoin_candidate.for_account (transaction, genesis, owner.pub).size (), candidates.size ())
+		<< "proof arrived only after all candidates, so the capped response did not prioritize the other record type";
+	}
+
+	auto const sync_error = system.poll_until_true (30s, [&] {
+		auto transaction = receiver->store.tx_begin_read ();
+		return receiver->store.fastcoin_bitcoin_candidate.for_account (transaction, genesis, owner.pub).size () == candidates.size ();
+	});
+	if (sync_error)
+	{
+		auto transaction = receiver->store.tx_begin_read ();
+		ADD_FAILURE () << "inventory transfer stopped at " << receiver->store.fastcoin_bitcoin_candidate.for_account (transaction, genesis, owner.pub).size () << " of " << candidates.size () << " candidates";
+	}
+}
+
+TEST (fastcoin_bitcoin_gossip, inventory_exchanges_new_inclusion_for_same_txid_without_candidate)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	auto make_config = [&] {
+		nano::node_config config{ params };
+		config.peering_port = system.get_available_port ();
+		config.fastcoin_bitcoin_enabled = true;
+		config.fastcoin_bitcoin_network = "regtest";
+		config.fastcoin_bitcoin_account_discovery_enabled = false;
+		config.fastcoin_bitcoin_gossip_enabled = false;
+		return config;
+	};
+	auto provider = system.add_node (make_config ());
+	auto receiver = system.add_node (make_config ());
+	nano::keypair owner;
+	auto const raw = make_burn_transaction (owner.pub, 42);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw, txid, outputs));
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	for (auto const & node : { provider, receiver })
+	{
+		auto transaction = node->store.tx_begin_write ();
+		node->store.account.put (transaction, owner.pub, nano::account_info{});
+	}
+	auto const inclusion_hash = nano::bitcoin::hash_bytes{ 0x42 };
+	auto const stale_inclusion_hash = nano::bitcoin::hash_bytes{ 0x24 };
+	// Seed different inclusion identities for the same txid; the receiver has no
+	// headers yet, so the exchanged replacement must wait in pending evidence.
+	{
+		auto transaction = provider->store.tx_begin_write ();
+		nano::store::ledger::fastcoin_bitcoin_evidence evidence;
+		evidence.bitcoin_genesis = genesis;
+		evidence.txid = txid;
+		evidence.raw_transaction = raw;
+		evidence.inclusion_height = 1;
+		evidence.inclusion_block_hash = inclusion_hash;
+		provider->store.fastcoin_bitcoin_evidence.put (transaction, evidence);
+	}
+	{
+		auto transaction = receiver->store.tx_begin_write ();
+		nano::store::ledger::fastcoin_bitcoin_evidence stale_evidence;
+		stale_evidence.bitcoin_genesis = genesis;
+		stale_evidence.txid = txid;
+		stale_evidence.raw_transaction = raw;
+		stale_evidence.inclusion_height = 1;
+		stale_evidence.inclusion_block_hash = stale_inclusion_hash;
+		receiver->store.fastcoin_bitcoin_evidence.put (transaction, stale_evidence);
+	}
+	provider->bootstrap.reset ();
+	receiver->bootstrap.reset ();
+
+	auto const sync_error = system.poll_until_true (10s, [&] {
+		auto transaction = receiver->store.tx_begin_read ();
+		return receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, txid).has_value ();
+	});
+	EXPECT_FALSE (sync_error);
+	{
+		auto transaction = receiver->store.tx_begin_read ();
+		auto const pending = receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, txid);
+		ASSERT_TRUE (pending);
+		EXPECT_EQ (pending->inclusion_block_hash, inclusion_hash);
+	}
+	{
+		auto transaction = provider->store.tx_begin_read ();
+		EXPECT_FALSE (provider->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid));
+	}
 }
 
 TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)

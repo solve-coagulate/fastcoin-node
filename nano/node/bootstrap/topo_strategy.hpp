@@ -47,7 +47,7 @@ public:
 
 	void reset ();
 
-	void maintenance ();
+	void maintenance (nano::unique_lock<nano::mutex> &);
 
 	nano::container_info container_info () const;
 
@@ -80,8 +80,9 @@ private:
 	void fetch_one ();
 	void submit_one ();
 	void promote_pending_bitcoin_evidence ();
-	void send_gossip_record (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
+	bool send_gossip_record (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
 	nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std::shared_ptr<nano::transport::channel> const & exclude = {}, std::shared_ptr<nano::transport::channel> const & target = {});
+	void sync_bitcoin_account_inventories ();
 	bool reserve_discovery_result (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &,
 	std::shared_ptr<nano::transport::channel> const &, bool & already_reserved);
 	bool reserve_discovery_proof (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::shared_ptr<nano::transport::channel> const &);
@@ -107,6 +108,29 @@ private:
 	std::thread fetch_thread;
 	std::thread bitcoin_header_sync_thread;
 	std::thread bitcoin_evidence_promotion_thread;
+	std::map<std::string, std::map<nano::account, std::vector<uint8_t>>> bitcoin_inventory_advertised;
+	std::map<std::pair<std::string, nano::account>, std::chrono::steady_clock::time_point> bitcoin_inventory_retry;
+	std::mutex bitcoin_inventory_sync_mutex;
+	std::chrono::steady_clock::time_point bitcoin_inventory_refresh{};
+	std::atomic_bool bitcoin_inventory_snapshot_dirty{ true };
+	struct bitcoin_inventory_snapshot_entry
+	{
+		std::vector<uint8_t> summary;
+		std::vector<nano::bitcoin::hash_bytes> txids;
+		std::vector<std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>> proof_ids;
+	};
+	std::map<nano::account, bitcoin_inventory_snapshot_entry> bitcoin_inventory_snapshot;
+	std::map<std::pair<std::string, nano::account>, std::chrono::steady_clock::time_point> bitcoin_inventory_requests;
+	std::map<std::string, std::deque<std::chrono::steady_clock::time_point>> bitcoin_inventory_peer_requests;
+	struct bitcoin_inventory_response_cursor
+	{
+		std::size_t candidate_index{};
+		std::size_t proof_index{};
+		bool proofs_first{};
+	};
+	std::map<std::pair<std::string, nano::account>, bitcoin_inventory_response_cursor> bitcoin_inventory_response_cursors;
+	std::map<std::tuple<std::string, nano::account, std::vector<uint8_t>>, std::chrono::steady_clock::time_point> bitcoin_inventory_summaries;
+	std::map<std::tuple<std::string, nano::account, nano::bitcoin::hash_bytes>, std::chrono::steady_clock::time_point> bitcoin_inventory_pending;
 	std::thread submit_thread;
 
 	// Claim-link hashes that should be looked up as Bitcoin evidence rather than Nano blocks

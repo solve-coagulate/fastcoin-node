@@ -186,6 +186,7 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	toml.put ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled, "Enable Bitcoin proof exchange in random block responses. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled, "Enable unsolicited Bitcoin candidate, proof, and spend-alert gossip (0x08). Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled, "Enable signed wallet account discovery over Bitcoin P2P. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_account_inventory_enabled", fastcoin_bitcoin_account_inventory_enabled, "Enable peer-to-peer synchronization of retained Bitcoin transactions for known accounts. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_network", fastcoin_bitcoin_network, "Bitcoin chain parameters used for Fastcoin deposits: mainnet, testnet4 or regtest, as permitted by the selected Fastcoin profile.\ntype:string");
 	toml.put ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id, "32-byte Fastcoin identity used for peer separation and immutable ledger binding.\ntype:string,hex");
 	auto fastcoin_bitcoin_spv_servers_l = toml.create_array ("fastcoin_bitcoin_spv_servers", "Optional Electrum SPV provider endpoints as host:port entries. Provider data is independently verified.");
@@ -409,6 +410,7 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 		toml.get ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled);
 		toml.get ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled);
 		toml.get ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled);
+		toml.get ("fastcoin_bitcoin_account_inventory_enabled", fastcoin_bitcoin_account_inventory_enabled);
 		toml.get ("fastcoin_bitcoin_network", fastcoin_bitcoin_network);
 		toml.get ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id);
 		if (toml.has_key ("fastcoin_bitcoin_spv_servers"))

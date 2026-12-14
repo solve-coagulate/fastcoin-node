@@ -7,6 +7,7 @@
 #include <boost/endian/conversion.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -48,6 +49,63 @@ std::vector<uint8_t> value (candidate const & record)
 	nano::write_big_endian (stream, static_cast<uint16_t> (record.account_announcement.size ()));
 	nano::write (stream, record.account_announcement);
 	release_assert (stream.pubsync () == 0);
+	return result;
+}
+
+nano::store::ledger::fastcoin_bitcoin_candidate_id id_from_item (nano::store::iterator::value_type const & item)
+{
+	if (item.first.size () != key_size)
+		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate key size" };
+	nano::store::ledger::fastcoin_bitcoin_candidate_id result;
+	nano::bufferstream key_stream{ reinterpret_cast<uint8_t const *> (item.first.data ()), item.first.size () };
+	nano::read (key_stream, result.bitcoin_genesis);
+	nano::read (key_stream, result.account.bytes);
+	nano::read (key_stream, result.txid);
+	nano::bufferstream value_stream{ reinterpret_cast<uint8_t const *> (item.second.data ()), item.second.size () };
+	auto skip_bytes = [&] (size_t size) {
+		std::array<uint8_t, 4096> scratch{};
+		while (size > 0)
+		{
+			auto const chunk = std::min (size, scratch.size ());
+			if (value_stream.sgetn (scratch.data (), chunk) != static_cast<std::streamsize> (chunk))
+				return false;
+			size -= chunk;
+		}
+		return true;
+	};
+	uint8_t version{};
+	uint32_t raw_size{};
+	nano::read (value_stream, version);
+	nano::read_big_endian (value_stream, raw_size);
+	if (version < 1 || version > 3 || raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size
+	|| !skip_bytes (raw_size))
+		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate value" };
+	uint32_t provider_height{};
+	uint64_t first_seen{};
+	uint64_t last_seen{};
+	nano::read_big_endian (value_stream, provider_height);
+	nano::read_big_endian (value_stream, first_seen);
+	nano::read_big_endian (value_stream, last_seen);
+	(void)provider_height;
+	(void)first_seen;
+	(void)last_seen;
+	if (version >= 2)
+	{
+		uint8_t peer_received{};
+		nano::read (value_stream, peer_received);
+		if (peer_received > 1)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate source" };
+	}
+	if (version >= 3)
+	{
+		uint16_t announcement_size{};
+		nano::read_big_endian (value_stream, announcement_size);
+		if (announcement_size > 512 || !skip_bytes (announcement_size))
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin account announcement bounds" };
+		result.has_account_announcement = announcement_size > 0;
+	}
+	if (!nano::at_end (value_stream))
+		throw std::runtime_error{ "trailing bytes in Fastcoin Bitcoin candidate" };
 	return result;
 }
 
@@ -214,6 +272,52 @@ std::vector<fastcoin_bitcoin_candidate> fastcoin_bitcoin_candidate_view::all (na
 		nano::read (stream, account.bytes);
 		nano::read (stream, txid);
 		result.push_back (decode (nano::store::db_val{ item.second }, genesis, account, txid));
+	}
+	return result;
+}
+
+std::vector<fastcoin_bitcoin_candidate> fastcoin_bitcoin_candidate_view::for_account (nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis, nano::account const & account) const
+{
+	std::vector<uint8_t> prefix;
+	nano::vectorstream prefix_stream{ prefix };
+	nano::write (prefix_stream, genesis);
+	nano::write (prefix_stream, account.bytes);
+	release_assert (prefix_stream.pubsync () == 0);
+	std::vector<fastcoin_bitcoin_candidate> result;
+	for (auto iterator = backend.begin (txn, nano::store::table::fastcoin_bitcoin_candidates, nano::store::db_val{ prefix.size (), prefix.data () }), end = backend.end (txn, nano::store::table::fastcoin_bitcoin_candidates); iterator != end; ++iterator)
+	{
+		auto const item = *iterator;
+		if (item.first.size () != key_size || !std::equal (prefix.begin (), prefix.end (), static_cast<uint8_t const *> (item.first.data ())))
+			break;
+		nano::bitcoin::hash_bytes txid{};
+		std::copy_n (static_cast<uint8_t const *> (item.first.data ()) + prefix.size (), txid.size (), txid.begin ());
+		result.push_back (decode (nano::store::db_val{ item.second }, genesis, account, txid));
+	}
+	return result;
+}
+
+std::vector<fastcoin_bitcoin_candidate_id> fastcoin_bitcoin_candidate_view::all_ids (nano::store::transaction const & txn) const
+{
+	std::vector<fastcoin_bitcoin_candidate_id> result;
+	for (auto iterator = backend.begin (txn, nano::store::table::fastcoin_bitcoin_candidates), end = backend.end (txn, nano::store::table::fastcoin_bitcoin_candidates); iterator != end; ++iterator)
+		result.push_back (id_from_item (*iterator));
+	return result;
+}
+
+std::vector<fastcoin_bitcoin_candidate_id> fastcoin_bitcoin_candidate_view::for_account_ids (nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis, nano::account const & account) const
+{
+	std::vector<uint8_t> prefix;
+	nano::vectorstream prefix_stream{ prefix };
+	nano::write (prefix_stream, genesis);
+	nano::write (prefix_stream, account.bytes);
+	release_assert (prefix_stream.pubsync () == 0);
+	std::vector<fastcoin_bitcoin_candidate_id> result;
+	for (auto iterator = backend.begin (txn, nano::store::table::fastcoin_bitcoin_candidates, nano::store::db_val{ prefix.size (), prefix.data () }), end = backend.end (txn, nano::store::table::fastcoin_bitcoin_candidates); iterator != end; ++iterator)
+	{
+		auto const item = *iterator;
+		if (item.first.size () != key_size || !std::equal (prefix.begin (), prefix.end (), item.first.begin ()))
+			break;
+		result.push_back (id_from_item (item));
 	}
 	return result;
 }
