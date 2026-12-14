@@ -9,12 +9,19 @@ const ACTIVE_CHAIN_DB: &str = "fastcoin_bitcoin_active";
 const CLAIM_OUTPOINTS_DB: &str = "fastcoin_bitcoin_claims";
 const CLAIMS_BY_BLOCK_DB: &str = "fastcoin_bitcoin_claims_by_block";
 const EVIDENCE_DB: &str = "fastcoin_bitcoin_evidence";
+const CANDIDATES_DB: &str = "fastcoin_bitcoin_candidates";
 
 const HEADER_HASH_BYTES: usize = 32;
 const OUTPOINT_KEY_BYTES: usize = 68;
 const CLAIM_BY_BLOCK_KEY_BYTES: usize = 32 + OUTPOINT_KEY_BYTES;
 const EVIDENCE_KEY_BYTES: usize = 64;
 const EVIDENCE_CACHE_BYTES_KEY: [u8; EVIDENCE_KEY_BYTES] = [0xFF; EVIDENCE_KEY_BYTES];
+const CANDIDATE_KEY_BYTES: usize = 96;
+const CANDIDATE_PREFIX_BYTES: usize = 64;
+// A 97-byte key cannot collide with any 96-byte candidate key.
+const CANDIDATE_CACHE_BYTES_KEY: [u8; CANDIDATE_KEY_BYTES + 1] = [0xFF; CANDIDATE_KEY_BYTES + 1];
+const CANDIDATE_VALUE_VERSION: u8 = 1;
+const CANDIDATE_VALUE_PREFIX_BYTES: usize = 1 + 2;
 const TIP_VALUE_BYTES: usize = 68;
 const ACTIVE_HEIGHT_KEY_KIND: u8 = 0;
 const ACTIVE_TIP_KEY_KIND: u8 = 1;
@@ -24,6 +31,154 @@ const ACTIVE_TIP_KEY_KIND: u8 = 1;
 pub const MAX_BITCOIN_EVIDENCE_BYTES: usize = 4_000_000 + 1_101;
 /// Bound untrusted peer/provider evidence retained in LMDB.
 pub const MAX_BITCOIN_EVIDENCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum raw transaction size retained in the untrusted account-candidate cache.
+pub const MAX_BITCOIN_CANDIDATE_BYTES: usize = 4_000_000;
+/// Bound peer-supplied raw transaction and account-announcement data retained in LMDB.
+pub const MAX_BITCOIN_CANDIDATE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Candidate identity scoped by Bitcoin network and Fastcoin account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BitcoinCandidateKey {
+    pub bitcoin_genesis_hash: [u8; 32],
+    pub account: [u8; 32],
+    pub transaction_id: [u8; 32],
+}
+
+impl BitcoinCandidateKey {
+    fn to_key(self) -> [u8; CANDIDATE_KEY_BYTES] {
+        let mut key = [0; CANDIDATE_KEY_BYTES];
+        key[..32].copy_from_slice(&self.bitcoin_genesis_hash);
+        key[32..64].copy_from_slice(&self.account);
+        key[64..].copy_from_slice(&self.transaction_id);
+        key
+    }
+
+    fn from_key(key: &[u8]) -> Result<Self, BitcoinCandidateStoreError> {
+        if key.len() != CANDIDATE_KEY_BYTES {
+            return Err(BitcoinCandidateStoreError::InvalidKeyLength { actual: key.len() });
+        }
+        Ok(Self {
+            bitcoin_genesis_hash: key[..32].try_into().unwrap(),
+            account: key[32..64].try_into().unwrap(),
+            transaction_id: key[64..].try_into().unwrap(),
+        })
+    }
+}
+
+/// Opaque, untrusted transaction bytes retained for a known account. The
+/// optional signed announcement is used by the separate unopened-account
+/// discovery protocol; this store does not validate either field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinCandidate {
+    pub raw_transaction: Vec<u8>,
+    pub account_announcement: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum BitcoinCandidateStoreError {
+    RawTransactionTooLarge { actual: usize, maximum: usize },
+    AnnouncementTooLarge { actual: usize, maximum: usize },
+    EmptyRawTransaction,
+    CacheQuotaExceeded { attempted: usize, maximum: usize },
+    InvalidCacheMetadata,
+    InvalidKeyLength { actual: usize },
+    InvalidValue(&'static str),
+    Database(Error),
+}
+
+impl std::fmt::Display for BitcoinCandidateStoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RawTransactionTooLarge { actual, maximum } => write!(
+                formatter,
+                "Bitcoin candidate transaction is {actual} bytes; maximum is {maximum} bytes"
+            ),
+            Self::AnnouncementTooLarge { actual, maximum } => write!(
+                formatter,
+                "Bitcoin account announcement is {actual} bytes; maximum is {maximum} bytes"
+            ),
+            Self::EmptyRawTransaction => {
+                formatter.write_str("Bitcoin candidate transaction is empty")
+            }
+            Self::CacheQuotaExceeded { attempted, maximum } => write!(
+                formatter,
+                "Bitcoin candidate cache would use {attempted} bytes; maximum is {maximum} bytes"
+            ),
+            Self::InvalidCacheMetadata => {
+                formatter.write_str("Bitcoin candidate cache size metadata is malformed")
+            }
+            Self::InvalidKeyLength { actual } => write!(
+                formatter,
+                "Bitcoin candidate key must be {CANDIDATE_KEY_BYTES} bytes, got {actual}"
+            ),
+            Self::InvalidValue(reason) => {
+                write!(formatter, "Invalid Bitcoin candidate record: {reason}")
+            }
+            Self::Database(error) => write!(formatter, "Bitcoin candidate database error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for BitcoinCandidateStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<Error> for BitcoinCandidateStoreError {
+    fn from(error: Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Scoped iterator over opaque candidate rows for one Bitcoin network/account.
+pub struct BitcoinCandidateIterator<'txn> {
+    cursor: RoCursor<'txn>,
+    prefix: Vec<u8>,
+    next_operation: u32,
+    finished: bool,
+}
+
+impl Iterator for BitcoinCandidateIterator<'_> {
+    type Item = Result<(BitcoinCandidateKey, BitcoinCandidate), BitcoinCandidateStoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let operation = std::mem::replace(&mut self.next_operation, MDB_NEXT);
+        match self.cursor.get(
+            (operation == MDB_SET_RANGE).then_some(self.prefix.as_slice()),
+            None,
+            operation,
+        ) {
+            Ok((Some(key), _)) if key == CANDIDATE_CACHE_BYTES_KEY => {
+                self.finished = true;
+                None
+            }
+            Ok((Some(key), value)) if key.starts_with(&self.prefix) => {
+                let result = BitcoinCandidateKey::from_key(key).and_then(|key| {
+                    decode_candidate_value(value).map(|candidate| (key, candidate))
+                });
+                if result.is_err() {
+                    self.finished = true;
+                }
+                Some(result)
+            }
+            Ok(_) | Err(Error::NotFound) => {
+                self.finished = true;
+                None
+            }
+            Err(error) => {
+                self.finished = true;
+                Some(Err(error.into()))
+            }
+        }
+    }
+}
 
 /// Unambiguous evidence key scoped to a Bitcoin network genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,11 +194,22 @@ impl BitcoinEvidenceKey {
         key[32..].copy_from_slice(&self.transaction_id);
         key
     }
+
+    fn from_key(key: &[u8]) -> Result<Self, BitcoinEvidenceStoreError> {
+        if key.len() != EVIDENCE_KEY_BYTES {
+            return Err(BitcoinEvidenceStoreError::InvalidKeyLength { actual: key.len() });
+        }
+        Ok(Self {
+            bitcoin_genesis_hash: key[..32].try_into().unwrap(),
+            transaction_id: key[32..].try_into().unwrap(),
+        })
+    }
 }
 
 #[derive(Debug)]
 pub enum BitcoinEvidenceStoreError {
     PayloadTooLarge { actual: usize, maximum: usize },
+    InvalidKeyLength { actual: usize },
     CacheQuotaExceeded { attempted: usize, maximum: usize },
     InvalidCacheMetadata,
     Database(Error),
@@ -55,6 +221,10 @@ impl std::fmt::Display for BitcoinEvidenceStoreError {
             Self::PayloadTooLarge { actual, maximum } => write!(
                 formatter,
                 "Bitcoin evidence payload is {actual} bytes; maximum is {maximum} bytes"
+            ),
+            Self::InvalidKeyLength { actual } => write!(
+                formatter,
+                "Bitcoin evidence key must be {EVIDENCE_KEY_BYTES} bytes, got {actual}"
             ),
             Self::CacheQuotaExceeded { attempted, maximum } => write!(
                 formatter,
@@ -72,9 +242,50 @@ impl std::error::Error for BitcoinEvidenceStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::PayloadTooLarge { .. }
+            | Self::InvalidKeyLength { .. }
             | Self::CacheQuotaExceeded { .. }
             | Self::InvalidCacheMetadata => None,
             Self::Database(error) => Some(error),
+        }
+    }
+}
+
+/// Streaming evidence iterator scoped to one Bitcoin network genesis.
+pub struct BitcoinEvidenceIterator<'txn> {
+    cursor: RoCursor<'txn>,
+    prefix: Vec<u8>,
+    next_operation: u32,
+    finished: bool,
+}
+
+impl Iterator for BitcoinEvidenceIterator<'_> {
+    type Item = Result<(BitcoinEvidenceKey, Vec<u8>), BitcoinEvidenceStoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        loop {
+            let operation = std::mem::replace(&mut self.next_operation, MDB_NEXT);
+            match self.cursor.get(
+                (operation == MDB_SET_RANGE).then_some(self.prefix.as_slice()),
+                None,
+                operation,
+            ) {
+                Ok((Some(key), _)) if key == EVIDENCE_CACHE_BYTES_KEY => continue,
+                Ok((Some(key), value)) if key.starts_with(&self.prefix) => {
+                    let result = BitcoinEvidenceKey::from_key(key).map(|key| (key, value.to_vec()));
+                    return Some(result);
+                }
+                Ok(_) | Err(Error::NotFound) => {
+                    self.finished = true;
+                    return None;
+                }
+                Err(error) => {
+                    self.finished = true;
+                    return Some(Err(error.into()));
+                }
+            }
         }
     }
 }
@@ -201,6 +412,7 @@ pub struct LmdbBitcoinSpvStore {
     claim_outpoints: LmdbDatabase,
     claims_by_block: LmdbDatabase,
     evidence: LmdbDatabase,
+    candidates: LmdbDatabase,
 }
 
 impl LmdbBitcoinSpvStore {
@@ -211,6 +423,7 @@ impl LmdbBitcoinSpvStore {
             claim_outpoints: env.create_db(Some(CLAIM_OUTPOINTS_DB), DatabaseFlags::empty())?,
             claims_by_block: env.create_db(Some(CLAIMS_BY_BLOCK_DB), DatabaseFlags::empty())?,
             evidence: env.create_db(Some(EVIDENCE_DB), DatabaseFlags::empty())?,
+            candidates: env.create_db(Some(CANDIDATES_DB), DatabaseFlags::empty())?,
         })
     }
 
@@ -343,6 +556,236 @@ impl LmdbBitcoinSpvStore {
             Ok(payload) => Ok(Some(payload)),
             Err(Error::NotFound) => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Iterate evidence payloads for one Bitcoin network genesis in txid order.
+    pub fn iter_evidence<'txn>(
+        &self,
+        txn: &'txn dyn Transaction,
+        bitcoin_genesis_hash: &[u8; 32],
+    ) -> Result<BitcoinEvidenceIterator<'txn>, BitcoinEvidenceStoreError> {
+        Ok(BitcoinEvidenceIterator {
+            cursor: txn.open_ro_cursor(self.evidence)?,
+            prefix: bitcoin_genesis_hash.to_vec(),
+            next_operation: MDB_SET_RANGE,
+            finished: false,
+        })
+    }
+
+    /// Persist untrusted candidate bytes for an account. The caller must
+    /// validate the Bitcoin transaction ID, burn script, proof, and local
+    /// active-chain membership before treating these bytes as evidence.
+    pub fn put_candidate(
+        &self,
+        txn: &mut WriteTransaction,
+        key: BitcoinCandidateKey,
+        candidate: &BitcoinCandidate,
+    ) -> Result<(), BitcoinCandidateStoreError> {
+        self.put_candidate_with_limit(txn, key, candidate, MAX_BITCOIN_CANDIDATE_CACHE_BYTES)
+    }
+
+    fn put_candidate_with_limit(
+        &self,
+        txn: &mut WriteTransaction,
+        key: BitcoinCandidateKey,
+        candidate: &BitcoinCandidate,
+        cache_limit: usize,
+    ) -> Result<(), BitcoinCandidateStoreError> {
+        if candidate.raw_transaction.is_empty() {
+            return Err(BitcoinCandidateStoreError::EmptyRawTransaction);
+        }
+        if candidate.raw_transaction.len() > MAX_BITCOIN_CANDIDATE_BYTES {
+            return Err(BitcoinCandidateStoreError::RawTransactionTooLarge {
+                actual: candidate.raw_transaction.len(),
+                maximum: MAX_BITCOIN_CANDIDATE_BYTES,
+            });
+        }
+        if candidate.account_announcement.len() > u16::MAX as usize {
+            return Err(BitcoinCandidateStoreError::AnnouncementTooLarge {
+                actual: candidate.account_announcement.len(),
+                maximum: u16::MAX as usize,
+            });
+        }
+
+        let payload = encode_candidate_value(candidate);
+        let key = key.to_key();
+        let existing_length = match txn.get(self.candidates, &key) {
+            Ok(existing) => {
+                decode_candidate_value(existing)?;
+                existing.len()
+            }
+            Err(Error::NotFound) => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let current_bytes = self.candidate_cache_bytes(txn)?;
+        let mut resulting_bytes = current_bytes
+            .saturating_sub(existing_length)
+            .saturating_add(payload.len());
+        if resulting_bytes > cache_limit {
+            let mut evictions = Vec::new();
+            {
+                let cursor = txn.open_ro_cursor(self.candidates)?;
+                let mut operation = MDB_FIRST;
+                loop {
+                    match cursor.get(None, None, operation) {
+                        Ok((Some(candidate_key), value)) => {
+                            operation = MDB_NEXT;
+                            if candidate_key == CANDIDATE_CACHE_BYTES_KEY || candidate_key == key {
+                                continue;
+                            }
+                            if candidate_key.len() != CANDIDATE_KEY_BYTES {
+                                return Err(BitcoinCandidateStoreError::InvalidKeyLength {
+                                    actual: candidate_key.len(),
+                                });
+                            }
+                            decode_candidate_value(value)?;
+                            evictions.push((candidate_key.to_vec(), value.len()));
+                            resulting_bytes = resulting_bytes.saturating_sub(value.len());
+                            if resulting_bytes <= cache_limit {
+                                break;
+                            }
+                        }
+                        Ok((None, _)) | Err(Error::NotFound) => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            for (candidate_key, _) in evictions {
+                txn.delete(self.candidates, &candidate_key, None)?;
+            }
+        }
+        if resulting_bytes > cache_limit {
+            return Err(BitcoinCandidateStoreError::CacheQuotaExceeded {
+                attempted: resulting_bytes,
+                maximum: cache_limit,
+            });
+        }
+        txn.put(self.candidates, &key, &payload, WriteFlags::empty())?;
+        txn.put(
+            self.candidates,
+            &CANDIDATE_CACHE_BYTES_KEY,
+            &(resulting_bytes as u64).to_be_bytes(),
+            WriteFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    /// Read an untrusted account candidate by its network/account/txid key.
+    pub fn get_candidate(
+        &self,
+        txn: &dyn Transaction,
+        key: BitcoinCandidateKey,
+    ) -> Result<Option<BitcoinCandidate>, BitcoinCandidateStoreError> {
+        match txn.get(self.candidates, &key.to_key()) {
+            Ok(payload) => decode_candidate_value(payload).map(Some),
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Iterate candidates for one Bitcoin network and Fastcoin account in
+    /// transaction-ID key order.
+    pub fn iter_candidates<'txn>(
+        &self,
+        txn: &'txn dyn Transaction,
+        bitcoin_genesis_hash: &[u8; 32],
+        account: &[u8; 32],
+    ) -> Result<BitcoinCandidateIterator<'txn>, BitcoinCandidateStoreError> {
+        let mut prefix = [0; CANDIDATE_PREFIX_BYTES];
+        prefix[..32].copy_from_slice(bitcoin_genesis_hash);
+        prefix[32..].copy_from_slice(account);
+        Ok(BitcoinCandidateIterator {
+            cursor: txn.open_ro_cursor(self.candidates)?,
+            prefix: prefix.to_vec(),
+            next_operation: MDB_SET_RANGE,
+            finished: false,
+        })
+    }
+
+    /// Iterate all account candidates for one Bitcoin genesis in database key order.
+    pub fn iter_candidates_for_genesis<'txn>(
+        &self,
+        txn: &'txn dyn Transaction,
+        bitcoin_genesis_hash: &[u8; 32],
+    ) -> Result<BitcoinCandidateIterator<'txn>, BitcoinCandidateStoreError> {
+        Ok(BitcoinCandidateIterator {
+            cursor: txn.open_ro_cursor(self.candidates)?,
+            prefix: bitcoin_genesis_hash.to_vec(),
+            next_operation: MDB_SET_RANGE,
+            finished: false,
+        })
+    }
+
+    /// Delete one untrusted account candidate and keep cache accounting in the
+    /// same LMDB transaction.
+    pub fn delete_candidate(
+        &self,
+        txn: &mut WriteTransaction,
+        key: BitcoinCandidateKey,
+    ) -> Result<(), BitcoinCandidateStoreError> {
+        let key = key.to_key();
+        let existing_length = match txn.get(self.candidates, &key) {
+            Ok(existing) => {
+                decode_candidate_value(existing)?;
+                existing.len()
+            }
+            Err(Error::NotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let remaining = self
+            .candidate_cache_bytes(txn)?
+            .saturating_sub(existing_length);
+        match txn.delete(self.candidates, &key, None) {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(error) => return Err(error.into()),
+        }
+        txn.put(
+            self.candidates,
+            &CANDIDATE_CACHE_BYTES_KEY,
+            &(remaining as u64).to_be_bytes(),
+            WriteFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    fn candidate_cache_bytes(
+        &self,
+        txn: &dyn Transaction,
+    ) -> Result<usize, BitcoinCandidateStoreError> {
+        match txn.get(self.candidates, &CANDIDATE_CACHE_BYTES_KEY) {
+            Ok(bytes) if bytes.len() == 8 => {
+                let bytes: [u8; 8] = bytes.try_into().unwrap();
+                usize::try_from(u64::from_be_bytes(bytes))
+                    .map_err(|_| BitcoinCandidateStoreError::InvalidCacheMetadata)
+            }
+            Ok(_) => Err(BitcoinCandidateStoreError::InvalidCacheMetadata),
+            Err(Error::NotFound) => {
+                let cursor = txn.open_ro_cursor(self.candidates)?;
+                let mut operation = MDB_FIRST;
+                let mut total = 0usize;
+                loop {
+                    match cursor.get(None, None, operation) {
+                        Ok((Some(key), value)) => {
+                            operation = MDB_NEXT;
+                            if key == CANDIDATE_CACHE_BYTES_KEY {
+                                continue;
+                            }
+                            if key.len() != CANDIDATE_KEY_BYTES {
+                                return Err(BitcoinCandidateStoreError::InvalidKeyLength {
+                                    actual: key.len(),
+                                });
+                            }
+                            decode_candidate_value(value)?;
+                            total = total.saturating_add(value.len());
+                        }
+                        Ok((None, _)) | Err(Error::NotFound) => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(total)
+            }
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -601,6 +1044,50 @@ fn active_tip_key() -> [u8; 5] {
     [ACTIVE_TIP_KEY_KIND, 0, 0, 0, 0]
 }
 
+fn encode_candidate_value(candidate: &BitcoinCandidate) -> Vec<u8> {
+    let mut value = Vec::with_capacity(
+        CANDIDATE_VALUE_PREFIX_BYTES
+            + candidate.account_announcement.len()
+            + candidate.raw_transaction.len(),
+    );
+    value.push(CANDIDATE_VALUE_VERSION);
+    value.extend_from_slice(&(candidate.account_announcement.len() as u16).to_be_bytes());
+    value.extend_from_slice(&candidate.account_announcement);
+    value.extend_from_slice(&candidate.raw_transaction);
+    value
+}
+
+fn decode_candidate_value(value: &[u8]) -> Result<BitcoinCandidate, BitcoinCandidateStoreError> {
+    if value.len() < CANDIDATE_VALUE_PREFIX_BYTES + 1 {
+        return Err(BitcoinCandidateStoreError::InvalidValue("truncated"));
+    }
+    if value[0] != CANDIDATE_VALUE_VERSION {
+        return Err(BitcoinCandidateStoreError::InvalidValue(
+            "unsupported value version",
+        ));
+    }
+    let announcement_length = u16::from_be_bytes(value[1..3].try_into().unwrap()) as usize;
+    let raw_start = CANDIDATE_VALUE_PREFIX_BYTES
+        .checked_add(announcement_length)
+        .ok_or(BitcoinCandidateStoreError::InvalidValue("length overflow"))?;
+    if raw_start >= value.len() {
+        return Err(BitcoinCandidateStoreError::InvalidValue(
+            "announcement length exceeds payload or transaction is empty",
+        ));
+    }
+    let raw_transaction = &value[raw_start..];
+    if raw_transaction.len() > MAX_BITCOIN_CANDIDATE_BYTES {
+        return Err(BitcoinCandidateStoreError::RawTransactionTooLarge {
+            actual: raw_transaction.len(),
+            maximum: MAX_BITCOIN_CANDIDATE_BYTES,
+        });
+    }
+    Ok(BitcoinCandidate {
+        account_announcement: value[CANDIDATE_VALUE_PREFIX_BYTES..raw_start].to_vec(),
+        raw_transaction: raw_transaction.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +1104,251 @@ mod tests {
             let store = LmdbBitcoinSpvStore::new(&env).unwrap();
             Self { env, store }
         }
+
+        fn candidate_key(genesis: u8, account: u8, txid: u8) -> BitcoinCandidateKey {
+            BitcoinCandidateKey {
+                bitcoin_genesis_hash: [genesis; 32],
+                account: [account; 32],
+                transaction_id: [txid; 32],
+            }
+        }
+
+        fn candidate(raw_transaction: &[u8], account_announcement: &[u8]) -> BitcoinCandidate {
+            BitcoinCandidate {
+                raw_transaction: raw_transaction.to_vec(),
+                account_announcement: account_announcement.to_vec(),
+            }
+        }
+    }
+
+    #[test]
+    fn account_candidate_round_trips_and_deletes() {
+        let fixture = Fixture::new();
+        let key = Fixture::candidate_key(1, 2, 3);
+        let candidate = Fixture::candidate(&[0x01, 0x00, 0xff], &[0xaa, 0x00, 0xbb]);
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_candidate(&mut write, key, &candidate)
+            .unwrap();
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        assert_eq!(
+            fixture.store.get_candidate(&read, key).unwrap(),
+            Some(candidate.clone())
+        );
+        let rows = fixture
+            .store
+            .iter_candidates(&read, &key.bitcoin_genesis_hash, &key.account)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(key, candidate)]);
+        drop(read);
+
+        let mut write = fixture.env.begin_write();
+        fixture.store.delete_candidate(&mut write, key).unwrap();
+        write.commit();
+        let read = fixture.env.begin_read();
+        assert_eq!(fixture.store.get_candidate(&read, key).unwrap(), None);
+        assert_eq!(
+            fixture
+                .store
+                .iter_candidates(&read, &key.bitcoin_genesis_hash, &key.account)
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn evidence_iterator_is_scoped_to_genesis_and_skips_cache_metadata() {
+        let fixture = Fixture::new();
+        let first = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [2; 32],
+        };
+        let second = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [3; 32],
+        };
+        let other_network = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [4; 32],
+            transaction_id: [2; 32],
+        };
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_evidence(&mut write, first, &[0xaa])
+            .unwrap();
+        fixture
+            .store
+            .put_evidence(&mut write, second, &[0xbb, 0xcc])
+            .unwrap();
+        fixture
+            .store
+            .put_evidence(&mut write, other_network, &[0xdd])
+            .unwrap();
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        let rows = fixture
+            .store
+            .iter_evidence(&read, &[1; 32])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(first, vec![0xaa]), (second, vec![0xbb, 0xcc])]);
+    }
+
+    #[test]
+    fn candidate_iterator_can_scan_one_genesis_across_accounts() {
+        let fixture = Fixture::new();
+        let first = Fixture::candidate_key(1, 2, 3);
+        let second = Fixture::candidate_key(1, 4, 5);
+        let other_network = Fixture::candidate_key(6, 2, 3);
+        let mut write = fixture.env.begin_write();
+        for key in [first, second, other_network] {
+            fixture
+                .store
+                .put_candidate(
+                    &mut write,
+                    key,
+                    &Fixture::candidate(&[key.transaction_id[0]], &[]),
+                )
+                .unwrap();
+        }
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        let rows = fixture
+            .store
+            .iter_candidates_for_genesis(&read, &[1; 32])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn account_candidate_iteration_is_scoped_by_genesis_and_account() {
+        let fixture = Fixture::new();
+        let first = Fixture::candidate_key(1, 2, 3);
+        let second = Fixture::candidate_key(1, 2, 4);
+        let other_account = Fixture::candidate_key(1, 9, 5);
+        let other_genesis = Fixture::candidate_key(8, 2, 6);
+        let candidate = Fixture::candidate(&[0x01], &[]);
+        let mut write = fixture.env.begin_write();
+        for key in [first, second, other_account, other_genesis] {
+            fixture
+                .store
+                .put_candidate(&mut write, key, &candidate)
+                .unwrap();
+        }
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        let rows = fixture
+            .store
+            .iter_candidates(&read, &first.bitcoin_genesis_hash, &first.account)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(first, candidate.clone()), (second, candidate)]);
+    }
+
+    #[test]
+    fn account_candidate_rejects_empty_and_oversized_fields() {
+        let fixture = Fixture::new();
+        let key = Fixture::candidate_key(1, 2, 3);
+        let mut write = fixture.env.begin_write();
+        assert!(matches!(
+            fixture
+                .store
+                .put_candidate(&mut write, key, &Fixture::candidate(&[], &[])),
+            Err(BitcoinCandidateStoreError::EmptyRawTransaction)
+        ));
+        assert!(matches!(
+            fixture.store.put_candidate(
+                &mut write,
+                key,
+                &Fixture::candidate(&vec![0; MAX_BITCOIN_CANDIDATE_BYTES + 1], &[])
+            ),
+            Err(BitcoinCandidateStoreError::RawTransactionTooLarge { .. })
+        ));
+        assert!(matches!(
+            fixture.store.put_candidate(
+                &mut write,
+                key,
+                &Fixture::candidate(&[1], &vec![0; u16::MAX as usize + 1])
+            ),
+            Err(BitcoinCandidateStoreError::AnnouncementTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn account_candidate_decode_rejects_malformed_values() {
+        assert!(matches!(
+            decode_candidate_value(&[]),
+            Err(BitcoinCandidateStoreError::InvalidValue("truncated"))
+        ));
+        assert!(matches!(
+            decode_candidate_value(&[2, 0, 0, 1]),
+            Err(BitcoinCandidateStoreError::InvalidValue(
+                "unsupported value version"
+            ))
+        ));
+        assert!(matches!(
+            decode_candidate_value(&[CANDIDATE_VALUE_VERSION, 0, 2, 0xaa]),
+            Err(BitcoinCandidateStoreError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            decode_candidate_value(&[CANDIDATE_VALUE_VERSION, 0, 0]),
+            Err(BitcoinCandidateStoreError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            BitcoinCandidateKey::from_key(&[1; 95]),
+            Err(BitcoinCandidateStoreError::InvalidKeyLength { actual: 95 })
+        ));
+    }
+
+    #[test]
+    fn account_candidate_cache_evicts_oldest_key_deterministically() {
+        let fixture = Fixture::new();
+        let first = Fixture::candidate_key(1, 2, 1);
+        let second = Fixture::candidate_key(1, 2, 2);
+        let third = Fixture::candidate_key(1, 2, 3);
+        let candidate = Fixture::candidate(&[0xaa], &[]);
+        let limit = encode_candidate_value(&candidate).len() * 2;
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_candidate_with_limit(&mut write, second, &candidate, limit)
+            .unwrap();
+        fixture
+            .store
+            .put_candidate_with_limit(&mut write, first, &candidate, limit)
+            .unwrap();
+        fixture
+            .store
+            .put_candidate_with_limit(&mut write, third, &candidate, limit)
+            .unwrap();
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        assert_eq!(fixture.store.get_candidate(&read, first).unwrap(), None);
+        assert_eq!(
+            fixture.store.get_candidate(&read, second).unwrap(),
+            Some(candidate.clone())
+        );
+        assert_eq!(
+            fixture.store.get_candidate(&read, third).unwrap(),
+            Some(candidate)
+        );
     }
 
     #[test]

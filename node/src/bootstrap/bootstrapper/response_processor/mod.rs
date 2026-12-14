@@ -148,7 +148,8 @@ impl ResponseProcessor {
             }
             AscPullAckType::BlocksRandom(_)
             | AscPullAckType::BlocksRandomEvidence(_)
-            | AscPullAckType::BitcoinHeaders(_) => false,
+            | AscPullAckType::BitcoinHeaders(_)
+            | AscPullAckType::BitcoinGossip(_) => false,
         };
 
         if ok {

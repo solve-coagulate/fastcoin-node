@@ -474,6 +474,14 @@ impl BootstrapResponderImpl {
                     payload.headers.len() as u64,
                 );
             }
+            AscPullAckType::BitcoinGossip(payload) => {
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::BitcoinEvidenceAck,
+                    Direction::Out,
+                    payload.evidence_records.len() as u64,
+                );
+            }
         }
 
         {

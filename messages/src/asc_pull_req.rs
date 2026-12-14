@@ -23,6 +23,7 @@ pub enum AscPullPayloadId {
     BlocksRandom = 0x4,
     BlocksRandomEvidence = 0x6,
     BitcoinHeaders = 0x7,
+    BitcoinGossip = 0x8,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -423,6 +424,7 @@ impl AscPullReq {
             AscPullPayloadId::BitcoinHeaders => {
                 AscPullReqType::BitcoinHeaders(BitcoinHeadersReqPayload::deserialize(&mut bytes)?)
             }
+            AscPullPayloadId::BitcoinGossip => return Err(DeserializationError::InvalidData),
         };
         Ok(Self { id, req_type })
     }
@@ -492,5 +494,15 @@ mod tests {
             }),
         });
         assert_deserializable(&original);
+    }
+
+    #[test]
+    fn bitcoin_gossip_is_response_only() {
+        let mut request = vec![AscPullPayloadId::BitcoinGossip as u8];
+        request.extend_from_slice(&0u64.to_be_bytes());
+        assert!(matches!(
+            AscPullReq::deserialize(&request),
+            Err(DeserializationError::InvalidData)
+        ));
     }
 }

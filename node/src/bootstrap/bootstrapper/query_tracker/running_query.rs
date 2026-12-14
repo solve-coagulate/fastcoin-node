@@ -126,7 +126,8 @@ impl RunningQuery {
             AscPullAckType::Frontiers(_) => self.query_type == QueryType::Frontiers,
             AscPullAckType::BlocksRandom(_)
             | AscPullAckType::BlocksRandomEvidence(_)
-            | AscPullAckType::BitcoinHeaders(_) => false,
+            | AscPullAckType::BitcoinHeaders(_)
+            | AscPullAckType::BitcoinGossip(_) => false,
         }
     }
 

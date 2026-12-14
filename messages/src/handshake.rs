@@ -18,8 +18,12 @@ use crate::Cookie;
 /// Fastcoin's v3 handshake capability bits, kept wire-compatible with C++ Fastcoin.
 pub const CAPABILITY_BITCOIN_EVIDENCE: u64 = 1 << 3;
 pub const CAPABILITY_BITCOIN_HEADERS: u64 = 1 << 4;
-pub const FASTCOIN_BITCOIN_CAPABILITIES: u64 =
-    CAPABILITY_BITCOIN_EVIDENCE | CAPABILITY_BITCOIN_HEADERS;
+pub const CAPABILITY_BITCOIN_CANDIDATE_GOSSIP: u64 = 1 << 5;
+pub const CAPABILITY_BITCOIN_ACCOUNT_INVENTORY: u64 = 1 << 8;
+pub const FASTCOIN_BITCOIN_CAPABILITIES: u64 = CAPABILITY_BITCOIN_EVIDENCE
+    | CAPABILITY_BITCOIN_HEADERS
+    | CAPABILITY_BITCOIN_CANDIDATE_GOSSIP
+    | CAPABILITY_BITCOIN_ACCOUNT_INVENTORY;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HandshakeQuery {
@@ -420,6 +424,14 @@ impl Display for Handshake {
 mod tests {
     use super::*;
     use crate::{Message, assert_deserializable};
+
+    #[test]
+    fn fastcoin_advertises_only_cpp_bitcoin_capability_bits() {
+        assert_eq!(
+            FASTCOIN_BITCOIN_CAPABILITIES,
+            (1 << 3) | (1 << 4) | (1 << 5) | (1 << 8)
+        );
+    }
 
     #[test]
     fn serialize_query() {

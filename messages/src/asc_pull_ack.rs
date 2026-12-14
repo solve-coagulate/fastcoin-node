@@ -19,6 +19,7 @@ pub enum AscPullAckType {
     BlocksRandom(BlocksAckPayload),
     BlocksRandomEvidence(BlocksRandomEvidencePayload),
     BitcoinHeaders(BitcoinHeadersAckPayload),
+    BitcoinGossip(BlocksRandomEvidencePayload),
     AccountInfo(AccountInfoAckPayload),
     Frontiers(Vec<Frontier>),
 }
@@ -54,6 +55,7 @@ impl AscPullAck {
             AscPullAckType::BlocksRandom(_) => AscPullPayloadId::BlocksRandom,
             AscPullAckType::BlocksRandomEvidence(_) => AscPullPayloadId::BlocksRandomEvidence,
             AscPullAckType::BitcoinHeaders(_) => AscPullPayloadId::BitcoinHeaders,
+            AscPullAckType::BitcoinGossip(_) => AscPullPayloadId::BitcoinGossip,
             AscPullAckType::AccountInfo(_) => AscPullPayloadId::AccountInfo,
             AscPullAckType::Frontiers(_) => AscPullPayloadId::Frontiers,
         }
@@ -85,6 +87,7 @@ impl AscPullAck {
             AscPullAckType::BlocksRandom(blocks) => blocks.serialize(writer),
             AscPullAckType::BlocksRandomEvidence(evidence) => evidence.serialize(writer),
             AscPullAckType::BitcoinHeaders(headers) => headers.serialize(writer),
+            AscPullAckType::BitcoinGossip(gossip) => gossip.serialize(writer),
             AscPullAckType::AccountInfo(account_info) => account_info.serialize(writer),
             AscPullAckType::Frontiers(frontiers) => {
                 debug_assert!(frontiers.len() <= Self::MAX_FRONTIERS);
@@ -116,6 +119,10 @@ impl AscPullAck {
             AscPullPayloadId::BitcoinHeaders => {
                 let payload = BitcoinHeadersAckPayload::deserialize(&mut bytes)?;
                 AscPullAckType::BitcoinHeaders(payload)
+            }
+            AscPullPayloadId::BitcoinGossip => {
+                let payload = BlocksRandomEvidencePayload::deserialize(&mut bytes)?;
+                AscPullAckType::BitcoinGossip(payload)
             }
             AscPullPayloadId::AccountInfo => {
                 let payload = AccountInfoAckPayload::deserialize(&mut bytes)?;
@@ -172,6 +179,13 @@ impl Display for AscPullAck {
             }
             AscPullAckType::BitcoinHeaders(headers) => {
                 write!(f, "\nbitcoin_headers:{}", headers.headers.len())?;
+            }
+            AscPullAckType::BitcoinGossip(gossip) => {
+                write!(
+                    f,
+                    "\nbitcoin_gossip_records:{}",
+                    gossip.evidence_records.len()
+                )?;
             }
             AscPullAckType::AccountInfo(info) => {
                 write!(
@@ -503,6 +517,7 @@ impl From<&AscPullAckType> for DetailType {
                 DetailType::Blocks
             }
             AscPullAckType::BitcoinHeaders(_) => DetailType::BitcoinHeadersAck,
+            AscPullAckType::BitcoinGossip(_) => DetailType::BitcoinEvidenceAck,
             AscPullAckType::AccountInfo(_) => DetailType::AccountInfo,
             AscPullAckType::Frontiers(_) => DetailType::Frontiers,
         }
@@ -556,6 +571,22 @@ mod tests {
         });
 
         assert_deserializable(&original);
+    }
+
+    #[test]
+    fn bitcoin_gossip_ack_uses_the_evidence_record_payload_framing() {
+        let original = AscPullAck {
+            id: 0,
+            pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                blocks: VecDeque::new(),
+                evidence_records: vec![vec![1, 2, 3]],
+            }),
+        };
+        let mut encoded = Vec::new();
+        original.serialize(&mut encoded).unwrap();
+
+        assert_eq!(encoded[0], AscPullPayloadId::BitcoinGossip as u8);
+        assert_eq!(AscPullAck::deserialize(&encoded).unwrap(), original);
     }
 
     #[test]

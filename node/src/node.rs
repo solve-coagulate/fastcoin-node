@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use bitcoin::{Transaction, consensus::deserialize, hashes::Hash};
+use bitcoin::{Transaction, Txid, consensus::deserialize, hashes::Hash};
 use bounded_vec_deque::BoundedVecDeque;
 use fastcoin_bitcoin_spv::{
     BitcoinSpvConfig, BitcoinSpvVerifier, ClaimOutput, ClaimStatus, decode_candidate,
@@ -36,7 +36,9 @@ use rsnano_nullable_lmdb::{
     EnvironmentFlags, EnvironmentOptions, LmdbEnvironment, LmdbEnvironmentFactory,
 };
 use rsnano_output_tracker::OutputListenerMt;
-use rsnano_store_lmdb::{BitcoinEvidenceKey, BitcoinOutpointKey};
+use rsnano_store_lmdb::{
+    BitcoinCandidate, BitcoinCandidateKey, BitcoinEvidenceKey, BitcoinOutpointKey,
+};
 use rsnano_types::{
     Account, Amount, Block, BlockHash, NetworkType, NodeId, Peer, PrivateKey, QualifiedRoot, Root,
     SavedBlock, Vote, VoteError, WorkNonce, WorkRequest, currency_constants::CURRENCY_NAME,
@@ -108,6 +110,21 @@ use crate::{
 };
 
 const MAX_DEPOSIT_EVIDENCE_FETCHES_PER_LOOKUP: usize = 16;
+
+fn merge_bitcoin_deposit_candidate(
+    candidates: &mut std::collections::BTreeMap<Txid, (i32, Option<Vec<u8>>)>,
+    txid: Txid,
+    height: i32,
+    raw_transaction: Option<Vec<u8>>,
+) {
+    let existing = candidates.entry(txid).or_insert((height, None));
+    if height > 0 {
+        existing.0 = height;
+    }
+    if existing.1.is_none() {
+        existing.1 = raw_transaction;
+    }
+}
 
 #[allow(dead_code)]
 pub struct Node {
@@ -318,8 +335,8 @@ impl Node {
             .receive_verified_claim(wallet_id, account, verified_claim, work)
     }
 
-    /// Discover Bitcoin burn transactions for an account through this node's
-    /// configured SPV providers. Provider history and transaction bytes are
+    /// Discover Bitcoin burn transactions from this node's retained account
+    /// inventory and configured SPV providers. Provider and peer data are
     /// untrusted; only evidence accepted by this node's verifier is reported as
     /// verified, mature, or claimable.
     pub fn discover_bitcoin_deposits(
@@ -358,26 +375,49 @@ impl Node {
             deposits: Vec::new(),
         };
 
-        let Some(provider_sync) = self.bitcoin_provider_sync.as_ref() else {
-            return Ok(lookup);
-        };
-        let history = match provider_sync.fetch_account_history(*account.as_bytes()) {
-            Ok(history) => history,
-            Err(error) => {
-                tracing::debug!(%error, %account, "Bitcoin account deposit discovery failed");
-                return Ok(lookup);
-            }
-        };
-        lookup.p2wsh_history_complete = history.p2wsh_history_complete;
-        lookup.op_return_history_complete = history.op_return_history_complete;
-        lookup.transaction_data_complete = history.raw_transactions_complete;
-        lookup.truncated = history.truncated;
-
         let bitcoin_genesis = genesis_hash(verifier.config().network).to_byte_array();
+        let provider_sync = self.bitcoin_provider_sync.as_ref();
+        let mut candidates = std::collections::BTreeMap::<Txid, (i32, Option<Vec<u8>>)>::new();
+        if let Some(provider_sync) = provider_sync {
+            match provider_sync.fetch_account_history(*account.as_bytes()) {
+                Ok(history) => {
+                    lookup.p2wsh_history_complete = history.p2wsh_history_complete;
+                    lookup.op_return_history_complete = history.op_return_history_complete;
+                    lookup.transaction_data_complete = history.raw_transactions_complete;
+                    lookup.truncated = history.truncated;
+                    for entry in history.transactions {
+                        merge_bitcoin_deposit_candidate(
+                            &mut candidates,
+                            entry.txid,
+                            entry.height,
+                            entry.raw_transaction,
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %account, "Bitcoin account deposit discovery failed");
+                }
+            }
+        }
+
         let read_txn = self.ledger.store.begin_read();
+        for row in self.ledger.store.bitcoin_spv.iter_candidates(
+            &read_txn,
+            &bitcoin_genesis,
+            account.as_bytes(),
+        )? {
+            let (key, candidate) = row?;
+            let txid = Txid::from_byte_array(key.transaction_id);
+            merge_bitcoin_deposit_candidate(
+                &mut candidates,
+                txid,
+                0,
+                Some(candidate.raw_transaction),
+            );
+        }
         let mut evidence_fetches = 0;
-        for candidate in history.transactions {
-            let Some(raw_transaction) = candidate.raw_transaction else {
+        for (txid, (candidate_height, raw_transaction)) in candidates {
+            let Some(raw_transaction) = raw_transaction else {
                 continue;
             };
             if raw_transaction.len() > 4_000_000 {
@@ -385,7 +425,7 @@ impl Node {
                 continue;
             }
             let transaction: Transaction = match deserialize::<Transaction>(&raw_transaction) {
-                Ok(transaction) if transaction.compute_txid() == candidate.txid => transaction,
+                Ok(transaction) if transaction.compute_txid() == txid => transaction,
                 _ => {
                     lookup.transaction_data_complete = false;
                     continue;
@@ -395,7 +435,7 @@ impl Node {
                 &transaction,
                 account.as_bytes(),
                 genesis_hash(verifier.config().network),
-                candidate.txid,
+                txid,
             ) {
                 Ok(outputs) => outputs,
                 // Electrum script history also reports transactions that spend
@@ -403,9 +443,76 @@ impl Node {
                 Err(_) => continue,
             };
 
-            let mut height = u32::try_from(candidate.height)
+            // Keep provider-discovered transaction bytes in the same local
+            // account inventory used by peer anti-entropy and later RPC calls.
+            let candidate_key = BitcoinCandidateKey {
+                bitcoin_genesis_hash: bitcoin_genesis,
+                account: *account.as_bytes(),
+                transaction_id: txid.to_byte_array(),
+            };
+            let existing_candidate = self
+                .ledger
+                .store
+                .bitcoin_spv
+                .get_candidate(&read_txn, candidate_key)?;
+            let account_announcement = existing_candidate
+                .as_ref()
+                .map(|candidate| candidate.account_announcement.clone())
+                .unwrap_or_default();
+            let candidate_record = BitcoinCandidate {
+                raw_transaction: raw_transaction.clone(),
+                account_announcement,
+            };
+            let mut candidate_inserted = false;
+            if existing_candidate.as_ref() != Some(&candidate_record) {
+                let mut candidate_txn = self.ledger.store.begin_write();
+                if self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .put_candidate(&mut candidate_txn, candidate_key, &candidate_record)
+                    .is_ok()
+                {
+                    candidate_txn.commit();
+                    candidate_inserted = true;
+                }
+            }
+            if candidate_inserted {
+                self.network_message_processor.announce_bitcoin_candidate(
+                    bitcoin_genesis,
+                    txid.to_byte_array(),
+                    &raw_transaction,
+                );
+            }
+
+            let mut height = u32::try_from(candidate_height)
                 .ok()
                 .filter(|height| *height > 0);
+            // A peer may have delivered both the raw candidate and its SPV
+            // proof. Use the proof's height to route it through the same local
+            // verification path as provider-discovered deposits.
+            if height.is_none() {
+                let evidence_key = BitcoinEvidenceKey {
+                    bitcoin_genesis_hash: bitcoin_genesis,
+                    transaction_id: txid.to_byte_array(),
+                };
+                height = self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .get_evidence(&read_txn, evidence_key)?
+                    .as_deref()
+                    .and_then(|payload| decode_candidate(payload).ok())
+                    .filter(|evidence| {
+                        evidence.network == verifier.config().network
+                            && evidence.transaction.claimed_txid == txid
+                            && !matches!(
+                                verifier.verify_claim(evidence, account.as_bytes()),
+                                ClaimStatus::Invalid(_)
+                            )
+                    })
+                    .map(|evidence| evidence.merkle_proof.block_height);
+            }
             let mut confirmations = None;
             let mut status = if height.is_none() {
                 BitcoinDepositStatus::Unconfirmed
@@ -416,7 +523,7 @@ impl Node {
             if height.is_some() {
                 let evidence_key = BitcoinEvidenceKey {
                     bitcoin_genesis_hash: bitcoin_genesis,
-                    transaction_id: candidate.txid.to_byte_array(),
+                    transaction_id: txid.to_byte_array(),
                 };
                 let cached_payload = self
                     .ledger
@@ -428,7 +535,7 @@ impl Node {
                     .and_then(|payload| decode_candidate(payload).ok())
                     .filter(|evidence| {
                         evidence.network == verifier.config().network
-                            && evidence.transaction.claimed_txid == candidate.txid
+                            && evidence.transaction.claimed_txid == txid
                             && !matches!(
                                 verifier.verify_claim(evidence, account.as_bytes()),
                                 ClaimStatus::Invalid(_)
@@ -438,16 +545,16 @@ impl Node {
                     Some(evidence) => Some(evidence),
                     None if evidence_fetches < MAX_DEPOSIT_EVIDENCE_FETCHES_PER_LOOKUP => {
                         evidence_fetches += 1;
-                        provider_sync
-                            .fetch_evidence(candidate.txid, *account.as_bytes())
-                            .ok()
+                        provider_sync.and_then(|provider_sync| {
+                            provider_sync.fetch_evidence(txid, *account.as_bytes()).ok()
+                        })
                     }
                     None => None,
                 };
 
                 if let Some(evidence) = evidence {
                     if evidence.network != verifier.config().network
-                        || evidence.transaction.claimed_txid != candidate.txid
+                        || evidence.transaction.claimed_txid != txid
                     {
                         status = BitcoinDepositStatus::InvalidEvidence;
                     } else {
@@ -471,6 +578,8 @@ impl Node {
                                         .saturating_add(1),
                                 );
                                 status = BitcoinDepositStatus::Verified;
+                                self.network_message_processor
+                                    .announce_bitcoin_proof(&evidence, *account.as_bytes());
                             }
                             ClaimStatus::Immature {
                                 outputs,
@@ -480,6 +589,8 @@ impl Node {
                                 candidate_outputs = outputs;
                                 confirmations = Some(seen);
                                 status = BitcoinDepositStatus::Immature;
+                                self.network_message_processor
+                                    .announce_bitcoin_proof(&evidence, *account.as_bytes());
                             }
                             ClaimStatus::NotSynced => {
                                 status = BitcoinDepositStatus::HeadersNotSynced;
@@ -518,7 +629,7 @@ impl Node {
                 && !outputs.is_empty()
                 && outputs.iter().all(|output| output.claimed_by.is_none());
             lookup.deposits.push(BitcoinDeposit {
-                txid: candidate.txid,
+                txid,
                 height,
                 confirmations,
                 status,
@@ -2494,6 +2605,17 @@ mod tests {
         let node_stats = node.stats();
         assert_contains_stats_source(&node_stats, StaleElectionsStats::default());
         assert_contains_stats_source(&node_stats, WinnerBlockBroadcaster::new_null());
+    }
+
+    #[test]
+    fn peer_candidate_fills_missing_provider_transaction_without_losing_height() {
+        let txid = Txid::from_byte_array([7; 32]);
+        let mut candidates = std::collections::BTreeMap::new();
+        merge_bitcoin_deposit_candidate(&mut candidates, txid, 125, None);
+        merge_bitcoin_deposit_candidate(&mut candidates, txid, 0, Some(vec![1, 2, 3]));
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.get(&txid), Some(&(125, Some(vec![1, 2, 3]))));
     }
 
     #[test]
