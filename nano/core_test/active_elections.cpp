@@ -1276,6 +1276,10 @@ TEST (active_elections, fork_replacement_tally)
 
 	// send_last replaces the lowest-weight rep fork and is voted by genesis, leaving 8 retained representative forks
 	ASSERT_TIMELY_EQ (10s, count_rep_votes_in_election (), 8);
+	ASSERT_TIMELY (5s, [&] {
+		auto votes = election->votes ();
+		return votes.find (nano::dev::genesis_key.pub) != votes.end ();
+	}());
 
 	auto votes2 (election->votes ());
 	ASSERT_TRUE (votes2.find (nano::dev::genesis_key.pub) != votes2.end ());

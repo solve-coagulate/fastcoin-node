@@ -820,7 +820,9 @@ TEST (fastcoin_bitcoin_gossip, inventory_continues_candidates_and_proofs_after_t
 	nano::keypair owner;
 	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
 	std::vector<std::pair<nano::bitcoin::hash_bytes, std::vector<uint8_t>>> candidates;
-	for (uint32_t i = 0; i < 512; ++i)
+	// Keep enough candidates to cross the per-response record limit while allowing sanitizer builds to finish
+	// the remaining inventory pages within the test timeout.
+	for (uint32_t i = 0; i < 256; ++i)
 	{
 		auto const raw = make_burn_transaction (owner.pub, 42 + i);
 		nano::bitcoin::hash_bytes txid{};
@@ -857,14 +859,10 @@ TEST (fastcoin_bitcoin_gossip, inventory_continues_candidates_and_proofs_after_t
 
 	auto const proof_error = system.poll_until_true (12s, [&] {
 		auto transaction = receiver->store.tx_begin_read ();
-		return receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, candidates.front ().first).has_value ();
+		return receiver->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, candidates.front ().first).has_value ()
+		&& receiver->store.fastcoin_bitcoin_candidate.for_account (transaction, genesis, owner.pub).size () < candidates.size ();
 	});
 	EXPECT_FALSE (proof_error) << "proof was starved by candidate records across the response limit";
-	{
-		auto transaction = receiver->store.tx_begin_read ();
-		EXPECT_LT (receiver->store.fastcoin_bitcoin_candidate.for_account (transaction, genesis, owner.pub).size (), candidates.size ())
-		<< "proof arrived only after all candidates, so the capped response did not prioritize the other record type";
-	}
 
 	auto const sync_error = system.poll_until_true (30s, [&] {
 		auto transaction = receiver->store.tx_begin_read ();
