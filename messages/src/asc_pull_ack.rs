@@ -418,7 +418,10 @@ impl BitcoinHeadersAckPayload {
 
     fn validate(&self) -> Result<(), DeserializationError> {
         let end = self.start_height as u64 + self.headers.len() as u64;
-        if self.headers.len() > Self::MAX_HEADERS || end > self.tip_height as u64 + 1 {
+        if self.headers.len() > Self::MAX_HEADERS
+            || end > self.tip_height as u64 + 1
+            || (self.start_height == 0 && self.base_hash != [0; 32])
+        {
             return Err(DeserializationError::InvalidData);
         }
         Ok(())
@@ -553,5 +556,33 @@ mod tests {
         });
 
         assert_deserializable(&original);
+    }
+
+    #[test]
+    fn bitcoin_headers_starting_at_genesis_uses_zero_base_hash() {
+        let payload = BitcoinHeadersAckPayload {
+            bitcoin_genesis: [1; 32],
+            start_height: 0,
+            base_hash: [0; 32],
+            tip_height: 0,
+            tip_hash: [2; 32],
+            headers: Vec::new(),
+        };
+        let mut encoded = Vec::new();
+        payload.serialize(&mut encoded).unwrap();
+
+        let mut expected = vec![1; 32];
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        expected.extend_from_slice(&[0; 32]);
+        expected.extend_from_slice(&0u32.to_be_bytes());
+        expected.extend_from_slice(&[2; 32]);
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(encoded, expected);
+
+        let invalid = BitcoinHeadersAckPayload {
+            base_hash: [3; 32],
+            ..payload
+        };
+        assert!(invalid.serialize(&mut Vec::new()).is_err());
     }
 }

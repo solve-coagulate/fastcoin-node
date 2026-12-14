@@ -492,7 +492,7 @@ impl NetworkMessageProcessor {
         let (start_height, headers) = verifier.headers_after_locator(&hashes, request.count);
         let tip_height = verifier.tip_height();
         let base_hash = if start_height == 0 {
-            verifier.active_hash_bytes(0).unwrap_or_default()
+            [0; 32]
         } else {
             verifier
                 .active_hash_bytes(start_height - 1)
@@ -634,7 +634,7 @@ impl NetworkMessageProcessor {
                         stale_request = true;
                     }
                     let expected_base = if payload.start_height == 0 {
-                        verifier.active_hash_bytes(0)
+                        Some([0; 32])
                     } else {
                         verifier.active_hash_bytes(payload.start_height - 1)
                     };

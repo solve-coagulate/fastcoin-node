@@ -283,24 +283,21 @@ impl HeaderChain {
     }
 
     /// Find the highest locator hash on this node's active chain and return the
-    /// following bounded header range.
+    /// following bounded header range. If there is no common locator, return the
+    /// chain from its genesis header, matching Fastcoin's ASC_PULL wire contract.
     pub fn headers_after_locator(&self, locator: &[[u8; 32]], count: u16) -> (u32, Vec<[u8; 80]>) {
         let locator: HashSet<_> = locator
             .iter()
             .copied()
             .map(BlockHash::from_byte_array)
             .collect();
-        if !locator.contains(&self.genesis_hash()) {
-            return (0, Vec::new());
-        }
         let common_height = self
             .active_chain
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(height, hash)| locator.contains(hash).then_some(height as u32))
-            .unwrap_or(0);
-        let start_height = common_height.saturating_add(1);
+            .find_map(|(height, hash)| locator.contains(hash).then_some(height as u32));
+        let start_height = common_height.map_or(0, |height| height.saturating_add(1));
         let headers = (0..count)
             .filter_map(|offset| start_height.checked_add(u32::from(offset)))
             .filter_map(|height| self.active_header_bytes(height))
@@ -896,6 +893,18 @@ mod tests {
             chain.required_bits(&delayed, parent, interval - 1).unwrap(),
             chain.params.max_attainable_target.to_compact_lossy()
         );
+    }
+
+    #[test]
+    fn header_sync_without_a_common_locator_starts_at_genesis() {
+        let chain = HeaderChain::new(BitcoinNetwork::Regtest);
+        let (start_height, headers) = chain.headers_after_locator(&[[7; 32]], 10);
+        let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).header;
+        let expected: [u8; 80] = bitcoin::consensus::serialize(&genesis).try_into().unwrap();
+
+        assert_eq!(start_height, 0);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0], expected);
     }
 
     #[test]
