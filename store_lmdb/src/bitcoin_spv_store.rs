@@ -1021,6 +1021,36 @@ impl LmdbBitcoinSpvStore {
             Err(error) => Err(error),
         }
     }
+
+    /// Return each Fastcoin block with one or more Bitcoin claim outpoints.
+    /// The reverse index is ordered by block hash, so multiple outputs from a
+    /// claim block produce only one entry in the result.
+    pub fn claim_blocks(&self, txn: &dyn Transaction) -> anyhow::Result<Vec<[u8; 32]>> {
+        let cursor = txn.open_ro_cursor(self.claims_by_block)?;
+        let mut operation = MDB_FIRST;
+        let mut last_block_hash = None;
+        let mut block_hashes = Vec::new();
+        loop {
+            match cursor.get(None, None, operation) {
+                Ok((Some(key), _)) if key.len() == CLAIM_BY_BLOCK_KEY_BYTES => {
+                    let block_hash: [u8; 32] = key[..32]
+                        .try_into()
+                        .expect("validated claim index keys have a 32-byte block hash");
+                    if last_block_hash != Some(block_hash) {
+                        block_hashes.push(block_hash);
+                        last_block_hash = Some(block_hash);
+                    }
+                    operation = MDB_NEXT;
+                }
+                Ok((Some(_), _)) => {
+                    anyhow::bail!("Bitcoin claim-by-block key has an invalid length");
+                }
+                Ok((None, _)) | Err(Error::NotFound) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(block_hashes)
+    }
 }
 
 fn claim_by_block_key(

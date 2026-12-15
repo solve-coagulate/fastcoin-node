@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,6 +35,13 @@ const MAX_CONCURRENT_EVIDENCE_FETCHES: usize = 8;
 const MAX_TRACKED_EVIDENCE_DEPENDENCIES: usize = 65_536;
 const EVIDENCE_DEPENDENCY_TTL: Duration = Duration::from_secs(30 * 60);
 
+fn publish_sync_status(synchronized: &AtomicBool, cancellation: &CancellationToken, ready: bool) {
+    synchronized.store(ready && !cancellation.is_cancelled(), Ordering::Relaxed);
+    if cancellation.is_cancelled() {
+        synchronized.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Optional, in-process Electrum-compatible header source. All returned
 /// headers are validated by the same local verifier used for P2P headers.
 pub(crate) struct BitcoinProviderSync {
@@ -48,6 +58,7 @@ pub(crate) struct BitcoinProviderSync {
     pending_evidence_fetches: Arc<Mutex<PendingEvidenceFetches>>,
     requested_evidence_dependencies: Arc<Mutex<RequestedEvidenceDependencies>>,
     evidence_fetch_slots: Arc<Semaphore>,
+    synchronized: Arc<AtomicBool>,
     cancellation: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -84,6 +95,7 @@ impl BitcoinProviderSync {
                 RequestedEvidenceDependencies::default(),
             )),
             evidence_fetch_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_EVIDENCE_FETCHES)),
+            synchronized: Arc::new(AtomicBool::new(false)),
             cancellation: CancellationToken::new(),
             task: Mutex::new(None),
         }))
@@ -106,6 +118,7 @@ impl BitcoinProviderSync {
         let bootstrapper = self.bootstrapper.lock().unwrap().clone();
         let requested_evidence_dependencies = self.requested_evidence_dependencies.clone();
         let discover_providers = self.provider_discovery_enabled;
+        let synchronized = self.synchronized.clone();
 
         *task = Some(runtime.spawn(async move {
             let mut next_discovery = Instant::now();
@@ -125,14 +138,16 @@ impl BitcoinProviderSync {
 
                 match provider.best_height(network).await {
                     Ok(best_height) => {
-                        let next_height = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
-                            Ok(height) => height,
+                        let (next_height, fork_discovery_succeeded) = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
+                            Ok(height) => (height, true),
                             Err(error) => {
                                 tracing::warn!(%error, "Bitcoin SPV provider fork discovery failed");
-                                best_height.saturating_add(1)
+                                (best_height.saturating_add(1), false)
                             }
                         };
+                        let mut sync_succeeded = fork_discovery_succeeded;
                         if next_height <= best_height && !cancellation.is_cancelled() {
+                            synchronized.store(false, Ordering::Relaxed);
                             if let Err(error) = sync_provider_batches(
                                 network,
                                 header_providers.clone(),
@@ -147,10 +162,17 @@ impl BitcoinProviderSync {
                             .await
                             {
                                 tracing::warn!(%error, "Bitcoin SPV provider header sync failed");
+                                sync_succeeded = false;
                             }
                         }
+                        publish_sync_status(
+                            &synchronized,
+                            &cancellation,
+                            sync_succeeded && verifier.tip_height() >= best_height,
+                        );
                     }
                     Err(error) => {
+                        publish_sync_status(&synchronized, &cancellation, false);
                         tracing::warn!(%error, "Bitcoin SPV provider height lookup failed");
                     }
                 }
@@ -234,8 +256,13 @@ impl BitcoinProviderSync {
         *self.bootstrapper.lock().unwrap() = Some(Arc::downgrade(bootstrapper));
     }
 
+    pub(crate) fn is_synchronized(&self) -> bool {
+        !self.cancellation.is_cancelled() && self.synchronized.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn stop(&self) {
         self.cancellation.cancel();
+        self.synchronized.store(false, Ordering::Relaxed);
         self.runtime.lock().unwrap().take();
         if let Some(task) = self.task.lock().unwrap().take() {
             task.abort();

@@ -12,4 +12,12 @@ pub struct VersionResponse {
     pub network: String,
     pub network_identifier: BlockHash,
     pub build_info: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitcoin_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maturity_confirmations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitcoin_spv_source_ready: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitcoin_header_height: Option<String>,
 }

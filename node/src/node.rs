@@ -262,6 +262,23 @@ impl NodeArgs {
 }
 
 impl Node {
+    /// Returns the height of the locally verified Bitcoin header-chain tip,
+    /// or `None` when Bitcoin verification is not enabled for this node.
+    pub fn bitcoin_header_height(&self) -> Option<u32> {
+        self.bitcoin_spv
+            .as_ref()
+            .map(|verifier| verifier.tip_height())
+    }
+
+    /// Reports whether the configured Bitcoin provider sync last reached the
+    /// provider's advertised best height. Fastcoin peers may still provide
+    /// headers when no Electrum provider is configured.
+    pub fn bitcoin_spv_source_ready(&self) -> bool {
+        self.bitcoin_provider_sync
+            .as_ref()
+            .is_some_and(|provider_sync| provider_sync.is_synchronized())
+    }
+
     /// Build a receive block whose source is a Bitcoin transaction ID.
     /// The node verifies transaction inclusion, maturity, account binding, and
     /// the exact issued amount against its local best-work Bitcoin chain before

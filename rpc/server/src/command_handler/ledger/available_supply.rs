@@ -4,7 +4,19 @@ use rsnano_rpc_messages::AvailableSupplyReponse;
 use rsnano_types::{Account, Amount};
 
 impl RpcCommandHandler {
-    pub(crate) fn available_supply(&self) -> AvailableSupplyReponse {
+    pub(crate) fn available_supply(&self) -> anyhow::Result<AvailableSupplyReponse> {
+        if self
+            .node
+            .network_params
+            .network
+            .current_network
+            .is_fastcoin()
+        {
+            let txn = self.node.ledger.store.begin_read();
+            let available = self.node.ledger.bitcoin_available_supply(&txn)?;
+            return Ok(AvailableSupplyReponse::new(available));
+        }
+
         // Cold storage genesis
         let genesis_balance = self
             .node
@@ -34,6 +46,6 @@ impl RpcCommandHandler {
 
         let available =
             Amount::MAX - genesis_balance - landing_balance - faucet_balance - burned_balance;
-        AvailableSupplyReponse::new(available)
+        Ok(AvailableSupplyReponse::new(available))
     }
 }

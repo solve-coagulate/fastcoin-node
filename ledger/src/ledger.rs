@@ -437,15 +437,12 @@ impl Ledger {
 
     pub(crate) fn bitcoin_claimed_supply(&self, txn: &dyn Transaction) -> anyhow::Result<Amount> {
         let mut total = Amount::ZERO;
-        for block in self.store.block.iter(txn) {
-            if !self
-                .store
-                .bitcoin_spv
-                .has_claims_for_block(txn, block.hash().as_bytes())?
-            {
-                continue;
-            }
-
+        for claim_hash in self.store.bitcoin_spv.claim_blocks(txn)? {
+            let claim_hash = BlockHash::from_bytes(claim_hash);
+            let block =
+                self.store.block.get(txn, &claim_hash).ok_or_else(|| {
+                    anyhow::anyhow!("Bitcoin claim block {claim_hash} is missing")
+                })?;
             let previous_balance = if block.previous().is_zero() {
                 Amount::ZERO
             } else {
@@ -465,6 +462,19 @@ impl Ledger {
                 .expect("total Bitcoin claimed supply should never overflow");
         }
         Ok(total)
+    }
+
+    /// Available Fastcoin supply: Bitcoin-backed issuance less amounts
+    /// currently receivable by the burn account.
+    pub fn bitcoin_available_supply(&self, txn: &dyn Transaction) -> anyhow::Result<Amount> {
+        let issued = self.bitcoin_claimed_supply(txn)?;
+        let any = BorrowingAnySet {
+            constants: &self.constants,
+            store: &self.store,
+            tx: txn,
+        };
+        let burned = any.account_receivable(&self.constants.burn_account);
+        Ok(issued - burned)
     }
 
     fn add_genesis_block(&self, txn: &mut WriteTransaction) {
