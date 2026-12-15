@@ -65,6 +65,10 @@ impl<'a> RollbackInstructionsExecutor<'a> {
     }
 
     fn update_pending_table(&mut self) {
+        debug_assert!(
+            !self.instructions.is_bitcoin_claim || self.instructions.add_pending.is_none(),
+            "rolling back a Bitcoin claim must not recreate a pending send"
+        );
         if let Some(pending_key) = &self.instructions.remove_pending {
             self.ledger.store.pending.del(self.txn, pending_key);
         }

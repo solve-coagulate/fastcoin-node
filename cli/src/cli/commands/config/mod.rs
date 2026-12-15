@@ -23,7 +23,7 @@ pub(crate) enum ConfigSubcommands {
 impl ConfigCommand {
     pub(crate) fn run(&self, global_args: GlobalArgs) -> anyhow::Result<()> {
         match &self.subcommand {
-            Some(ConfigSubcommands::Default(args)) => args.default()?,
+            Some(ConfigSubcommands::Default(args)) => args.default(global_args)?,
             Some(ConfigSubcommands::Current(args)) => args.current(global_args)?,
             None => ConfigCommand::command().print_long_help()?,
         }

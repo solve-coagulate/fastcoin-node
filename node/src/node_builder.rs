@@ -133,8 +133,12 @@ impl NodeBuilder {
             .network_params
             .unwrap_or_else(|| NetworkParams::new(self.network));
 
-        let config = match self.config {
-            Some(c) => c,
+        let (config, bitcoin_spv_config) = match self.config {
+            Some(c) => {
+                let bitcoin_config =
+                    DaemonConfig::new(&network_params, get_cpu_count()).bitcoin_spv;
+                (c, bitcoin_config)
+            }
             None => {
                 let cpu_count = get_cpu_count();
                 let mut daemon_config = DaemonConfig::new(&network_params, cpu_count);
@@ -144,9 +148,13 @@ impl NodeBuilder {
                     let daemon_toml: DaemonToml = toml::de::from_str(&toml_str)?;
                     daemon_config.merge_toml(&daemon_toml);
                 }
-                daemon_config.node
+                (daemon_config.node, daemon_config.bitcoin_spv)
             }
         };
+
+        if let Some(spv_config) = &bitcoin_spv_config {
+            spv_config.validate()?;
+        }
 
         let flags = self.flags.unwrap_or_default();
         let callbacks = self.callbacks.unwrap_or_default();
@@ -154,6 +162,7 @@ impl NodeBuilder {
         let args = NodeArgs {
             data_path,
             config,
+            bitcoin_spv_config,
             network_params,
             flags,
             callbacks,

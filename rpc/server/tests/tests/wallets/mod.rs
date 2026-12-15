@@ -3,6 +3,7 @@ mod account_list;
 mod account_move;
 mod account_remove;
 mod accounts_create;
+mod bitcoin_deposits;
 mod password_change;
 mod password_enter;
 mod password_valid;

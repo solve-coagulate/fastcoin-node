@@ -143,6 +143,15 @@ impl LmdbEnvironment {
         }
     }
 
+    /// Begin a write transaction while preserving the LMDB error for callers
+    /// that can roll back related provisional state.
+    pub fn try_begin_write(&self) -> crate::Result<WriteTransaction> {
+        match &self.env_strategy {
+            EnvironmentStrategy::Real(s) => s.try_begin_write(),
+            EnvironmentStrategy::Nulled(s) => Ok(s.begin_write()),
+        }
+    }
+
     pub fn file_path(&self) -> &Path {
         &self.path
     }
@@ -236,18 +245,18 @@ impl EnvironmentWrapper {
     }
 
     fn begin_write(&self) -> WriteTransaction {
-        self.0
-            .begin_rw_txn()
-            .map(|txn| {
-                // todo: don't use static life time
-                let txn = unsafe {
-                    std::mem::transmute::<lmdb::RwTransaction<'_>, lmdb::RwTransaction<'static>>(
-                        txn,
-                    )
-                };
-                WriteTransaction::new(txn)
-            })
+        self.try_begin_write()
             .expect("Could not create LMDB read-write transaction")
+    }
+
+    fn try_begin_write(&self) -> lmdb::Result<WriteTransaction> {
+        self.0.begin_rw_txn().map(|txn| {
+            // todo: don't use static lifetime
+            let txn = unsafe {
+                std::mem::transmute::<lmdb::RwTransaction<'_>, lmdb::RwTransaction<'static>>(txn)
+            };
+            WriteTransaction::new(txn)
+        })
     }
 
     fn create_db(&self, name: Option<&str>, flags: DatabaseFlags) -> lmdb::Result<LmdbDatabase> {

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use rsnano_nullable_env::get_env_or_default_string;
 use rsnano_types::{
     Account, Amount, Block, BlockDetails, BlockHash, BlockSideband, DEV_GENESIS_KEY, Epoch, Epochs,
-    NetworkType, PublicKey, SavedBlock, UnixMillisTimestamp,
+    NetworkType, OpenBlock, PublicKey, SavedBlock, UnixMillisTimestamp,
     currency_constants::{
         BETA_GENESIS_JSON, BETA_PUBLIC_KEY_HEX, DEV_GENESIS_JSON, LIVE_EPOCH_V2_SIGNER,
         LIVE_GENESIS_JSON, TEST_GENESIS_JSON, TEST_PUBLIC_KEY_HEX,
@@ -62,6 +62,8 @@ pub struct LedgerConstants {
     pub genesis_amount: Amount,
     pub burn_account: Account,
     pub epochs: Epochs,
+    /// False for Fastcoin, whose ledger starts empty and issues supply through claims.
+    pub has_ledger_genesis: bool,
 }
 
 pub fn genesis_sideband(genesis_account: Account) -> BlockSideband {
@@ -77,6 +79,36 @@ pub fn genesis_sideband(genesis_account: Account) -> BlockSideband {
 
 impl LedgerConstants {
     pub fn new(work: WorkThresholds, network: NetworkType) -> Self {
+        if matches!(
+            network,
+            NetworkType::FastcoinDevNetwork
+                | NetworkType::FastcoinTestNetwork
+                | NetworkType::FastcoinLiveNetwork
+        ) {
+            let bytes = vec![0; OpenBlock::SERIALIZED_SIZE];
+            let genesis_block = Block::LegacyOpen(
+                OpenBlock::deserialize(&mut std::io::Cursor::new(bytes))
+                    .expect("zeroed compatibility block has a valid encoding"),
+            );
+            let sideband = BlockSideband {
+                height: 0,
+                timestamp: UnixMillisTimestamp::ZERO,
+                account: Account::ZERO,
+                balance: Amount::ZERO,
+                details: BlockDetails::new(Epoch::Epoch0, false, false, false),
+                source_epoch: Epoch::Epoch0,
+            };
+            return Self {
+                work,
+                genesis_block: SavedBlock::new(genesis_block, sideband),
+                genesis_account: Account::ZERO,
+                genesis_amount: Amount::ZERO,
+                burn_account: Account::ZERO,
+                epochs: Epochs::new(),
+                has_ledger_genesis: false,
+            };
+        }
+
         let dev_genesis_block = parse_block_from_genesis_data(DEV_GENESIS_JSON).unwrap();
         let beta_genesis_block = parse_block_from_genesis_data(BETA_GENESIS_JSON).unwrap();
         let live_genesis_block = parse_block_from_genesis_data(LIVE_GENESIS_JSON).unwrap();
@@ -87,6 +119,9 @@ impl LedgerConstants {
             NetworkType::NanoBetaNetwork => beta_genesis_block,
             NetworkType::NanoTestNetwork => test_genesis_block,
             NetworkType::NanoLiveNetwork => live_genesis_block,
+            NetworkType::FastcoinDevNetwork
+            | NetworkType::FastcoinTestNetwork
+            | NetworkType::FastcoinLiveNetwork => unreachable!("Fastcoin returned above"),
             NetworkType::Invalid => panic!("invalid network"),
         };
         let genesis_account = genesis_block.account_field().unwrap();
@@ -121,6 +156,7 @@ impl LedgerConstants {
             genesis_amount: Amount::raw(u128::MAX),
             burn_account: Account::ZERO,
             epochs,
+            has_ledger_genesis: true,
         }
     }
 

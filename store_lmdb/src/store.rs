@@ -1,9 +1,9 @@
 #[cfg(feature = "ledger_snapshots")]
 use crate::forks_store::LmdbForksStore;
 use crate::{
-    LmdbAccountStore, LmdbBlockStore, LmdbConfirmationHeightStore, LmdbFinalVoteStore,
-    LmdbOnlineWeightStore, LmdbPeerStore, LmdbPendingStore, LmdbRepWeightStore, LmdbVersionStore,
-    successor_store::LmdbSuccessorStore,
+    LmdbAccountStore, LmdbBitcoinSpvStore, LmdbBlockStore, LmdbConfirmationHeightStore,
+    LmdbFinalVoteStore, LmdbOnlineWeightStore, LmdbPeerStore, LmdbPendingStore, LmdbRepWeightStore,
+    LmdbVersionStore, successor_store::LmdbSuccessorStore,
 };
 use rsnano_nullable_lmdb::{LmdbEnvironment, ReadTransaction, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ pub struct LmdbStore {
     pub online_weight: LmdbOnlineWeightStore,
     pub peer: LmdbPeerStore,
     pub version: LmdbVersionStore,
+    pub bitcoin_spv: LmdbBitcoinSpvStore,
     #[cfg(feature = "ledger_snapshots")]
     pub forks: LmdbForksStore,
 }
@@ -67,6 +68,7 @@ impl LmdbStore {
             final_vote: LmdbFinalVoteStore::new(&env)?,
             successors: LmdbSuccessorStore::new(&env)?,
             version: LmdbVersionStore::new(&env)?,
+            bitcoin_spv: LmdbBitcoinSpvStore::new(&env)?,
             #[cfg(feature = "ledger_snapshots")]
             forks: LmdbForksStore::new(&env)?,
             env,

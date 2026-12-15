@@ -12,7 +12,8 @@ use std::{
 use rsnano_ledger::{AnySet, ConfirmedSet, Ledger, OwningAnySet};
 use rsnano_messages::{
     AccountInfoAckPayload, AccountInfoReqPayload, AscPullAck, AscPullAckType, AscPullReq,
-    AscPullReqType, BlocksAckPayload, BlocksReqPayload, FrontiersReqPayload, HashType, Message,
+    AscPullReqType, BitcoinHeadersReqPayload, BlocksAckPayload, BlocksRandomReqPayload,
+    BlocksReqPayload, FrontiersReqPayload, HashType, Message,
 };
 use rsnano_network::{Channel, ChannelEvent, ChannelId, TrafficType, token_bucket::TokenBucket};
 use rsnano_types::{Block, BlockHash, Frontier};
@@ -168,6 +169,12 @@ impl BootstrapResponder {
             AscPullReqType::Blocks(i) => i.count > 0 && i.count <= Self::MAX_BLOCKS,
             AscPullReqType::AccountInfo(i) => !i.target.is_zero(),
             AscPullReqType::Frontiers(i) => i.count > 0 && i.count as usize <= Self::MAX_FRONTIERS,
+            AscPullReqType::BlocksRandom(i) => {
+                !i.hashes.is_empty() && i.hashes.len() <= BlocksRandomReqPayload::MAX_HASHES
+            }
+            AscPullReqType::BitcoinHeaders(i) => {
+                i.count > 0 && i.count <= BitcoinHeadersReqPayload::MAX_HEADERS
+            }
         }
     }
 }
@@ -265,6 +272,9 @@ impl BootstrapResponderImpl {
             AscPullReqType::AccountInfo(account) => self.process_account(any, message.id, account),
             AscPullReqType::Frontiers(frontiers) => {
                 self.process_frontiers(any, message.id, frontiers)
+            }
+            AscPullReqType::BlocksRandom(_) | AscPullReqType::BitcoinHeaders(_) => {
+                unreachable!("Bitcoin P2P requests are handled by NetworkMessageProcessor")
             }
         }
     }
@@ -432,6 +442,44 @@ impl BootstrapResponderImpl {
                     DetailType::Frontiers,
                     Direction::Out,
                     frontiers.len() as u64,
+                );
+            }
+            AscPullAckType::BlocksRandom(blocks) => {
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::Blocks,
+                    Direction::Out,
+                    blocks.blocks().len() as u64,
+                );
+            }
+            AscPullAckType::BlocksRandomEvidence(payload) => {
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::Blocks,
+                    Direction::Out,
+                    payload.blocks.len() as u64,
+                );
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::BitcoinEvidenceAck,
+                    Direction::Out,
+                    payload.evidence_records.len() as u64,
+                );
+            }
+            AscPullAckType::BitcoinHeaders(payload) => {
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::BitcoinHeadersAck,
+                    Direction::Out,
+                    payload.headers.len() as u64,
+                );
+            }
+            AscPullAckType::BitcoinGossip(payload) => {
+                self.stats.add_dir(
+                    StatType::BootstrapServer,
+                    DetailType::BitcoinEvidenceAck,
+                    Direction::Out,
+                    payload.evidence_records.len() as u64,
                 );
             }
         }

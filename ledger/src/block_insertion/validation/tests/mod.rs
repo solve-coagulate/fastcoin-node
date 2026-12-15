@@ -167,6 +167,8 @@ fn new_test_validator<'a>(
         pending_receive_info: None,
         any_pending_exists: false,
         source_block_exists: false,
+        verified_claim: None,
+        virtual_claim_pending: false,
         now: UnixMillisTimestamp::new(123456),
     }
 }

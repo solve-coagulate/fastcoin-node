@@ -1,4 +1,7 @@
-use rsnano_types::{Account, Block, PendingKey, SavedBlock, UnixMillisTimestamp};
+use fastcoin_bitcoin_spv::VerifiedClaim;
+use rsnano_types::{
+    Account, Amount, Block, Epoch, PendingInfo, PendingKey, SavedBlock, UnixMillisTimestamp,
+};
 
 use super::BlockValidator;
 use crate::{AnySet, LedgerConstants};
@@ -7,6 +10,7 @@ pub(crate) struct BlockValidatorFactory<'a> {
     any: &'a dyn AnySet,
     constants: &'a LedgerConstants,
     block: &'a Block,
+    verified_claim: Option<&'a VerifiedClaim>,
 }
 
 impl<'a> BlockValidatorFactory<'a> {
@@ -19,7 +23,13 @@ impl<'a> BlockValidatorFactory<'a> {
             any,
             constants,
             block,
+            verified_claim: None,
         }
+    }
+
+    pub(crate) fn with_verified_claim(mut self, claim: &'a VerifiedClaim) -> Self {
+        self.verified_claim = Some(claim);
+        self
     }
 
     pub(crate) fn create_validator(&self) -> BlockValidator<'a> {
@@ -29,11 +39,47 @@ impl<'a> BlockValidatorFactory<'a> {
         let source_block = self.block.source_or_link();
         let source_block_exists = !source_block.is_zero() && self.any.block_exists(&source_block);
 
-        let pending_receive_info = if source_block.is_zero() {
+        let actual_pending_receive_info = if source_block.is_zero() {
             None
         } else {
             self.any
                 .get_pending(&PendingKey::new(account, source_block))
+        };
+
+        let old_account_info = self.any.get_account(&account);
+        let old_balance = old_account_info
+            .as_ref()
+            .map(|info| info.balance)
+            .unwrap_or_default();
+        let balance_increase = match self.block {
+            Block::State(state) if state.balance() > old_balance => {
+                let increase = state.balance() - old_balance;
+                Some(u128::from_be_bytes(increase.to_be_bytes()))
+            }
+            _ => None,
+        };
+        let is_claim_candidate =
+            self.verified_claim
+                .zip(balance_increase)
+                .is_some_and(|(claim, increase)| {
+                    !source_block_exists
+                        && actual_pending_receive_info.is_none()
+                        && claim.matches_block(
+                            *account.as_bytes(),
+                            *source_block.as_bytes(),
+                            increase,
+                        )
+                });
+        let pending_receive_info = if is_claim_candidate {
+            self.verified_claim.map(|claim| {
+                PendingInfo::new(
+                    account,
+                    Amount::raw(claim.balance_increase()),
+                    Epoch::Epoch0,
+                )
+            })
+        } else {
+            actual_pending_receive_info
         };
 
         let existing_block = self.any.get_block(&self.block.hash());
@@ -44,10 +90,12 @@ impl<'a> BlockValidatorFactory<'a> {
             work: &self.constants.work,
             account,
             existing_block,
-            old_account_info: self.any.get_account(&account),
+            old_account_info,
             pending_receive_info,
             any_pending_exists: self.any.receivable_exists(account),
-            source_block_exists,
+            source_block_exists: source_block_exists || is_claim_candidate,
+            verified_claim: self.verified_claim,
+            virtual_claim_pending: is_claim_candidate,
             previous_block,
             now: UnixMillisTimestamp::now(),
         }

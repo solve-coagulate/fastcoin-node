@@ -17,6 +17,7 @@ pub struct NanoDataReceiverFactory {
     node_id: PrivateKey,
     latest_keepalives: Arc<Mutex<LatestKeepalives>>,
     genesis_hash: BlockHash,
+    capabilities: u64,
     protocol: ProtocolInfo,
 }
 
@@ -31,6 +32,7 @@ impl NanoDataReceiverFactory {
         node_id_key: PrivateKey,
         latest_keepalives: Arc<Mutex<LatestKeepalives>>,
         genesis_hash: BlockHash,
+        capabilities: u64,
         protocol: ProtocolInfo,
     ) -> Self {
         Self {
@@ -43,6 +45,7 @@ impl NanoDataReceiverFactory {
             network_filter,
             latest_keepalives,
             genesis_hash,
+            capabilities,
             protocol,
         }
     }
@@ -53,6 +56,7 @@ impl DataReceiverFactory for NanoDataReceiverFactory {
         let handshake_process = HandshakeProcess::new(
             self.genesis_hash,
             self.node_id.clone(),
+            self.capabilities,
             self.syn_cookies.clone(),
             self.handshake_stats.clone(),
         );

@@ -23,7 +23,7 @@ pub(crate) fn run_cli() -> anyhow::Result<()> {
 
 #[derive(Parser, PartialEq, Debug, Default)]
 pub(crate) struct CommandLineArgs {
-    /// Uses the supplied network (live, test, beta or dev)
+    /// Uses the supplied Nano/Banano network or Fastcoin network (fastcoin-dev, fastcoin-test, fastcoin)
     #[arg(long)]
     network: Option<String>,
 
@@ -77,11 +77,21 @@ impl Cli {
     }
 
     fn get_network(&self, args: &CommandLineArgs) -> anyhow::Result<NetworkType> {
-        args.network
+        let network = args
+            .network
             .as_ref()
             .map(|str| NetworkType::from_str(str).map_err(|e| anyhow!(e)))
             .transpose()
-            .map(|net| net.unwrap_or(NetworkType::NanoLiveNetwork))
+            .map(|net| net.unwrap_or(default_network_type()))?;
+
+        #[cfg(feature = "fastcoin")]
+        if !network.is_fastcoin() {
+            return Err(anyhow!(
+                "Fastcoin node supports fastcoin-dev, fastcoin-test, and fastcoin networks"
+            ));
+        }
+
+        Ok(network)
     }
 
     fn get_data_path(&self, args: &CommandLineArgs) -> anyhow::Result<PathBuf> {
@@ -89,6 +99,17 @@ impl Cli {
             return PathBuf::from_str(path).context("Not a valid data path");
         }
         working_path_for(self.get_network(args)?).ok_or_else(|| anyhow!("No data path found"))
+    }
+}
+
+pub(crate) fn default_network_type() -> NetworkType {
+    #[cfg(feature = "fastcoin")]
+    {
+        NetworkType::FastcoinDevNetwork
+    }
+    #[cfg(not(feature = "fastcoin"))]
+    {
+        NetworkType::NanoLiveNetwork
     }
 }
 
@@ -107,6 +128,24 @@ pub(crate) fn build_node(args: &GlobalArgs) -> anyhow::Result<Node> {
 pub(crate) struct CliInfrastructure {
     pub key_factory: PrivateKeyFactory,
     pub console: Console,
+}
+
+#[cfg(all(test, feature = "fastcoin"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastcoin_live_profile_is_selectable() {
+        let args = CommandLineArgs {
+            network: Some("fastcoin".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Cli {}.get_network(&args).unwrap(),
+            NetworkType::FastcoinLiveNetwork
+        );
+    }
 }
 
 impl CliInfrastructure {

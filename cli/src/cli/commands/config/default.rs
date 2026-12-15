@@ -3,6 +3,7 @@ use std::io::BufRead;
 use anyhow::Result;
 use clap::{ArgGroup, Parser};
 
+use crate::cli::GlobalArgs;
 use rsnano_node::config::{DaemonConfig, DaemonToml, NetworkConstants, NetworkParams};
 use rsnano_rpc_server::{RpcServerConfig, RpcServerToml};
 use rsnano_types::NetworkType;
@@ -25,8 +26,12 @@ pub(crate) struct DefaultArgs {
 }
 
 impl DefaultArgs {
-    pub(crate) fn default(&self) -> Result<()> {
-        let network = NetworkType::NanoBetaNetwork;
+    pub(crate) fn default(&self, global_args: GlobalArgs) -> Result<()> {
+        let network = if cfg!(feature = "fastcoin") {
+            global_args.network
+        } else {
+            NetworkType::NanoBetaNetwork
+        };
         let network_constants = NetworkParams::new(network);
         let parallelism = get_cpu_count();
 
@@ -40,6 +45,9 @@ impl DefaultArgs {
             (toml::to_string(&rpc_server_toml)?, "rpc")
         };
 
+        #[cfg(feature = "fastcoin")]
+        println!("# Fastcoin node configuration defaults.");
+        #[cfg(not(feature = "fastcoin"))]
         println!(
             "# This is an example configuration file for Nano. Visit https://docs.nano.org/running-a-node/configuration/ for more information."
         );

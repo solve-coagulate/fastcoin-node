@@ -30,6 +30,11 @@ impl ConfirmationHeightArgs {
             NetworkType::NanoBetaNetwork => LedgerConstants::beta().genesis_block,
             NetworkType::NanoLiveNetwork => LedgerConstants::live().genesis_block,
             NetworkType::NanoTestNetwork => LedgerConstants::test().genesis_block,
+            NetworkType::FastcoinDevNetwork
+            | NetworkType::FastcoinTestNetwork
+            | NetworkType::FastcoinLiveNetwork => {
+                return Err(anyhow!("Fastcoin ledgers do not have a genesis block"));
+            }
             NetworkType::Invalid => unreachable!(),
         };
 

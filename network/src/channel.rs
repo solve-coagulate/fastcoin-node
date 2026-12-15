@@ -2,7 +2,7 @@ use std::{
     net::{Ipv6Addr, SocketAddrV6},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,6 +26,7 @@ pub struct Channel {
     peer_addr: SocketAddrV6,
     data: Mutex<PeerInfo>,
     protocol_version: AtomicU8,
+    remote_capabilities: AtomicU64,
     direction: ChannelDirection,
 
     created_at: Timestamp,
@@ -62,6 +63,7 @@ impl Channel {
             local_addr,
             peer_addr,
             protocol_version: AtomicU8::new(protocol_version),
+            remote_capabilities: AtomicU64::new(0),
             direction,
             created_at: now,
             last_activity: AtomicI64::new(now.millis()),
@@ -149,6 +151,15 @@ impl Channel {
 
     pub fn set_protocol_version(&self, version: u8) {
         self.protocol_version.store(version, Ordering::Relaxed);
+    }
+
+    pub fn remote_capabilities(&self) -> u64 {
+        self.remote_capabilities.load(Ordering::Relaxed)
+    }
+
+    pub fn set_remote_capabilities(&self, capabilities: u64) {
+        self.remote_capabilities
+            .store(capabilities, Ordering::Relaxed);
     }
 
     pub fn created_at(&self) -> Timestamp {

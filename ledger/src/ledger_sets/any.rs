@@ -129,7 +129,11 @@ impl<'a> OwningAnySet<'a> {
     }
 
     pub fn random_blocks(&self, count: usize) -> Vec<SavedBlock> {
+        let count = count.min(self.store.block.count(&self.txn) as usize);
         let mut result = Vec::with_capacity(count);
+        if count == 0 {
+            return result;
+        }
         let starting_hash = BlockHash::random();
 
         // It is more efficient to choose a random starting point and pick a few sequential blocks from there

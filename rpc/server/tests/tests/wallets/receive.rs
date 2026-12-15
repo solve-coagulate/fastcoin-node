@@ -1,6 +1,7 @@
 use rsnano_ledger::{AnySet, DEV_GENESIS_ACCOUNT, DEV_GENESIS_HASH, LedgerSet};
+use rsnano_node::config::{NetworkParams, NodeConfig};
 use rsnano_rpc_messages::ReceiveArgs;
-use rsnano_types::{Amount, BlockHash, DEV_GENESIS_KEY, WalletId};
+use rsnano_types::{Amount, BlockHash, DEV_GENESIS_KEY, NetworkType, PrivateKey, WalletId};
 use test_helpers::{System, assert_timely2, setup_rpc_client_and_server};
 
 #[test]
@@ -95,4 +96,35 @@ fn receive() {
         error_result.err().map(|e| e.to_string()),
         Some("node returned error: \"Block not found\"".to_string())
     );
+}
+
+#[test]
+fn receive_unknown_hash_uses_bitcoin_claim_verification_on_fastcoin() {
+    let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
+    let mut system = System::new();
+    system.network_params = network_params.clone();
+
+    let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut config = NodeConfig::new(Some(port), &network_params, 1);
+    config.preconfigured_peers.clear();
+    let node = system.build_node().config(config).disconnected().finish();
+    let server = setup_rpc_client_and_server(node.clone(), true);
+
+    let account = PrivateKey::from(505).account();
+    let args = ReceiveArgs::builder(
+        WalletId::from(1),
+        account,
+        BlockHash::from_bytes([0x42; 32]),
+    )
+    .build();
+
+    let error = node
+        .runtime
+        .block_on(async { server.client.receive(args).await })
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("claim evidence is not cached"), "{error}");
 }

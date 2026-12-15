@@ -7,7 +7,7 @@ use rsnano_ledger::Ledger;
 use rsnano_messages::{TelemetryData, TelemetryMaker};
 use rsnano_network::{ChannelMode, Network};
 use rsnano_nullable_clock::{SteadyClock, Timestamp};
-use rsnano_types::{PrivateKey, Signature};
+use rsnano_types::{BlockHash, PrivateKey, Signature};
 
 use crate::block_processing::UncheckedMap;
 
@@ -16,6 +16,7 @@ use super::{get_pre_release_version, rsnano_version};
 /// Creates the telemetry data for this node
 pub struct TelemetryFactory {
     pub ledger: Arc<Ledger>,
+    pub network_identifier: BlockHash,
     pub network: Arc<RwLock<Network>>,
     pub node_id_key: PrivateKey,
     pub unchecked: Arc<Mutex<UncheckedMap>>,
@@ -27,6 +28,7 @@ impl TelemetryFactory {
     pub fn new_null() -> Self {
         Self {
             ledger: Ledger::new_null().into(),
+            network_identifier: BlockHash::default(),
             network: RwLock::new(Network::new_null()).into(),
             node_id_key: PrivateKey::from(1),
             unchecked: Mutex::new(UncheckedMap::default()).into(),
@@ -57,7 +59,7 @@ impl TelemetryFactory {
             protocol_version,
             uptime: self.startup_time.elapsed(self.clock.now()).as_secs(),
             unchecked_count,
-            genesis_block: self.ledger.genesis().hash(),
+            genesis_block: self.network_identifier,
             peer_count,
             account_count: self.ledger.account_count(),
             major_version: version.major as u8,

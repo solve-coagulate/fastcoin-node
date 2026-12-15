@@ -101,6 +101,17 @@ pub fn reserved_address(endpoint: &SocketAddrV6, allow_local_peers: bool) -> boo
     }
 
     let ip = *endpoint.ip();
+    // When local peers are disabled, also reject loopback addresses. These
+    // are not covered by the RFC 1918 ranges below and can otherwise be
+    // learned from peer discovery or a stale peer cache.
+    if !allow_local_peers
+        && (ip.is_loopback()
+            || ip
+                .to_ipv4_mapped()
+                .is_some_and(|address| address.is_loopback()))
+    {
+        return true;
+    }
     if (ip >= RFC1700_MIN && ip <= RFC1700_MAX)
         || (ip >= RFC5737_1_MIN && ip <= RFC5737_1_MAX)
         || (ip >= RFC5737_2_MIN && ip <= RFC5737_2_MAX)
@@ -154,8 +165,13 @@ mod tests {
             true
         );
 
-        //loopback
-        assert_eq!(reserved_address(&"[::1]:1".parse().unwrap(), false), false);
+        // loopback is rejected when local peers are disabled
+        assert_eq!(reserved_address(&"[::1]:1".parse().unwrap(), false), true);
+        assert_eq!(reserved_address(&"[::1]:1".parse().unwrap(), true), false);
+        assert_eq!(
+            reserved_address(&"[::ffff:127.0.0.1]:1".parse().unwrap(), false),
+            true
+        );
 
         //private network
         assert_eq!(

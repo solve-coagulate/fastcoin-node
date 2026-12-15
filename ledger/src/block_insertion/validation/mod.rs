@@ -7,6 +7,7 @@ mod send_block_rules;
 #[cfg(test)]
 mod tests;
 
+use fastcoin_bitcoin_spv::VerifiedClaim;
 use rsnano_types::{
     Account, AccountInfo, Block, Epochs, PendingInfo, SavedBlock, UnixMillisTimestamp,
     block_priority_sideband,
@@ -28,6 +29,8 @@ pub(crate) struct BlockValidator<'a> {
     pub pending_receive_info: Option<PendingInfo>,
     pub any_pending_exists: bool,
     pub source_block_exists: bool,
+    pub verified_claim: Option<&'a VerifiedClaim>,
+    pub virtual_claim_pending: bool,
     pub now: UnixMillisTimestamp,
 }
 
@@ -65,5 +68,9 @@ impl<'a> BlockValidator<'a> {
             is_epoch_block: self.is_epoch_block(),
             priority,
         }
+    }
+
+    pub(crate) fn is_verified_claim(&self) -> bool {
+        self.virtual_claim_pending && self.verified_claim.is_some()
     }
 }

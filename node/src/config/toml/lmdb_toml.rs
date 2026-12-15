@@ -18,8 +18,14 @@ impl Default for LmdbToml {
 impl From<&LmdbToml> for LmdbConfig {
     fn from(toml: &LmdbToml) -> Self {
         let mut config = LmdbConfig::default();
+        toml.merge_into(&mut config);
+        config
+    }
+}
 
-        if let Some(sync) = &toml.sync {
+impl LmdbToml {
+    pub fn merge_into(&self, config: &mut LmdbConfig) {
+        if let Some(sync) = &self.sync {
             config.sync = match sync.as_str() {
                 "always" => SyncStrategy::Always,
                 "nosync_safe" => SyncStrategy::NosyncSafe,
@@ -28,13 +34,12 @@ impl From<&LmdbToml> for LmdbConfig {
                 _ => panic!("Invalid sync value"),
             }
         }
-        if let Some(max_databases) = toml.max_databases {
+        if let Some(max_databases) = self.max_databases {
             config.max_databases = max_databases;
         }
-        if let Some(map_size) = toml.map_size {
+        if let Some(map_size) = self.map_size {
             config.map_size = map_size;
         }
-        config
     }
 }
 

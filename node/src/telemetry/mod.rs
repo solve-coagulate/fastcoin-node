@@ -333,21 +333,32 @@ impl EventHandler<ChannelEvent> for Telemetry {
 
 build_info::build_info!(fn build_info);
 
-#[cfg(not(feature = "banano"))]
+#[cfg(all(not(feature = "banano"), not(feature = "fastcoin")))]
 const NODE_NAME: &str = "RsNano";
 
 #[cfg(feature = "banano")]
 const NODE_NAME: &str = "RsBan";
 
+#[cfg(feature = "fastcoin")]
+const NODE_NAME: &str = "rsfast";
+
 pub fn rsnano_version_string() -> String {
-    let version = &build_info().crate_info.version;
-    if version.pre.is_empty() {
-        format!("{} V{}.{}", NODE_NAME, version.major, version.minor)
-    } else {
-        format!(
-            "{} V{}.{}-{}",
-            NODE_NAME, version.major, version.minor, version.pre
-        )
+    let version = rsnano_version();
+    #[cfg(feature = "fastcoin")]
+    {
+        return format!("{} V{}", NODE_NAME, version);
+    }
+
+    #[cfg(not(feature = "fastcoin"))]
+    {
+        if version.pre.is_empty() {
+            format!("{} V{}.{}", NODE_NAME, version.major, version.minor)
+        } else {
+            format!(
+                "{} V{}.{}-{}",
+                NODE_NAME, version.major, version.minor, version.pre
+            )
+        }
     }
 }
 
@@ -368,7 +379,14 @@ pub fn rsnano_build_info() -> String {
 pub use build_info::semver::Version;
 
 pub fn rsnano_version() -> Version {
-    build_info().crate_info.version.clone()
+    #[cfg(feature = "fastcoin")]
+    {
+        Version::parse("0.1.0-dev").expect("the rsfast version must be valid semver")
+    }
+    #[cfg(not(feature = "fastcoin"))]
+    {
+        build_info().crate_info.version.clone()
+    }
 }
 
 pub fn get_pre_release_version(v: &Version) -> u8 {

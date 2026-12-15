@@ -13,6 +13,11 @@ name = "rsban"
 path = "src/main_banano.rs"
 required-features = ["banano"]
 
+[[bin]]
+name = "rsfast"
+path = "src/main_fastcoin.rs"
+required-features = ["fastcoin"]
+
 [features]
 ledger_snapshots = ["rsnano_node/ledger_snapshots", "rsnano_rpc_server/ledger_snapshots"]
 banano = [
@@ -22,6 +27,7 @@ banano = [
 	"rsnano_node/banano",
 	"rsnano_daemon/banano",
 ]
+fastcoin = ["rsnano_types/fastcoin", "rsnano_node/fastcoin", "dep:fastcoin_bitcoin_spv"]
 
 [dependencies]
 rsnano_types = { path = "../types" }
@@ -45,6 +51,7 @@ toml = "1.1.2"
 serde_json = "1.0.150"
 serde = "1.0.228"
 serde_derive = "1.0.228"
+fastcoin_bitcoin_spv = { path = "../bitcoin_spv", optional = true }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

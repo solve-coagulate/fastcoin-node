@@ -45,6 +45,10 @@ use crate::currency_constants::{
     NETWORK_IDENTIFIER_BETA, NETWORK_IDENTIFIER_DEV, NETWORK_IDENTIFIER_LIVE,
     NETWORK_IDENTIFIER_TEST, TEST_GENESIS_JSON,
 };
+
+pub const NETWORK_IDENTIFIER_FASTCOIN_DEV: u16 = 0x4650; // 'F', 'P'
+pub const NETWORK_IDENTIFIER_FASTCOIN_TEST: u16 = 0x4654; // 'F', 'T'
+pub const NETWORK_IDENTIFIER_FASTCOIN_LIVE: u16 = 0x464D; // 'F', 'M'
 pub use account::Account;
 pub use account_info::AccountInfo;
 pub use amount::{Amount, DescTallyKey};
@@ -265,6 +269,10 @@ pub enum NetworkType {
     NanoLiveNetwork = NETWORK_IDENTIFIER_LIVE,
     // Normal work parameters, secret test genesis key, test IP ports
     NanoTestNetwork = NETWORK_IDENTIFIER_TEST,
+    // Fastcoin profiles use independent wire identifiers and ledgers.
+    FastcoinDevNetwork = NETWORK_IDENTIFIER_FASTCOIN_DEV,
+    FastcoinTestNetwork = NETWORK_IDENTIFIER_FASTCOIN_TEST,
+    FastcoinLiveNetwork = NETWORK_IDENTIFIER_FASTCOIN_LIVE,
 }
 
 impl NetworkType {
@@ -275,7 +283,17 @@ impl NetworkType {
             NetworkType::NanoBetaNetwork => "beta",
             NetworkType::NanoLiveNetwork => "live",
             NetworkType::NanoTestNetwork => "test",
+            NetworkType::FastcoinDevNetwork => "fastcoin-dev",
+            NetworkType::FastcoinTestNetwork => "fastcoin-test",
+            NetworkType::FastcoinLiveNetwork => "fastcoin",
         }
+    }
+
+    pub fn is_fastcoin(&self) -> bool {
+        matches!(
+            self,
+            Self::FastcoinDevNetwork | Self::FastcoinTestNetwork | Self::FastcoinLiveNetwork
+        )
     }
 }
 
@@ -316,6 +334,9 @@ impl FromStr for NetworkType {
             "beta" => Ok(NetworkType::NanoBetaNetwork),
             "live" => Ok(NetworkType::NanoLiveNetwork),
             "test" => Ok(NetworkType::NanoTestNetwork),
+            "fastcoin-dev" => Ok(NetworkType::FastcoinDevNetwork),
+            "fastcoin-test" => Ok(NetworkType::FastcoinTestNetwork),
+            "fastcoin" => Ok(NetworkType::FastcoinLiveNetwork),
             _ => Err("Invalid network"),
         }
     }
@@ -636,6 +657,9 @@ pub fn default_preconfigured_representatives(network: NetworkType) -> Vec<Public
                     .into(),
             ]
         }
+        NetworkType::FastcoinDevNetwork
+        | NetworkType::FastcoinTestNetwork
+        | NetworkType::FastcoinLiveNetwork => Vec::new(),
     }
 }
 

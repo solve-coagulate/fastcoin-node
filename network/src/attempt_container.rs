@@ -95,6 +95,10 @@ impl AttemptContainer {
         }
     }
 
+    pub fn contains(&self, endpoint: &SocketAddrV6) -> bool {
+        self.by_endpoint.contains_key(endpoint)
+    }
+
     pub fn len(&self) -> usize {
         self.by_endpoint.len()
     }

@@ -30,6 +30,10 @@ impl<'a> FrontierWorker<'a> {
         }
     }
 
+    pub(crate) fn set_allow_unknown_accounts(&mut self, allow: bool) {
+        self.checker.set_allow_unknown_accounts(allow);
+    }
+
     pub fn process(&mut self, frontiers: Vec<Frontier>) {
         let outdated = self.checker.get_outdated_accounts(&frontiers);
         self.update_stats(&frontiers, &outdated);
@@ -38,7 +42,10 @@ impl<'a> FrontierWorker<'a> {
             .fetch_add(outdated.frontiers_received as u64, Relaxed);
         self.stats2
             .outdated_accounts_found
-            .fetch_add(outdated.accounts.len() as u64, Relaxed);
+            .fetch_add(outdated.outdated as u64, Relaxed);
+        self.stats2
+            .new_accounts_found
+            .fetch_add(outdated.new_accounts as u64, Relaxed);
         self.stats2.add(&outdated);
 
         for account in &outdated.accounts {

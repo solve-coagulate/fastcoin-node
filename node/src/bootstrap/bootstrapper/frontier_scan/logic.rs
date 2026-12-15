@@ -16,6 +16,8 @@ pub struct OutdatedAccounts {
     pub outdated: usize,
     /// Accounts that don't exist but have pending blocks in the ledger
     pub pending: usize,
+    /// Accounts not yet present locally, discovered while bootstrapping an empty Fastcoin ledger
+    pub new_accounts: usize,
     /// Total count of received frontiers
     pub frontiers_received: usize,
 }

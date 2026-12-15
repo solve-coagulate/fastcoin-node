@@ -20,6 +20,10 @@ pub enum AscPullPayloadId {
     Blocks = 0x1,
     AccountInfo = 0x2,
     Frontiers = 0x3,
+    BlocksRandom = 0x4,
+    BlocksRandomEvidence = 0x6,
+    BitcoinHeaders = 0x7,
+    BitcoinGossip = 0x8,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -28,6 +32,8 @@ pub enum AscPullReqType {
     Blocks(BlocksReqPayload),
     AccountInfo(AccountInfoReqPayload),
     Frontiers(FrontiersReqPayload),
+    BlocksRandom(BlocksRandomReqPayload),
+    BitcoinHeaders(BitcoinHeadersReqPayload),
 }
 
 impl AscPullReqType {
@@ -47,6 +53,8 @@ impl AscPullReqType {
             AscPullReqType::Blocks(i) => i.serialize(writer),
             AscPullReqType::AccountInfo(i) => i.serialize(writer),
             AscPullReqType::Frontiers(i) => i.serialize(writer),
+            AscPullReqType::BlocksRandom(i) => i.serialize(writer),
+            AscPullReqType::BitcoinHeaders(i) => i.serialize(writer),
         }
     }
 
@@ -55,6 +63,8 @@ impl AscPullReqType {
             AscPullReqType::Blocks(_) => AscPullPayloadId::Blocks,
             AscPullReqType::AccountInfo(_) => AscPullPayloadId::AccountInfo,
             AscPullReqType::Frontiers(_) => AscPullPayloadId::Frontiers,
+            AscPullReqType::BlocksRandom(_) => AscPullPayloadId::BlocksRandom,
+            AscPullReqType::BitcoinHeaders(_) => AscPullPayloadId::BitcoinHeaders,
         }
     }
 }
@@ -158,6 +168,134 @@ pub struct FrontiersReqPayload {
     pub count: u16,
 }
 
+/// Request Nano blocks or cached Bitcoin evidence by their 32-byte link/hash.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize)]
+pub struct BlocksRandomReqPayload {
+    pub hashes: Vec<BlockHash>,
+}
+
+impl BlocksRandomReqPayload {
+    pub const MAX_HASHES: usize = 128;
+
+    pub fn new(hashes: Vec<BlockHash>) -> Result<Self, DeserializationError> {
+        if hashes.is_empty()
+            || hashes.len() > Self::MAX_HASHES
+            || hashes.iter().any(BlockHash::is_zero)
+        {
+            return Err(DeserializationError::InvalidData);
+        }
+        Ok(Self { hashes })
+    }
+
+    fn serialize<T>(&self, writer: &mut T) -> std::io::Result<()>
+    where
+        T: std::io::Write,
+    {
+        for hash in &self.hashes {
+            hash.serialize(writer)?;
+        }
+        BlockHash::ZERO.serialize(writer)
+    }
+
+    fn deserialize<T>(reader: &mut T) -> Result<Self, DeserializationError>
+    where
+        T: Read,
+    {
+        let mut hashes = Vec::new();
+        loop {
+            let hash = BlockHash::deserialize(reader)?;
+            if hash.is_zero() {
+                break;
+            }
+            if hashes.len() >= Self::MAX_HASHES {
+                return Err(DeserializationError::TooMuchData);
+            }
+            hashes.push(hash);
+        }
+        Self::new(hashes)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct BitcoinHeaderLocator {
+    pub height: u32,
+    pub hash: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct BitcoinHeadersReqPayload {
+    pub bitcoin_genesis: [u8; 32],
+    pub locator: Vec<BitcoinHeaderLocator>,
+    pub count: u16,
+}
+
+impl BitcoinHeadersReqPayload {
+    pub const MAX_LOCATORS: usize = 32;
+    pub const MAX_HEADERS: u16 = 700;
+
+    fn serialize<T>(&self, writer: &mut T) -> std::io::Result<()>
+    where
+        T: std::io::Write,
+    {
+        self.validate()
+            .map_err(|_| std::io::Error::other("invalid Bitcoin header request"))?;
+        writer.write_all(&self.bitcoin_genesis)?;
+        writer.write_all(&[self.locator.len() as u8])?;
+        for point in &self.locator {
+            writer.write_all(&point.height.to_be_bytes())?;
+            writer.write_all(&point.hash)?;
+        }
+        writer.write_all(&self.count.to_be_bytes())
+    }
+
+    fn deserialize<T>(reader: &mut T) -> Result<Self, DeserializationError>
+    where
+        T: Read,
+    {
+        let mut bitcoin_genesis = [0; 32];
+        reader.read_exact(&mut bitcoin_genesis)?;
+        let locator_count = read_u8(reader)? as usize;
+        if locator_count > Self::MAX_LOCATORS {
+            return Err(DeserializationError::TooMuchData);
+        }
+        let mut locator = Vec::with_capacity(locator_count);
+        for _ in 0..locator_count {
+            let mut height = [0; 4];
+            reader.read_exact(&mut height)?;
+            let mut hash = [0; 32];
+            reader.read_exact(&mut hash)?;
+            locator.push(BitcoinHeaderLocator {
+                height: u32::from_be_bytes(height),
+                hash,
+            });
+        }
+        let mut count = [0; 2];
+        reader.read_exact(&mut count)?;
+        let request = Self {
+            bitcoin_genesis,
+            locator,
+            count: u16::from_be_bytes(count),
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    fn validate(&self) -> Result<(), DeserializationError> {
+        if self.bitcoin_genesis.iter().all(|byte| *byte == 0)
+            || self.locator.len() > Self::MAX_LOCATORS
+            || self.count == 0
+            || self.count > Self::MAX_HEADERS
+            || self
+                .locator
+                .windows(2)
+                .any(|points| points[0].height <= points[1].height)
+        {
+            return Err(DeserializationError::InvalidData);
+        }
+        Ok(())
+    }
+}
+
 impl FrontiersReqPayload {
     /// Header allows for 16 bit extensions; 65536 bytes / 64 bytes (account + frontier) ~ 1024,
     /// but we need some space for null frontier terminator
@@ -212,6 +350,12 @@ impl Display for AscPullReq {
             }
             AscPullReqType::Frontiers(frontiers) => {
                 write!(f, "\nstart:{} count:{}", frontiers.start, frontiers.count)?;
+            }
+            AscPullReqType::BlocksRandom(payload) => {
+                write!(f, "\nrandom_hashes:{}", payload.hashes.len())?
+            }
+            AscPullReqType::BitcoinHeaders(payload) => {
+                write!(f, "\nbitcoin_header_count:{}", payload.count)?
             }
         }
         Ok(())
@@ -271,6 +415,16 @@ impl AscPullReq {
                 let payload = FrontiersReqPayload::deserialize(&mut bytes)?;
                 AscPullReqType::Frontiers(payload)
             }
+            AscPullPayloadId::BlocksRandom => {
+                AscPullReqType::BlocksRandom(BlocksRandomReqPayload::deserialize(&mut bytes)?)
+            }
+            AscPullPayloadId::BlocksRandomEvidence => {
+                return Err(DeserializationError::InvalidData);
+            }
+            AscPullPayloadId::BitcoinHeaders => {
+                AscPullReqType::BitcoinHeaders(BitcoinHeadersReqPayload::deserialize(&mut bytes)?)
+            }
+            AscPullPayloadId::BitcoinGossip => return Err(DeserializationError::InvalidData),
         };
         Ok(Self { id, req_type })
     }
@@ -292,6 +446,8 @@ impl From<&AscPullReqType> for DetailType {
             AscPullReqType::Blocks(_) => DetailType::Blocks,
             AscPullReqType::AccountInfo(_) => DetailType::AccountInfo,
             AscPullReqType::Frontiers(_) => DetailType::Frontiers,
+            AscPullReqType::BlocksRandom(_) => DetailType::Blocks,
+            AscPullReqType::BitcoinHeaders(_) => DetailType::AscPullReq,
         }
     }
 }
@@ -338,5 +494,15 @@ mod tests {
             }),
         });
         assert_deserializable(&original);
+    }
+
+    #[test]
+    fn bitcoin_gossip_is_response_only() {
+        let mut request = vec![AscPullPayloadId::BitcoinGossip as u8];
+        request.extend_from_slice(&0u64.to_be_bytes());
+        assert!(matches!(
+            AscPullReq::deserialize(&request),
+            Err(DeserializationError::InvalidData)
+        ));
     }
 }

@@ -349,6 +349,16 @@ pub enum DetailType {
     PerformingRollbacks,
     RollbackMissingBlock,
     RollbackSkipped,
+
+    // Fastcoin Bitcoin SPV messages; appended to preserve existing numeric IDs.
+    BitcoinHeadersReq,
+    BitcoinHeadersAck,
+    InvalidBitcoinHeadersReqMessage,
+    InvalidBitcoinHeadersAckMessage,
+    BitcoinEvidenceReq,
+    BitcoinEvidenceAck,
+    InvalidBitcoinEvidenceReqMessage,
+    InvalidBitcoinEvidenceAckMessage,
 }
 
 impl DetailType {

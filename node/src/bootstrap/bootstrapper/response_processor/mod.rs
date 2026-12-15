@@ -146,6 +146,10 @@ impl ResponseProcessor {
                 self.response_frontiers.fetch_add(1, Relaxed);
                 self.frontier_scan.process(query, frontiers)
             }
+            AscPullAckType::BlocksRandom(_)
+            | AscPullAckType::BlocksRandomEvidence(_)
+            | AscPullAckType::BitcoinHeaders(_)
+            | AscPullAckType::BitcoinGossip(_) => false,
         };
 
         if ok {

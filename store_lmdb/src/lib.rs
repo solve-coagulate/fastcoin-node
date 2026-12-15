@@ -5,6 +5,7 @@ extern crate num_derive;
 extern crate anyhow;
 
 mod account_store;
+mod bitcoin_spv_store;
 mod block_store;
 mod confirmation_height_store;
 mod fan;
@@ -29,6 +30,14 @@ use primitive_types::U256;
 use rsnano_nullable_lmdb::LmdbDatabase;
 
 pub use account_store::{ConfiguredAccountDatabaseBuilder, LmdbAccountStore};
+pub use bitcoin_spv_store::{
+    BitcoinActiveTip, BitcoinCandidate, BitcoinCandidateIterator, BitcoinCandidateKey,
+    BitcoinCandidateStoreError, BitcoinEvidenceIterator, BitcoinEvidenceKey,
+    BitcoinEvidenceStoreError, BitcoinOutpointKey, ClaimOutpointInsert, HeaderRecordIterator,
+    HeaderRecordReadError, LmdbBitcoinSpvStore, MAX_BITCOIN_CANDIDATE_BYTES,
+    MAX_BITCOIN_CANDIDATE_CACHE_BYTES, MAX_BITCOIN_EVIDENCE_BYTES,
+    MAX_BITCOIN_EVIDENCE_CACHE_BYTES,
+};
 pub use block_store::{ConfiguredBlockDatabaseBuilder, LmdbBlockStore};
 pub use confirmation_height_store::*;
 pub use fan::Fan;

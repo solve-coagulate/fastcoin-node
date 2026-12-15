@@ -1,10 +1,12 @@
 mod common;
+mod fastcoin_deposits;
 mod ledger;
 mod node;
 mod utils;
 mod wallets;
 
 pub use common::*;
+pub use fastcoin_deposits::*;
 pub use ledger::*;
 pub use node::*;
 pub use utils::*;
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 #[derive(PartialEq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum RpcCommand {
+    FastcoinDeposits(FastcoinDepositsArgs),
     AccountInfo(AccountInfoArgs),
     Keepalive(HostWithPortArgs),
     Stop,

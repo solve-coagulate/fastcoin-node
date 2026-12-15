@@ -23,6 +23,7 @@ pub(crate) struct RollbackInstructions {
     pub clear_successor: Option<BlockHash>,
     pub new_balance: Amount,
     pub new_representative: Option<PublicKey>,
+    pub is_bitcoin_claim: bool,
 }
 
 /// Create RollbackInstructions for a given block
@@ -41,7 +42,15 @@ pub(crate) struct RollbackPlanner<'a> {
 }
 
 impl<'a> RollbackPlanner<'a> {
+    #[cfg(test)]
     pub(crate) fn roll_back_head_block(&self) -> Result<RollbackStep, RollbackError> {
+        self.roll_back_head_block_for_claim(false)
+    }
+
+    pub(crate) fn roll_back_head_block_for_claim(
+        &self,
+        is_bitcoin_claim: bool,
+    ) -> Result<RollbackStep, RollbackError> {
         self.ensure_block_is_not_confirmed()?;
         let block_sub_type = self.block_sub_type();
 
@@ -66,9 +75,10 @@ impl<'a> RollbackPlanner<'a> {
             account: self.account,
             old_account_info: self.current_account_info.clone(),
             new_representative: self.previous_representative,
+            is_bitcoin_claim,
             block_sub_type,
             remove_pending: self.remove_pending(),
-            add_pending: self.add_pending(),
+            add_pending: self.add_pending(is_bitcoin_claim),
             set_account_info: self.previous_account_info(),
             clear_successor: self.previous.as_ref().map(|b| b.hash()),
             new_balance: self.previous_balance(),
@@ -99,7 +109,10 @@ impl<'a> RollbackPlanner<'a> {
         ))
     }
 
-    fn add_pending(&self) -> Option<(PendingKey, PendingInfo)> {
+    fn add_pending(&self, is_bitcoin_claim: bool) -> Option<(PendingKey, PendingInfo)> {
+        if is_bitcoin_claim {
+            return None;
+        }
         match self.block_sub_type() {
             BlockSubType::Open | BlockSubType::Receive => {
                 let source_hash = self.head_block.source_or_link();

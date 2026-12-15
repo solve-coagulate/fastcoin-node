@@ -142,6 +142,12 @@ impl WorkThresholds {
             NetworkType::NanoBetaNetwork => Self::publish_beta().clone(),
             NetworkType::NanoLiveNetwork => Self::publish_full().clone(),
             NetworkType::NanoTestNetwork => Self::none().clone(),
+            NetworkType::FastcoinDevNetwork | NetworkType::FastcoinTestNetwork => {
+                Self::publish_dev().clone()
+            }
+            NetworkType::FastcoinLiveNetwork => {
+                Self::new(0xfffffff800000000, 0xfffffff800000000, 0xfffffe0000000000)
+            }
             NetworkType::Invalid => {
                 panic!("no default network set")
             }

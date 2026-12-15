@@ -81,6 +81,9 @@ impl AscPullQuerySpec {
             },
             AscPullReqType::AccountInfo(_) => QueryType::AccountInfoByHash,
             AscPullReqType::Frontiers(_) => QueryType::Frontiers,
+            AscPullReqType::BlocksRandom(_) | AscPullReqType::BitcoinHeaders(_) => {
+                unreachable!("Bitcoin P2P requests bypass the Fastcoin bootstrap query tracker")
+            }
         }
     }
 }
@@ -301,6 +304,14 @@ impl Bootstrapper {
 
     pub fn clear_blocked_accounts(&self) {
         self.bootstrap_queue.clear_blocked_accounts();
+    }
+
+    /// Resume bootstrap account chains waiting for a dependency that is
+    /// satisfied outside the Fastcoin ledger, such as Bitcoin claim evidence.
+    pub fn unblock_dependency(&self, dependency: BlockHash) {
+        self.bootstrap_queue
+            .unblock_external_dependency(&dependency);
+        self.stopped.notify_all();
     }
 
     pub fn verify_blocked_accounts(&self) {

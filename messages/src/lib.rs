@@ -24,8 +24,22 @@ pub use message_serializer::*;
 mod message_header;
 pub use message_header::*;
 
+mod bitcoin_headers;
+pub use bitcoin_headers::*;
+
+mod bitcoin_gossip;
+pub use bitcoin_gossip::*;
+
+mod bitcoin_evidence;
+pub use bitcoin_evidence::*;
+
 mod handshake;
-pub use handshake::{Handshake, HandshakeQuery, HandshakeResponse};
+pub use handshake::{
+    CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY, CAPABILITY_BITCOIN_ACCOUNT_INVENTORY,
+    CAPABILITY_BITCOIN_ACCOUNT_SEARCH, CAPABILITY_BITCOIN_CANDIDATE_GOSSIP,
+    CAPABILITY_BITCOIN_EVIDENCE, CAPABILITY_BITCOIN_HEADERS, FASTCOIN_BITCOIN_CAPABILITIES,
+    Handshake, HandshakeQuery, HandshakeResponse,
+};
 
 mod keepalive;
 pub use keepalive::*;

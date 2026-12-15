@@ -107,8 +107,10 @@ impl NetworkThreads {
                 stopped: self.stopped.clone(),
                 reachout_interval: self.network_config.peer_reachout,
                 stats: self.stats.clone(),
+                network: self.network.clone(),
                 peer_connector: self.peer_connector.clone(),
                 latest_keepalives: self.latest_keepalives.clone(),
+                external_endpoint: self.keepalive_factory.external_endpoint(),
             };
 
             self.reachout_thread = Some(
@@ -258,8 +260,10 @@ struct ReachoutLoop {
     stopped: Arc<(Condvar, Mutex<bool>)>,
     reachout_interval: Duration,
     stats: Arc<Stats>,
+    network: Arc<RwLock<Network>>,
     peer_connector: Arc<PeerConnector>,
     latest_keepalives: Arc<Mutex<LatestKeepalives>>,
+    external_endpoint: Option<std::net::SocketAddrV6>,
 }
 
 impl ReachoutLoop {
@@ -284,6 +288,24 @@ impl ReachoutLoop {
                     if peer.ip().is_unspecified() {
                         continue;
                     }
+                    let (listening_port, local_addresses) = {
+                        let network = self.network.read().unwrap();
+                        (
+                            network.listening_port(),
+                            network
+                                .channels()
+                                .map(|channel| *channel.local_addr().ip())
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    if is_own_reachout_endpoint(
+                        peer,
+                        listening_port,
+                        self.external_endpoint,
+                        &local_addresses,
+                    ) {
+                        continue;
+                    }
                     self.stats.inc(StatType::Network, DetailType::ReachoutLive);
                     let _ = self.peer_connector.connect_to(peer);
 
@@ -294,5 +316,76 @@ impl ReachoutLoop {
 
             stopped = self.stopped.1.lock().unwrap();
         }
+    }
+}
+
+fn is_own_reachout_endpoint(
+    peer: std::net::SocketAddrV6,
+    listening_port: u16,
+    external_endpoint: Option<std::net::SocketAddrV6>,
+    local_addresses: &[std::net::Ipv6Addr],
+) -> bool {
+    if external_endpoint
+        .is_some_and(|endpoint| same_ip(peer.ip(), endpoint.ip()) && peer.port() == endpoint.port())
+    {
+        return true;
+    }
+
+    peer.port() == listening_port && local_addresses.iter().any(|ip| same_ip(peer.ip(), ip))
+}
+
+fn same_ip(left: &std::net::Ipv6Addr, right: &std::net::Ipv6Addr) -> bool {
+    left == right
+        || left
+            .to_ipv4()
+            .is_some_and(|left| Some(left) == right.to_ipv4())
+}
+
+#[cfg(test)]
+mod reachout_tests {
+    use std::net::SocketAddrV6;
+
+    use super::is_own_reachout_endpoint;
+
+    #[test]
+    fn filters_own_loopback_endpoint_without_disabling_other_local_peers() {
+        let own_v4 = "[::ffff:127.0.0.1]:39175".parse::<SocketAddrV6>().unwrap();
+        let other_local = "[::ffff:127.0.0.2]:39175".parse::<SocketAddrV6>().unwrap();
+        let local_addresses = ["::ffff:127.0.0.1".parse().unwrap()];
+
+        assert!(is_own_reachout_endpoint(
+            own_v4,
+            39175,
+            None,
+            &local_addresses
+        ));
+        assert!(!is_own_reachout_endpoint(
+            other_local,
+            39175,
+            None,
+            &local_addresses
+        ));
+    }
+
+    #[test]
+    fn filters_explicit_external_endpoint() {
+        let own = "[2001:db8::1]:18075".parse::<SocketAddrV6>().unwrap();
+        let same_ip_mapped = "[::ffff:192.0.2.4]:18075".parse::<SocketAddrV6>().unwrap();
+        let configured = "[::ffff:c000:0204]:18075".parse::<SocketAddrV6>().unwrap();
+
+        assert!(is_own_reachout_endpoint(own, 28075, Some(own), &[]));
+        assert!(is_own_reachout_endpoint(
+            same_ip_mapped,
+            28075,
+            Some(configured),
+            &[]
+        ));
+    }
+
+    #[test]
+    fn allows_non_local_peer_on_same_port() {
+        let peer = "[2001:db8::2]:39175".parse::<SocketAddrV6>().unwrap();
+
+        assert!(!is_own_reachout_endpoint(peer, 39175, None, &[]));
     }
 }

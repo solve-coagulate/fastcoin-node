@@ -2,7 +2,7 @@ use std::{cmp::max, net::Ipv6Addr, time::Duration};
 
 use rsnano_network::NetworkConfig;
 use rsnano_nullable_http_client::Url;
-use rsnano_store_lmdb::LmdbConfig;
+use rsnano_store_lmdb::{LmdbConfig, SyncStrategy};
 use rsnano_types::{
     Amount, Peer, PublicKey,
     currency_constants::{
@@ -147,8 +147,18 @@ impl NodeConfig {
         let default_port = network_params.network.default_node_port;
         let network = network_params.network.current_network;
         let preconfigured_representatives = default_preconfigured_representatives(network);
+        let mut lmdb_config = LmdbConfig::new();
+        if network_params.network.is_fastcoin_network() {
+            // Fastcoin stores claim issuance and outpoint ownership in the
+            // ledger database. Prefer durable commits for Fastcoin profiles;
+            // operators can explicitly opt into a faster sync strategy.
+            lmdb_config.sync = SyncStrategy::Always;
+        }
         match network {
             NetworkType::NanoDevNetwork => {
+                enable_voting = true;
+            }
+            NetworkType::FastcoinDevNetwork => {
                 enable_voting = true;
             }
             NetworkType::NanoBetaNetwork => {
@@ -172,7 +182,18 @@ impl NodeConfig {
                         .map(|p| Peer::new(*p, default_port)),
                 );
             }
+            NetworkType::FastcoinTestNetwork => {
+                preconfigured_peers.extend(
+                    PRECONFIGURED_PEERS_TEST
+                        .iter()
+                        .map(|p| Peer::new(*p, default_port)),
+                );
+            }
             NetworkType::Invalid => panic!("invalid network"),
+            NetworkType::FastcoinLiveNetwork => {
+                // The C++ Fastcoin daemon uses this shared seed for every Fastcoin profile.
+                preconfigured_peers.push(Peer::new("198.44.11.15", default_port));
+            }
         }
 
         let block_processor_cfg = ProcessQueueConfig::default();
@@ -195,7 +216,11 @@ impl NodeConfig {
             bootstrap_fraction_numerator: 1,
             receive_minimum: Amount::micronano(1),
             online_weight_minimum: DEFAULT_ONLINE_WEIGHT_MINIMUM,
-            representative_vote_weight_minimum: Amount::nano(10),
+            representative_vote_weight_minimum: if network_params.network.is_fastcoin_network() {
+                Amount::ZERO
+            } else {
+                Amount::nano(10)
+            },
             password_fanout: 1024,
             io_threads: max(parallelism, 4),
             network_threads: max(parallelism, 4) as u32,
@@ -231,7 +256,7 @@ impl NodeConfig {
             callback_port: 0,
             callback_target: String::new(),
             websocket_config: WebsocketConfig::new(&network_params.network),
-            lmdb_config: LmdbConfig::new(),
+            lmdb_config,
             optimistic_scheduler: if network_params.network.is_dev_network() {
                 OptimisticSchedulerConfig::default()
             } else {
@@ -357,6 +382,27 @@ mod tests {
         assert_eq!(
             config.bootstrap_stale_threshold,
             BootstrapStaleElections::DEFAULT_STALE_THRESHOLD
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::FastcoinTestNetwork, 2)
+                .representative_vote_weight_minimum,
+            Amount::ZERO
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::FastcoinTestNetwork, 2)
+                .lmdb_config
+                .sync,
+            SyncStrategy::Always
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::FastcoinLiveNetwork, 2).preconfigured_peers,
+            vec![Peer::new("198.44.11.15", 18075)]
+        );
+        assert_eq!(
+            NodeConfig::default_for(NetworkType::NanoLiveNetwork, 2)
+                .lmdb_config
+                .sync,
+            SyncStrategy::NosyncUnsafe
         );
     }
 }
