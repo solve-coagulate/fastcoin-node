@@ -14,7 +14,7 @@ use fastcoin_bitcoin_spv::{
     BitcoinAccountHistory, BitcoinEvidence, BitcoinEvidenceProvider, BitcoinNetwork,
     BitcoinProviderError, BitcoinSpvConfig, BitcoinSpvVerifier, FailoverBitcoinProvider,
     HeaderAcceptance, HeaderChainError, ProviderHeaderBatch, encode_candidate, genesis_hash,
-    link_bytes_from_txid,
+    link_bytes_from_txid, verify_claim_outputs,
 };
 use rsnano_ledger::Ledger;
 use rsnano_store_lmdb::{
@@ -389,7 +389,12 @@ impl BitcoinProviderSync {
             let txid = Txid::from_byte_array(txid_bytes);
             let result = async {
                 let evidence = fetched?;
-                let payload = encode_provider_candidate(&evidence, network, txid)?;
+                let payload = encode_provider_candidate(
+                    &evidence,
+                    network,
+                    txid,
+                    account_public_key,
+                )?;
                 let key = BitcoinEvidenceKey {
                     bitcoin_genesis_hash: genesis_hash(network).to_byte_array(),
                     transaction_id: txid.to_byte_array(),
@@ -580,11 +585,25 @@ fn encode_provider_candidate(
     evidence: &BitcoinEvidence,
     network: BitcoinNetwork,
     txid: Txid,
+    account_public_key: [u8; 32],
 ) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
         evidence.network == network && evidence.transaction.claimed_txid == txid,
         "Bitcoin evidence provider returned evidence for a different network or transaction"
     );
+    let transaction = bitcoin::consensus::deserialize::<bitcoin::Transaction>(
+        &evidence.transaction.raw_transaction,
+    )?;
+    anyhow::ensure!(
+        transaction.compute_txid() == txid,
+        "Bitcoin evidence provider returned a transaction with a different ID"
+    );
+    verify_claim_outputs(
+        &transaction,
+        &account_public_key,
+        genesis_hash(network),
+        txid,
+    )?;
     Ok(encode_candidate(evidence)?)
 }
 
@@ -1553,6 +1572,9 @@ mod tests {
 
     #[test]
     fn provider_candidate_still_requires_local_spv_verification() {
+        let account = [0x42; 32];
+        let mut burn_script = vec![0x00, 0x20];
+        burn_script.extend_from_slice(&account);
         let transaction = Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
@@ -1564,7 +1586,7 @@ mod tests {
             }],
             output: vec![TxOut {
                 value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::new(),
+                script_pubkey: ScriptBuf::from_bytes(burn_script),
             }],
         };
         let txid = transaction.compute_txid();
@@ -1581,15 +1603,57 @@ mod tests {
                 branch: Vec::new(),
             },
         };
-        let payload = encode_provider_candidate(&evidence, BitcoinNetwork::Regtest, txid).unwrap();
+        let payload =
+            encode_provider_candidate(&evidence, BitcoinNetwork::Regtest, txid, account).unwrap();
         let candidate = decode_candidate(&payload).unwrap();
         let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
 
         assert!(matches!(
-            verifier.verify_claim(&candidate, &[0x42; 32]),
+            verifier.verify_claim(&candidate, &account),
             ClaimStatus::Invalid(_)
         ));
-        assert!(encode_provider_candidate(&evidence, BitcoinNetwork::Mainnet, txid).is_err());
+        assert!(
+            encode_provider_candidate(&evidence, BitcoinNetwork::Mainnet, txid, account).is_err()
+        );
+    }
+
+    #[test]
+    fn provider_candidate_rejects_zero_value_account_output() {
+        let account = [0x43; 32];
+        let mut burn_script = vec![0x6a, 0x20];
+        burn_script.extend_from_slice(&account);
+        let transaction = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(burn_script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: MerkleProof {
+                block_height: 0,
+                block_hash: genesis_hash(BitcoinNetwork::Regtest),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+
+        assert!(
+            encode_provider_candidate(&evidence, BitcoinNetwork::Regtest, txid, account).is_err()
+        );
     }
 
     #[tokio::test]

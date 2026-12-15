@@ -420,6 +420,7 @@ impl Node {
         }
 
         let read_txn = self.ledger.store.begin_read();
+        let mut invalid_candidate_keys = Vec::new();
         for row in self.ledger.store.bitcoin_spv.iter_candidates(
             &read_txn,
             &bitcoin_genesis,
@@ -427,12 +428,38 @@ impl Node {
         )? {
             let (key, candidate) = row?;
             let txid = Txid::from_byte_array(key.transaction_id);
-            merge_bitcoin_deposit_candidate(
-                &mut candidates,
-                txid,
-                0,
-                Some(candidate.raw_transaction),
-            );
+            let valid_candidate = deserialize::<Transaction>(&candidate.raw_transaction)
+                .ok()
+                .filter(|transaction| {
+                    transaction.compute_txid() == txid
+                        && verify_claim_outputs(
+                            transaction,
+                            account.as_bytes(),
+                            genesis_hash(verifier.config().network),
+                            txid,
+                        )
+                        .is_ok()
+                });
+            if valid_candidate.is_some() {
+                merge_bitcoin_deposit_candidate(
+                    &mut candidates,
+                    txid,
+                    0,
+                    Some(candidate.raw_transaction),
+                );
+            } else {
+                invalid_candidate_keys.push(key);
+            }
+        }
+        if !invalid_candidate_keys.is_empty() {
+            let mut write_txn = self.ledger.store.begin_write();
+            for key in invalid_candidate_keys {
+                self.ledger
+                    .store
+                    .bitcoin_spv
+                    .delete_candidate(&mut write_txn, key)?;
+            }
+            write_txn.commit();
         }
         let any = self.ledger.any();
         let mut account_block = any.account_head(&account);
@@ -2834,6 +2861,43 @@ mod tests {
         );
         drop(read);
 
+        let mut zero_value_script = vec![0x00, 0x20];
+        zero_value_script.extend_from_slice(account.as_bytes());
+        let zero_value_transaction = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(zero_value_script),
+            }],
+        };
+        let zero_value_txid = zero_value_transaction.compute_txid();
+        let zero_value_candidate_key = BitcoinCandidateKey {
+            bitcoin_genesis_hash: evidence_key.bitcoin_genesis_hash,
+            account: *account.as_bytes(),
+            transaction_id: zero_value_txid.to_byte_array(),
+        };
+        let mut write = node.ledger.store.begin_write();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .put_candidate(
+                &mut write,
+                zero_value_candidate_key,
+                &BitcoinCandidate {
+                    raw_transaction: serialize(&zero_value_transaction),
+                    account_announcement: Vec::new(),
+                },
+            )
+            .unwrap();
+        write.commit();
+
         let deposits = node.discover_bitcoin_deposits(account).unwrap();
         let deposit = deposits
             .deposits
@@ -2843,6 +2907,21 @@ mod tests {
         assert_eq!(deposit.outputs.len(), 1);
         assert_eq!(deposit.outputs[0].claimed_by, Some(block.hash()));
         assert!(!deposit.claimable);
+        assert!(
+            !deposits
+                .deposits
+                .iter()
+                .any(|deposit| deposit.txid == zero_value_txid)
+        );
+        let read = node.ledger.store.begin_read();
+        assert_eq!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_candidate(&read, zero_value_candidate_key)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

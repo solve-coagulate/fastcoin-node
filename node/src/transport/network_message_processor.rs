@@ -3183,37 +3183,52 @@ impl NetworkMessageProcessor {
         Vec<rsnano_messages::BitcoinAccountInventoryProofId>,
     ) {
         let read_txn = self.ledger.store.begin_read();
-        let candidate_txids: Vec<[u8; 32]> = self
-            .ledger
-            .store
-            .bitcoin_spv
-            .iter_candidates(&read_txn, &bitcoin_genesis, &account)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let (key, candidate) = row.ok()?;
-                let transaction = bitcoin::consensus::deserialize::<bitcoin::Transaction>(
-                    &candidate.raw_transaction,
-                )
-                .ok()?;
-                let txid = transaction.compute_txid().to_byte_array();
-                let verifier = self.bitcoin_spv.as_ref()?;
-                if txid != key.transaction_id
-                    || fastcoin_bitcoin_spv::verify_claim_outputs(
-                        &transaction,
-                        &account,
-                        genesis_hash(verifier.config().network),
-                        transaction.compute_txid(),
-                    )
-                    .is_err()
-                {
-                    None
-                } else {
-                    Some(txid)
+        let mut candidate_txids = Vec::new();
+        let mut invalid_candidate_keys = Vec::new();
+        if let Some(verifier) = &self.bitcoin_spv {
+            if let Ok(rows) =
+                self.ledger
+                    .store
+                    .bitcoin_spv
+                    .iter_candidates(&read_txn, &bitcoin_genesis, &account)
+            {
+                for row in rows.flatten() {
+                    let (key, candidate) = row;
+                    let transaction = bitcoin::consensus::deserialize::<bitcoin::Transaction>(
+                        &candidate.raw_transaction,
+                    );
+                    let valid = transaction.ok().filter(|transaction| {
+                        transaction.compute_txid().to_byte_array() == key.transaction_id
+                            && fastcoin_bitcoin_spv::verify_claim_outputs(
+                                transaction,
+                                &account,
+                                genesis_hash(verifier.config().network),
+                                transaction.compute_txid(),
+                            )
+                            .is_ok()
+                    });
+                    if let Some(transaction) = valid {
+                        candidate_txids.push(transaction.compute_txid().to_byte_array());
+                    } else {
+                        invalid_candidate_keys.push(key);
+                    }
                 }
-            })
-            .collect();
+            }
+        }
+        if !invalid_candidate_keys.is_empty() {
+            let mut write_txn = self.ledger.store.begin_write();
+            for key in invalid_candidate_keys {
+                if let Err(error) = self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .delete_candidate(&mut write_txn, key)
+                {
+                    tracing::warn!(%error, "Failed to discard invalid Bitcoin account candidate");
+                }
+            }
+            write_txn.commit();
+        }
         let mut proofs = Vec::new();
         if let Some(verifier) = &self.bitcoin_spv {
             let mut proof_txids = candidate_txids.iter().copied().collect::<BTreeSet<_>>();
@@ -5022,6 +5037,76 @@ mod bitcoin_gossip_validation_tests {
 mod bitcoin_account_inventory_flow_tests {
     use super::*;
     use rsnano_store_lmdb::BitcoinOutpointKey;
+
+    #[test]
+    fn zero_value_account_candidates_are_discarded_from_the_inventory_cache() {
+        let account = [0x44; 32];
+        let bitcoin_genesis = genesis_hash(BitcoinNetwork::Regtest).to_byte_array();
+        let ledger = Arc::new(Ledger::new_null());
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+        let mut burn_script = vec![0x00, 0x20];
+        burn_script.extend_from_slice(&account);
+        let transaction = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(burn_script),
+            }],
+        };
+        let txid = transaction.compute_txid().to_byte_array();
+        let key = BitcoinCandidateKey {
+            bitcoin_genesis_hash: bitcoin_genesis,
+            account,
+            transaction_id: txid,
+        };
+        let mut write = ledger.store.begin_write();
+        ledger
+            .store
+            .bitcoin_spv
+            .put_candidate(
+                &mut write,
+                key,
+                &BitcoinCandidate {
+                    raw_transaction: serialize(&transaction),
+                    account_announcement: Vec::new(),
+                },
+            )
+            .unwrap();
+        write.commit();
+
+        let processor = processor(
+            ledger.clone(),
+            verifier,
+            Arc::new(Mutex::new(MessageSender::new_null())),
+        );
+        assert!(
+            processor
+                .local_bitcoin_inventory(bitcoin_genesis, account)
+                .0
+                .is_empty()
+        );
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger.store.bitcoin_spv.get_candidate(&read, key).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn inventory_reconciliation_is_directional_by_count_and_digest() {
