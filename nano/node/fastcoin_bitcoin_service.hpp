@@ -30,6 +30,8 @@ namespace store
 }
 namespace fastcoin
 {
+	enum class bitcoin_evidence_result;
+
 	/** Return the configured Bitcoin chain ID in outpoint-key byte order. */
 	nano::bitcoin::hash_bytes bitcoin_genesis (std::string const & network);
 
