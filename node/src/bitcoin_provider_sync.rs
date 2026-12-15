@@ -42,6 +42,17 @@ fn publish_sync_status(synchronized: &AtomicBool, cancellation: &CancellationTok
     }
 }
 
+fn provider_tip_matches_active_chain(
+    verifier: &BitcoinSpvVerifier,
+    height: u32,
+    raw_header: &[u8],
+) -> bool {
+    verifier
+        .header_hash_bytes(raw_header)
+        .ok()
+        .is_some_and(|remote_hash| verifier.active_hash_bytes(height) == Some(remote_hash))
+}
+
 /// Optional, in-process Electrum-compatible header source. All returned
 /// headers are validated by the same local verifier used for P2P headers.
 pub(crate) struct BitcoinProviderSync {
@@ -135,47 +146,17 @@ impl BitcoinProviderSync {
                 } else {
                     None
                 };
-
-                match provider.best_height(network).await {
-                    Ok(best_height) => {
-                        let (next_height, fork_discovery_succeeded) = match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
-                            Ok(height) => (height, true),
-                            Err(error) => {
-                                tracing::warn!(%error, "Bitcoin SPV provider fork discovery failed");
-                                (best_height.saturating_add(1), false)
-                            }
-                        };
-                        let mut sync_succeeded = fork_discovery_succeeded;
-                        if next_height <= best_height && !cancellation.is_cancelled() {
-                            synchronized.store(false, Ordering::Relaxed);
-                            if let Err(error) = sync_provider_batches(
-                                network,
-                                header_providers.clone(),
-                                verifier.clone(),
-                                ledger.clone(),
-                                header_update_lock.clone(),
-                                cancellation.clone(),
-                                MAX_PROVIDER_HEADER_BATCH,
-                                next_height,
-                                best_height,
-                            )
-                            .await
-                            {
-                                tracing::warn!(%error, "Bitcoin SPV provider header sync failed");
-                                sync_succeeded = false;
-                            }
-                        }
-                        publish_sync_status(
-                            &synchronized,
-                            &cancellation,
-                            sync_succeeded && verifier.tip_height() >= best_height,
-                        );
-                    }
-                    Err(error) => {
-                        publish_sync_status(&synchronized, &cancellation, false);
-                        tracing::warn!(%error, "Bitcoin SPV provider height lookup failed");
-                    }
-                }
+                sync_provider_pass(
+                    network,
+                    provider.clone(),
+                    header_providers.clone(),
+                    verifier.clone(),
+                    ledger.clone(),
+                    header_update_lock.clone(),
+                    cancellation.clone(),
+                    synchronized.clone(),
+                )
+                .await;
 
                 // Discover concurrently with the header pass. The shared
                 // provider pool makes validated peers available to batches
@@ -184,7 +165,10 @@ impl BitcoinProviderSync {
                 if let Some(discovery_task) = discovery_task {
                     match discovery_task.await {
                         Ok(Some(Ok(count))) if count > 0 => {
-                            tracing::info!(discovered = count, "Electrum provider discovery completed")
+                            tracing::info!(
+                                discovered = count,
+                                "Electrum provider discovery completed"
+                            )
                         }
                         Ok(Some(Ok(_))) => {
                             tracing::debug!("Electrum provider discovery found no new peers")
@@ -555,16 +539,18 @@ async fn find_provider_fork(
     provider: &dyn BitcoinEvidenceProvider,
     verifier: &BitcoinSpvVerifier,
     best_height: u32,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<(u32, Option<[u8; 32]>)> {
     let local_tip = verifier.tip_height();
     let mut probe = local_tip.min(best_height);
     let mut distance = 1u32;
     loop {
         let remote = provider.fetch_header(network, probe).await?;
-        if verifier.header_hash_bytes(&remote)?
-            == verifier.active_hash_bytes(probe).unwrap_or_default()
-        {
-            return Ok(probe.saturating_add(1));
+        let remote_hash = verifier.header_hash_bytes(&remote)?;
+        if Some(remote_hash) == verifier.active_hash_bytes(probe) {
+            return Ok((
+                probe.saturating_add(1),
+                (probe == best_height).then_some(remote_hash),
+            ));
         }
         if probe == 0 {
             anyhow::bail!("provider chain does not share the configured Bitcoin genesis");
@@ -572,6 +558,74 @@ async fn find_provider_fork(
         probe = probe.saturating_sub(distance);
         distance = distance.saturating_mul(2);
     }
+}
+
+async fn sync_provider_pass(
+    network: BitcoinNetwork,
+    provider: Arc<FailoverBitcoinProvider>,
+    header_providers: Arc<Vec<Arc<FailoverBitcoinProvider>>>,
+    verifier: Arc<BitcoinSpvVerifier>,
+    ledger: Arc<Ledger>,
+    header_update_lock: Arc<Mutex<()>>,
+    cancellation: CancellationToken,
+    synchronized: Arc<AtomicBool>,
+) {
+    let best_height = match provider.best_height(network).await {
+        Ok(height) => height,
+        Err(error) => {
+            publish_sync_status(&synchronized, &cancellation, false);
+            tracing::warn!(%error, "Bitcoin SPV provider height lookup failed");
+            return;
+        }
+    };
+
+    let (next_height, fork_tip_hash) =
+        match find_provider_fork(network, provider.as_ref(), &verifier, best_height).await {
+            Ok(result) => result,
+            Err(error) => {
+                publish_sync_status(&synchronized, &cancellation, false);
+                tracing::warn!(%error, "Bitcoin SPV provider fork discovery failed");
+                return;
+            }
+        };
+
+    if next_height <= best_height && !cancellation.is_cancelled() {
+        synchronized.store(false, Ordering::Relaxed);
+        if let Err(error) = sync_provider_batches(
+            network,
+            header_providers,
+            verifier.clone(),
+            ledger,
+            header_update_lock,
+            cancellation.clone(),
+            MAX_PROVIDER_HEADER_BATCH,
+            next_height,
+            best_height,
+        )
+        .await
+        {
+            tracing::warn!(%error, "Bitcoin SPV provider header sync failed");
+            publish_sync_status(&synchronized, &cancellation, false);
+            return;
+        }
+    }
+
+    let provider_tip_is_active = if cancellation.is_cancelled() {
+        false
+    } else if let Some(remote_hash) = fork_tip_hash {
+        verifier.active_hash_bytes(best_height) == Some(remote_hash)
+    } else {
+        match provider.fetch_header(network, best_height).await {
+            Ok(remote_tip) => {
+                provider_tip_matches_active_chain(&verifier, best_height, &remote_tip)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Bitcoin SPV provider tip check failed");
+                false
+            }
+        }
+    };
+    publish_sync_status(&synchronized, &cancellation, provider_tip_is_active);
 }
 
 async fn sync_provider_batches(
@@ -1096,6 +1150,13 @@ mod tests {
 
     #[async_trait]
     impl BitcoinEvidenceProvider for FakeHeaderProvider {
+        async fn best_height(
+            &self,
+            _network: BitcoinNetwork,
+        ) -> Result<u32, fastcoin_bitcoin_spv::BitcoinProviderError> {
+            Ok(self.headers.len() as u32)
+        }
+
         async fn fetch_evidence(
             &self,
             _network: BitcoinNetwork,
@@ -1177,6 +1238,30 @@ mod tests {
             }
             result
         }
+
+        async fn fetch_header(
+            &self,
+            network: BitcoinNetwork,
+            height: u32,
+        ) -> Result<[u8; 80], fastcoin_bitcoin_spv::BitcoinProviderError> {
+            if height == 0 {
+                return Ok(serialize(
+                    &bitcoin::blockdata::constants::genesis_block(
+                        &bitcoin::consensus::Params::new(bitcoin::Network::Regtest),
+                    )
+                    .header,
+                )
+                .try_into()
+                .unwrap());
+            }
+            let mut headers = self.fetch_headers(network, height, 1).await?;
+            if headers.len() != 1 {
+                return Err(fastcoin_bitcoin_spv::BitcoinProviderError::Malformed(
+                    "fake provider returned the wrong number of headers".to_owned(),
+                ));
+            }
+            Ok(headers.remove(0))
+        }
     }
 
     fn mine_regtest_child(expect_valid_pow: bool) -> bitcoin::block::Header {
@@ -1235,6 +1320,163 @@ mod tests {
         .unwrap();
 
         assert!(sync.is_none());
+    }
+
+    #[test]
+    fn provider_readiness_requires_the_advertised_tip_to_be_active() {
+        let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
+        let local_tip = mine_regtest_child(true);
+        verifier
+            .accept_typed_header(&local_tip, 2_000_000_000)
+            .unwrap();
+        assert!(provider_tip_matches_active_chain(
+            &verifier,
+            1,
+            &serialize(&local_tip)
+        ));
+
+        let competing_tip =
+            mine_regtest_header(verifier.genesis_hash(), local_tip.time.saturating_add(600));
+        assert_ne!(local_tip.block_hash(), competing_tip.block_hash());
+        assert!(!provider_tip_matches_active_chain(
+            &verifier,
+            1,
+            &serialize(&competing_tip)
+        ));
+    }
+
+    #[test]
+    fn provider_readiness_tracks_completed_passes_and_cancellation() {
+        let synchronized = AtomicBool::new(false);
+        let cancellation = CancellationToken::new();
+
+        publish_sync_status(&synchronized, &cancellation, true);
+        assert!(synchronized.load(Ordering::Relaxed));
+        publish_sync_status(&synchronized, &cancellation, false);
+        assert!(!synchronized.load(Ordering::Relaxed));
+
+        publish_sync_status(&synchronized, &cancellation, true);
+        assert!(synchronized.load(Ordering::Relaxed));
+        cancellation.cancel();
+        publish_sync_status(&synchronized, &cancellation, true);
+        assert!(!synchronized.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn provider_sync_pass_preserves_readiness_while_a_healthy_tip_probe_is_in_flight() {
+        let local_tip = mine_regtest_child(true);
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        verifier
+            .accept_typed_header(&local_tip, 2_000_000_000)
+            .unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let mut fake = FakeHeaderProvider::new(vec![serialize(&local_tip).try_into().unwrap()]);
+        fake.stall_at = Some(1);
+        fake.stall_started = Some(started.clone());
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake)]));
+        let synchronized = Arc::new(AtomicBool::new(true));
+        let cancellation = CancellationToken::new();
+        let pass = tokio::spawn(sync_provider_pass(
+            BitcoinNetwork::Regtest,
+            provider.clone(),
+            Arc::new(vec![provider]),
+            verifier,
+            Arc::new(Ledger::new_null()),
+            Arc::new(Mutex::new(())),
+            cancellation,
+            synchronized.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider header probe should reach the controlled stall");
+        assert!(synchronized.load(Ordering::Relaxed));
+        pass.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_sync_pass_publishes_readiness_after_successful_catch_up() {
+        let remote_tip = mine_regtest_child(true);
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        let mut fake = FakeHeaderProvider::new(vec![serialize(&remote_tip).try_into().unwrap()]);
+        let completion_order = Arc::new(Mutex::new(Vec::new()));
+        fake.completion_order = Some(completion_order.clone());
+        let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake)]));
+        let ledger = Arc::new(Ledger::new_null());
+        let synchronized = Arc::new(AtomicBool::new(false));
+
+        sync_provider_pass(
+            BitcoinNetwork::Regtest,
+            provider.clone(),
+            Arc::new(vec![provider]),
+            verifier.clone(),
+            ledger.clone(),
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+            synchronized.clone(),
+        )
+        .await;
+
+        assert_eq!(verifier.tip_height(), 1);
+        assert_eq!(
+            verifier.tip_hash_bytes(),
+            remote_tip.block_hash().to_byte_array()
+        );
+        assert!(synchronized.load(Ordering::Relaxed));
+        assert_eq!(completion_order.lock().unwrap().as_slice(), &[1, 1]);
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger
+                .store
+                .bitcoin_spv
+                .get_active_tip(&read)
+                .unwrap()
+                .unwrap()
+                .height,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_sync_pass_marks_failed_or_competing_tip_as_not_ready() {
+        let local_tip = mine_regtest_child(true);
+        let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
+        verifier
+            .accept_typed_header(&local_tip, 2_000_000_000)
+            .unwrap();
+        let mut competing_tip =
+            mine_regtest_header(verifier.genesis_hash(), local_tip.time.saturating_add(600));
+        while competing_tip.block_hash() == local_tip.block_hash() {
+            competing_tip.nonce = competing_tip.nonce.wrapping_add(1);
+        }
+
+        for (headers, fail_at) in [
+            (vec![serialize(&local_tip).try_into().unwrap()], Some(1)),
+            (vec![serialize(&competing_tip).try_into().unwrap()], None),
+        ] {
+            let mut fake = FakeHeaderProvider::new(headers);
+            fake.fail_at = fail_at;
+            let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake)]));
+            let synchronized = Arc::new(AtomicBool::new(true));
+            sync_provider_pass(
+                BitcoinNetwork::Regtest,
+                provider.clone(),
+                Arc::new(vec![provider]),
+                verifier.clone(),
+                Arc::new(Ledger::new_null()),
+                Arc::new(Mutex::new(())),
+                CancellationToken::new(),
+                synchronized.clone(),
+            )
+            .await;
+            assert!(!synchronized.load(Ordering::Relaxed));
+        }
+        assert_eq!(verifier.header_height(competing_tip.block_hash()), Some(1));
+        assert_eq!(verifier.active_hash(1), Some(local_tip.block_hash()));
     }
 
     #[test]

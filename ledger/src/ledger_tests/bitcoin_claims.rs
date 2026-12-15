@@ -78,6 +78,37 @@ fn claim_fixture_for_amount(
     key: &PrivateKey,
     satoshis: u64,
 ) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv::VerifiedClaim) {
+    let (verifier, claim, _) = claim_fixture_with_outputs_and_evidence(key, &[satoshis]);
+    (verifier, claim)
+}
+
+fn claim_fixture_for_outputs(
+    key: &PrivateKey,
+    satoshis: &[u64],
+) -> (BitcoinSpvVerifier, fastcoin_bitcoin_spv::VerifiedClaim) {
+    let (verifier, claim, _) = claim_fixture_with_outputs_and_evidence(key, satoshis);
+    (verifier, claim)
+}
+
+fn claim_fixture_with_evidence(
+    key: &PrivateKey,
+    satoshis: u64,
+) -> (
+    BitcoinSpvVerifier,
+    fastcoin_bitcoin_spv::VerifiedClaim,
+    BitcoinEvidence,
+) {
+    claim_fixture_with_outputs_and_evidence(key, &[satoshis])
+}
+
+fn claim_fixture_with_outputs_and_evidence(
+    key: &PrivateKey,
+    satoshis: &[u64],
+) -> (
+    BitcoinSpvVerifier,
+    fastcoin_bitcoin_spv::VerifiedClaim,
+    BitcoinEvidence,
+) {
     let verifier = BitcoinSpvVerifier::new(BitcoinSpvConfig {
         network: BitcoinNetwork::Regtest,
         minimum_confirmations: 1,
@@ -98,11 +129,15 @@ fn claim_fixture_for_amount(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: BitcoinAmount::from_sat(satoshis),
-            script_pubkey: ScriptBuf::from_bytes(script),
-        }],
+        output: satoshis
+            .iter()
+            .map(|amount| TxOut {
+                value: BitcoinAmount::from_sat(*amount),
+                script_pubkey: ScriptBuf::from_bytes(script.clone()),
+            })
+            .collect(),
     };
+    let total_satoshis: u64 = satoshis.iter().sum();
     let txid = tx.compute_txid();
     let mut header = block::Header {
         version: block::Version::from_consensus(1),
@@ -138,10 +173,10 @@ fn claim_fixture_for_amount(
             &evidence,
             key.public_key().as_bytes(),
             txid,
-            u128::from(satoshis) * SATOSHI_RAW,
+            u128::from(total_satoshis) * SATOSHI_RAW,
         )
         .unwrap();
-    (verifier, claim)
+    (verifier, claim, evidence)
 }
 
 fn claim_block(
@@ -149,14 +184,47 @@ fn claim_block(
     claim: &fastcoin_bitcoin_spv::VerifiedClaim,
     representative: u8,
 ) -> Block {
+    claim_block_for_amount(key, claim, SATOSHIS, representative)
+}
+
+fn claim_block_for_amount(
+    key: &PrivateKey,
+    claim: &fastcoin_bitcoin_spv::VerifiedClaim,
+    satoshis: u64,
+    representative: u8,
+) -> Block {
     TestBlockBuilder::state()
         .key(key)
         .previous(BlockHash::ZERO)
         .representative(u64::from(representative))
-        .balance(Amount::raw(u128::from(SATOSHIS) * SATOSHI_RAW))
+        .balance(Amount::raw(u128::from(satoshis) * SATOSHI_RAW))
         .link(Link::from_bytes(claim.link_bytes()))
         .is_receive()
         .build()
+}
+
+fn mine_regtest_header(
+    verifier: &BitcoinSpvVerifier,
+    previous: bitcoin::BlockHash,
+    time: u32,
+) -> block::Header {
+    let mut header = block::Header {
+        version: block::Version::from_consensus(1),
+        prev_blockhash: previous,
+        merkle_root: TxMerkleNode::all_zeros(),
+        time,
+        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        nonce: 0,
+    };
+    loop {
+        match verifier.accept_typed_header(&header, NOW) {
+            Ok(_) => return header,
+            Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                header.nonce += 1;
+            }
+            Err(error) => panic!("unexpected regtest header error: {error}"),
+        }
+    }
 }
 
 fn subsequent_claim_block(
@@ -237,6 +305,61 @@ fn confirmed_bitcoin_claim_does_not_treat_its_txid_as_a_ledger_dependency() {
     assert_eq!(cemented.len(), 1);
     assert_eq!(cemented[0].hash(), block.hash());
     assert_eq!(ledger.confirmed_count(), 1);
+}
+
+#[test]
+fn cemented_claim_remains_ledger_truth_after_bitcoin_reorg_excludes_its_proof() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+    let key = PrivateKey::from(8112);
+    let (verifier, claim, evidence) = claim_fixture_with_evidence(&key, SATOSHIS);
+    let block = claim_block(&key, &claim, 1);
+    let claims = HashMap::from([(block.hash(), claim.clone())]);
+    assert!(
+        ledger
+            .process_batch_with_claims([(&block, BlockSource::Local)], &claims)
+            .unwrap()[0]
+            .status
+            .is_ok()
+    );
+    assert_eq!(ledger.confirm(block.hash()).len(), 1);
+
+    let genesis = verifier.genesis_hash();
+    let competing_first = mine_regtest_header(&verifier, genesis, 1_296_688_604);
+    mine_regtest_header(&verifier, competing_first.block_hash(), 1_296_689_204);
+    assert_eq!(verifier.tip_height(), 2);
+    assert_ne!(
+        verifier.active_hash(1),
+        Some(evidence.merkle_proof.block_hash)
+    );
+    assert!(
+        verifier
+            .verify_claim_for_block(
+                &evidence,
+                key.public_key().as_bytes(),
+                claim.link(),
+                claim.balance_increase(),
+            )
+            .is_err()
+    );
+
+    assert!(ledger.any().block_exists(&block.hash()));
+    assert!(ledger.confirmed().block_exists(&block.hash()));
+    assert!(ledger.roll_back(&block.hash()).is_err());
+    assert_eq!(ledger.confirmed_count(), 1);
+    assert!(ledger.confirmed().block_exists(&block.hash()));
+    let txn = ledger.store.begin_read();
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_for_outpoint(&txn, outpoint_key(&verifier, &claim))
+            .unwrap(),
+        Some(*block.hash().as_bytes())
+    );
+    assert_eq!(
+        ledger.bitcoin_available_supply(&txn).unwrap(),
+        Amount::raw(u128::from(SATOSHIS) * SATOSHI_RAW)
+    );
 }
 
 #[test]
@@ -327,6 +450,61 @@ fn claim_to_existing_account_increases_balance_and_claimed_supply() {
             .unwrap(),
         Some(*second.hash().as_bytes())
     );
+}
+
+#[test]
+fn available_supply_counts_claim_outputs_once_and_tracks_burns_and_rollbacks() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+    let owner = PrivateKey::from(8110);
+    let recipient = PrivateKey::from(8111);
+    let outputs = [SATOSHIS, 500];
+    let total_satoshis: u64 = outputs.iter().sum();
+    let (_verifier, claim) = claim_fixture_for_outputs(&owner, &outputs);
+    let claim_block = claim_block_for_amount(&owner, &claim, total_satoshis, 1);
+    let claims = HashMap::from([(claim_block.hash(), claim)]);
+    assert!(
+        ledger
+            .process_batch_with_claims([(&claim_block, BlockSource::Local)], &claims)
+            .unwrap()[0]
+            .status
+            .is_ok()
+    );
+
+    let supply = || {
+        let txn = ledger.store.begin_read();
+        ledger.bitcoin_available_supply(&txn).unwrap()
+    };
+    let issued = Amount::raw(u128::from(total_satoshis) * SATOSHI_RAW);
+    assert_eq!(supply(), issued);
+
+    let regular_send = TestBlockBuilder::state()
+        .key(&owner)
+        .previous(claim_block.hash())
+        .representative(1)
+        .balance(issued - Amount::raw(7 * SATOSHI_RAW))
+        .link(recipient.account())
+        .is_send()
+        .build();
+    assert!(ledger.process_one(&regular_send).is_ok());
+    assert_eq!(supply(), issued);
+
+    let burn_send = TestBlockBuilder::state()
+        .key(&owner)
+        .previous(regular_send.hash())
+        .representative(1)
+        .balance(issued - Amount::raw(18 * SATOSHI_RAW))
+        .link(ledger.constants.burn_account)
+        .is_send()
+        .build();
+    assert!(ledger.process_one(&burn_send).is_ok());
+    assert_eq!(supply(), issued - Amount::raw(11 * SATOSHI_RAW));
+
+    ledger.roll_back(&burn_send.hash()).unwrap();
+    assert_eq!(supply(), issued);
+    ledger.roll_back(&regular_send.hash()).unwrap();
+    assert_eq!(supply(), issued);
+    ledger.roll_back(&claim_block.hash()).unwrap();
+    assert_eq!(supply(), Amount::ZERO);
 }
 
 #[test]

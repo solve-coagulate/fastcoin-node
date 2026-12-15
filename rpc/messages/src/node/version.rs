@@ -21,3 +21,29 @@ pub struct VersionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitcoin_header_height: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deserializes_version_responses_without_bitcoin_fields() {
+        let response: VersionResponse = serde_json::from_value(json!({
+            "rpc_version": 1,
+            "store_version": 1,
+            "protocol_version": 1,
+            "node_vendor": "rsfast",
+            "store_vendor": "lmdb",
+            "network": "nano_dev",
+            "network_identifier": BlockHash::ZERO,
+            "build_info": "test"
+        }))
+        .unwrap();
+
+        assert_eq!(response.bitcoin_network, None);
+        assert_eq!(response.maturity_confirmations, None);
+        assert_eq!(response.bitcoin_spv_source_ready, None);
+        assert_eq!(response.bitcoin_header_height, None);
+    }
+}

@@ -4177,6 +4177,333 @@ mod bitcoin_gossip_validation_tests {
     }
 }
 
+#[cfg(test)]
+mod bitcoin_account_inventory_flow_tests {
+    use super::*;
+    use bitcoin::{
+        Amount as BitcoinAmount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness, absolute,
+        consensus::serialize, transaction,
+    };
+    use fastcoin_bitcoin_spv::{BitcoinNetwork, BitcoinSpvConfig};
+    use rsnano_network::ChannelMode;
+    use rsnano_store_lmdb::{BitcoinCandidate, BitcoinCandidateKey};
+    use rsnano_types::{PrivateKey, PublicKey, StateBlockArgs, WorkNonce};
+
+    fn processor(
+        ledger: Arc<Ledger>,
+        verifier: Arc<BitcoinSpvVerifier>,
+        sender: Arc<Mutex<MessageSender>>,
+    ) -> Arc<NetworkMessageProcessor> {
+        Arc::new(NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(Network::new_null()).into(),
+            NetworkFilter::default().into(),
+            BlockProcessorQueue::new_null().into(),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::none(),
+            ledger,
+            Some(verifier),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            sender,
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        ))
+    }
+
+    fn next_gossip_ack(
+        sent: &rsnano_output_tracker::OutputTrackerMt<crate::transport::message_sender::SendEvent>,
+        channel_id: ChannelId,
+        kind: BitcoinGossipKind,
+    ) -> AscPullAck {
+        sent.output()
+            .into_iter()
+            .filter(|event| event.channel_id == channel_id)
+            .find_map(|event| match event.message {
+                Message::AscPullAck(ack) => match &ack.pull_type {
+                    AscPullAckType::BitcoinGossip(payload)
+                        if payload.evidence_records.iter().any(|record| {
+                            BitcoinGossipChunk::decode(record).is_ok_and(|chunk| chunk.kind == kind)
+                        }) =>
+                    {
+                        Some(ack)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("expected Bitcoin account inventory gossip record")
+    }
+
+    #[test]
+    fn unopened_account_inventory_request_retrieves_signed_candidate() {
+        let key = PrivateKey::from(9331);
+        let account = key.account();
+        let account_bytes = *account.as_bytes();
+        let genesis = genesis_hash(BitcoinNetwork::Regtest).to_byte_array();
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+
+        let announcement: Block = StateBlockArgs {
+            key: &key,
+            previous: BlockHash::ZERO,
+            representative: PublicKey::ZERO,
+            balance: rsnano_types::Amount::ZERO,
+            link: rsnano_types::Link::ZERO,
+            work: WorkNonce::from(0),
+        }
+        .into();
+        let mut announcement_bytes = Vec::new();
+        announcement.serialize(&mut announcement_bytes).unwrap();
+
+        let mut script = vec![0x00, 0x20];
+        script.extend_from_slice(&account_bytes);
+        let transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::from_sat(1234),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let raw_transaction = serialize(&transaction);
+
+        let source_ledger = Arc::new(Ledger::new_null());
+        let candidate_key = BitcoinCandidateKey {
+            bitcoin_genesis_hash: genesis,
+            account: account_bytes,
+            transaction_id: txid.to_byte_array(),
+        };
+        let mut write = source_ledger.store.begin_write();
+        source_ledger
+            .store
+            .bitcoin_spv
+            .put_candidate(
+                &mut write,
+                candidate_key,
+                &BitcoinCandidate {
+                    raw_transaction: raw_transaction.clone(),
+                    account_announcement: announcement_bytes.clone(),
+                },
+            )
+            .unwrap();
+        write.commit();
+
+        let receiver_ledger = Arc::new(Ledger::new_null());
+        let source_sender = Arc::new(Mutex::new(MessageSender::new_null()));
+        let source_sent = source_sender.lock().unwrap().track();
+        let receiver_sender = Arc::new(Mutex::new(MessageSender::new_null()));
+        let receiver_sent = receiver_sender.lock().unwrap().track();
+        let source = processor(source_ledger, verifier.clone(), source_sender);
+        let receiver = processor(receiver_ledger.clone(), verifier, receiver_sender);
+        let source_channel = Arc::new(Channel::new_test_instance());
+        source_channel.set_mode(ChannelMode::Established);
+        source_channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
+        let receiver_channel = Arc::new(Channel::new_test_instance());
+        receiver_channel.set_mode(ChannelMode::Established);
+        receiver_channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
+
+        source.announce_bitcoin_inventory_to_peer(&source_channel);
+        let summary = next_gossip_ack(
+            &source_sent,
+            source_channel.channel_id(),
+            BitcoinGossipKind::AccountInventory,
+        );
+        assert!(receiver.process_bitcoin_gossip_ack(summary, &receiver_channel));
+
+        let request = next_gossip_ack(
+            &receiver_sent,
+            receiver_channel.channel_id(),
+            BitcoinGossipKind::AccountInventoryRequest,
+        );
+        assert!(source.process_bitcoin_gossip_ack(request, &source_channel));
+
+        let response = next_gossip_ack(
+            &source_sent,
+            source_channel.channel_id(),
+            BitcoinGossipKind::AccountInventoryCandidate,
+        );
+        assert!(receiver.process_bitcoin_gossip_ack(response, &receiver_channel));
+
+        let read = receiver_ledger.store.begin_read();
+        let received = receiver_ledger
+            .store
+            .bitcoin_spv
+            .get_candidate(&read, candidate_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.raw_transaction, raw_transaction);
+        assert_eq!(received.account_announcement, announcement_bytes);
+    }
+}
+
+#[cfg(test)]
+mod mixed_block_and_bitcoin_request_tests {
+    use super::*;
+    use bitcoin::{
+        Amount as BitcoinAmount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness, absolute,
+        consensus::serialize, transaction,
+    };
+    use fastcoin_bitcoin_spv::{
+        BitcoinNetwork, BitcoinSpvConfig, BitcoinTransaction, decode_peer_candidate,
+        encode_candidate, link_bytes_from_txid,
+    };
+    use rsnano_network::ChannelMode;
+    use rsnano_store_lmdb::BitcoinEvidenceKey;
+    use rsnano_types::SavedBlock;
+
+    #[test]
+    fn mixed_random_request_preserves_legacy_blocks_and_adds_evidence_only_for_capable_peers() {
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+        let transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::from_sat(1),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let bitcoin_genesis = genesis_hash(BitcoinNetwork::Regtest).to_byte_array();
+        let evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: fastcoin_bitcoin_spv::MerkleProof {
+                block_height: 1,
+                block_hash: bitcoin::BlockHash::from_byte_array([0x52; 32]),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+        let evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: bitcoin_genesis,
+            transaction_id: txid.to_byte_array(),
+        };
+        let saved_block = SavedBlock::new_test_instance();
+        let fastcoin_hash = saved_block.hash();
+        let bitcoin_link = BlockHash::from_bytes(link_bytes_from_txid(txid));
+        let ledger = Arc::new(Ledger::new_null_builder().block(&saved_block).finish());
+        let mut write = ledger.store.begin_write();
+        ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(
+                &mut write,
+                evidence_key,
+                &encode_candidate(&evidence).unwrap(),
+            )
+            .unwrap();
+        write.commit();
+
+        let serve = |capabilities| {
+            let sender = Arc::new(Mutex::new(MessageSender::new_null()));
+            let sent = sender.lock().unwrap().track();
+            let processor = NetworkMessageProcessor::new(
+                Stats::default().into(),
+                RwLock::new(Network::new_null()).into(),
+                NetworkFilter::default().into(),
+                BlockProcessorQueue::new_null().into(),
+                Mutex::new(WalletRepresentatives::new_null()).into(),
+                RequestAggregator::new_null().into(),
+                VoteProcessorQueue::new_null().into(),
+                Telemetry::new_null().into(),
+                BootstrapResponder::new_null().into(),
+                Bootstrapper::new_null().into(),
+                WorkThresholds::none(),
+                ledger.clone(),
+                Some(verifier.clone()),
+                None,
+                UncheckedBlockReenqueuer::new_null(),
+                Arc::new(Mutex::new(())),
+                sender,
+                #[cfg(feature = "ledger_snapshots")]
+                LedgerSnapshots::new_null().into(),
+            );
+            let channel = Arc::new(Channel::new_test_instance());
+            channel.set_mode(ChannelMode::Established);
+            channel.set_remote_capabilities(capabilities);
+            processor.serve_random_blocks_or_evidence(
+                77,
+                BlocksRandomReqPayload {
+                    hashes: vec![fastcoin_hash, bitcoin_link],
+                },
+                &channel,
+            );
+            sent.output()
+                .into_iter()
+                .find_map(|event| match event.message {
+                    Message::AscPullAck(ack) => Some(ack),
+                    _ => None,
+                })
+                .expect("random-block response should be sent")
+        };
+
+        let legacy = serve(0);
+        assert_eq!(legacy.id, 77);
+        match legacy.pull_type {
+            AscPullAckType::BlocksRandom(payload) => {
+                assert_eq!(payload.blocks().len(), 1);
+                assert_eq!(payload.blocks()[0].hash(), fastcoin_hash);
+            }
+            other => panic!("legacy peer received unexpected response: {other:?}"),
+        }
+
+        let capable = serve(CAPABILITY_BITCOIN_EVIDENCE);
+        assert_eq!(capable.id, 77);
+        match capable.pull_type {
+            AscPullAckType::BlocksRandomEvidence(payload) => {
+                assert_eq!(payload.blocks.len(), 1);
+                assert_eq!(payload.blocks[0].hash(), fastcoin_hash);
+                assert_eq!(payload.evidence_records.len(), 1);
+                let received =
+                    decode_peer_candidate(&payload.evidence_records[0], BitcoinNetwork::Regtest)
+                        .unwrap();
+                assert_eq!(received.transaction.claimed_txid, txid);
+            }
+            other => panic!("capable peer received unexpected response: {other:?}"),
+        }
+    }
+}
+
 impl BitcoinEvidenceRequester for NetworkMessageProcessor {
     fn request_evidence(&self, txid: [u8; 32], account_public_key: [u8; 32]) {
         self.request_automatic_claim_evidence(txid, account_public_key);

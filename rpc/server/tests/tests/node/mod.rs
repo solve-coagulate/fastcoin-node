@@ -15,5 +15,6 @@ mod unchecked_clear;
 mod unchecked_get;
 mod unchecked_keys;
 mod uptime;
+mod version;
 mod work_generate;
 mod work_validate;
