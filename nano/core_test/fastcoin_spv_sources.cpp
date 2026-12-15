@@ -958,7 +958,9 @@ TEST (fastcoin_bitcoin_gossip, inventory_exchanges_new_inclusion_for_same_txid_w
 
 TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider)
 {
-	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	// Network constants retain references to their work thresholds. The peer
+	// shutdown path can still process queued TCP work after this test body ends.
+	static nano::network_params params{ nano::network_type::fastcoin_dev_network };
 	nano::test::system system;
 	auto make_config = [&] {
 		nano::node_config config{ params };
