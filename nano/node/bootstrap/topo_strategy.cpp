@@ -444,6 +444,8 @@ void topo_strategy::gossip_candidate (nano::store::ledger::fastcoin_bitcoin_cand
 	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 	if (!nano::fastcoin::parse_bitcoin_transaction (candidate.raw_transaction, parsed_txid, outputs) || parsed_txid != candidate.txid)
 		return;
+	if (!nano::fastcoin::has_valid_claim_outputs (outputs, candidate.account))
+		return;
 	if (!candidate.account_announcement.empty ())
 	{
 		nano::bitcoin::hash_bytes no_request{};
@@ -459,13 +461,21 @@ void topo_strategy::gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evide
 {
 	if (evidence.bitcoin_genesis != ctx.bitcoin_genesis)
 		return;
+	nano::bitcoin::hash_bytes parsed_txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	if (!nano::fastcoin::parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != evidence.txid)
+		return;
+	auto const paid_accounts = nano::fastcoin::claimable_output_totals (outputs);
+	if (paid_accounts.empty ())
+		return;
 	auto body = encode_evidence_body (evidence);
 	std::vector<nano::account> watched_accounts;
 	{
 		auto transaction = ctx.ledger.store.tx_begin_read ();
 		for (auto const & candidate : ctx.ledger.store.fastcoin_bitcoin_candidate.all (transaction))
 		{
-			if (candidate.bitcoin_genesis == evidence.bitcoin_genesis && candidate.txid == evidence.txid && !candidate.account_announcement.empty ())
+			if (candidate.bitcoin_genesis == evidence.bitcoin_genesis && candidate.txid == evidence.txid
+			&& !candidate.account_announcement.empty () && paid_accounts.contains (candidate.account))
 				watched_accounts.push_back (candidate.account);
 		}
 	}
@@ -847,6 +857,11 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 			auto const candidate = ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, candidate_id.txid);
 			if (!candidate)
 				return true;
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+			if (!nano::fastcoin::parse_bitcoin_transaction (candidate->raw_transaction, parsed_txid, outputs)
+			|| parsed_txid != candidate->txid || !nano::fastcoin::has_valid_claim_outputs (outputs, account))
+				return true;
 			if (requester_open)
 			{
 				auto const raw_body = with_account (account, candidate->raw_transaction);
@@ -983,7 +998,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		nano::bitcoin::hash_bytes parsed_txid{};
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (raw_transaction, parsed_txid, outputs) || parsed_txid != txid
-		|| std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return nano::fastcoin::matches_burn_script (output.script, account); }))
+		|| !nano::fastcoin::has_valid_claim_outputs (outputs, account))
 			return false;
 		{
 			auto transaction = ctx.ledger.store.tx_begin_read ();
@@ -1081,7 +1096,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		nano::bitcoin::hash_bytes parsed_txid{};
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (raw_transaction, parsed_txid, outputs) || parsed_txid != txid
-		|| std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return nano::fastcoin::matches_burn_script (output.script, account); }))
+		|| !nano::fastcoin::has_valid_claim_outputs (outputs, account))
 		{
 			return false;
 		}
@@ -1202,6 +1217,11 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 			for (std::size_t i = 0; i < cached_candidates.size () && i < 16; ++i)
 			{
 				auto candidate = cached_candidates[i];
+				nano::bitcoin::hash_bytes parsed_txid{};
+				std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+				if (!nano::fastcoin::parse_bitcoin_transaction (candidate.raw_transaction, parsed_txid, outputs)
+				|| parsed_txid != candidate.txid || !nano::fastcoin::has_valid_claim_outputs (outputs, candidate.account))
+					continue;
 				{
 					auto write = ctx.ledger.store.tx_begin_write ();
 					if (ctx.ledger.store.account.get (write, candidate.account))
@@ -1345,7 +1365,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		nano::bitcoin::hash_bytes parsed_txid{};
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (raw_bytes, parsed_txid, outputs) || parsed_txid != txid
-		|| std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return output.satoshis > 0 && nano::fastcoin::matches_burn_script (output.script, account); }))
+		|| !nano::fastcoin::has_valid_claim_outputs (outputs, account))
 			return false;
 		auto transaction = ctx.ledger.store.tx_begin_write ();
 		if (ctx.ledger.store.account.get (transaction, account))
@@ -1459,7 +1479,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		nano::bitcoin::hash_bytes parsed_txid{};
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (evidence->raw_transaction, parsed_txid, outputs) || parsed_txid != txid
-		|| std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return output.satoshis > 0 && nano::fastcoin::matches_burn_script (output.script, account); }))
+		|| !nano::fastcoin::has_valid_claim_outputs (outputs, account))
 			return false;
 		bool association_already_present{};
 		{
@@ -1557,17 +1577,19 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 		if (!nano::fastcoin::parse_bitcoin_transaction (body, parsed_txid, outputs) || parsed_txid != txid)
 			return false;
+		auto const eligible_accounts = nano::fastcoin::claimable_output_totals (outputs);
+		if (eligible_accounts.empty ())
+			return false;
 		bool inserted{};
 		{
 			auto transaction = ctx.ledger.store.tx_begin_write ();
 			std::vector<nano::account> relevant_accounts;
-			for (auto const & output : outputs)
+			for (auto const & account_total : eligible_accounts)
 			{
-				auto const account = burn_script_account (output.script);
-				if (!account || !ctx.ledger.store.account.get (transaction, *account)
-				|| std::find (relevant_accounts.begin (), relevant_accounts.end (), *account) != relevant_accounts.end ())
+				auto const & account = account_total.first;
+				if (!ctx.ledger.store.account.get (transaction, account))
 					continue;
-				relevant_accounts.push_back (*account);
+				relevant_accounts.push_back (account);
 			}
 			if (!relevant_accounts.empty () && ctx.ledger.store.fastcoin_bitcoin_peer_replay.try_record (transaction, genesis, txid, nano::seconds_since_epoch (), nano::store::ledger::fastcoin_bitcoin_peer_replay_view::default_suppression_seconds, 10'000, 1))
 			{
@@ -1634,13 +1656,15 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 	if (!nano::fastcoin::parse_bitcoin_transaction (evidence->raw_transaction, parsed_txid, outputs) || parsed_txid != txid)
 		return false;
+	auto const eligible_accounts = nano::fastcoin::claimable_output_totals (outputs);
 	{
 		auto transaction = ctx.ledger.store.tx_begin_read ();
 		bool locally_relevant{};
-		for (auto const & output : outputs)
+		for (auto const & account_total : eligible_accounts)
 		{
-			auto const account = burn_script_account (output.script);
-			if (account && (ctx.ledger.store.account.get (transaction, *account) || (ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, *account, txid) && !ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, *account, txid)->account_announcement.empty ())))
+			auto const & account = account_total.first;
+			auto const candidate = ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
+			if (ctx.ledger.store.account.get (transaction, account) || (candidate && !candidate->account_announcement.empty ()))
 			{
 				locally_relevant = true;
 				break;
@@ -1745,6 +1769,7 @@ void topo_strategy::maintenance (nano::unique_lock<nano::mutex> & lock)
 
 	gaps.evict (); // Drop stale gaps so a permanently-missing dependency can't wedge the spearhead
 	scan.reconcile_heads (); // Grow the repair head count as the spearhead pushes the frontier higher
+	schedule_bitcoin_unclaimable_cleanup ();
 	if (peer_candidate_expiry_interval.elapse (5min) && ctx.ledger.store.get_mode () == nano::store::open_mode::read_write)
 	{
 		auto transaction = ctx.ledger.store.tx_begin_write ();
@@ -1777,6 +1802,43 @@ void topo_strategy::maintenance (nano::unique_lock<nano::mutex> & lock)
 	lock.lock ();
 }
 
+void topo_strategy::schedule_bitcoin_unclaimable_cleanup ()
+{
+	if (ctx.ledger.store.get_mode () != nano::store::open_mode::read_write || bitcoin_unclaimable_cleanup_started.exchange (true))
+		return;
+	try
+	{
+		ctx.node.workers.post ([this] {
+			try
+			{
+				cleanup_unclaimable_bitcoin_data ();
+				ctx.stats.inc (nano::stat::type::bootstrap, nano::stat::detail::cleanup);
+			}
+			catch (std::exception const & error)
+			{
+				bitcoin_unclaimable_cleanup_started.store (false);
+				ctx.logger.warn (nano::log::type::bootstrap, "Could not clean unclaimable Bitcoin records: {}", error.what ());
+			}
+			catch (...)
+			{
+				bitcoin_unclaimable_cleanup_started.store (false);
+				ctx.logger.warn (nano::log::type::bootstrap, "Could not clean unclaimable Bitcoin records");
+			}
+		});
+	}
+	catch (std::exception const & error)
+	{
+		bitcoin_unclaimable_cleanup_started.store (false);
+		ctx.logger.warn (nano::log::type::bootstrap, "Could not schedule Bitcoin record cleanup: {}", error.what ());
+	}
+}
+
+void topo_strategy::cleanup_unclaimable_bitcoin_data ()
+{
+	if (nano::fastcoin::purge_unclaimable_bitcoin_records (ctx.ledger.store))
+		bitcoin_inventory_snapshot_dirty.store (true);
+}
+
 void topo_strategy::sync_bitcoin_account_inventories ()
 {
 	std::lock_guard sync_guard{ bitcoin_inventory_sync_mutex };
@@ -1800,10 +1862,27 @@ void topo_strategy::sync_bitcoin_account_inventories ()
 		auto transaction = ctx.ledger.store.tx_begin_read ();
 		std::map<nano::account, bitcoin_inventory_snapshot_entry> snapshot;
 		std::set<nano::account> inventory_accounts;
+		std::map<nano::bitcoin::hash_bytes, std::map<nano::account, uint64_t>> candidate_claimable_totals;
 		for (auto const & candidate : ctx.ledger.store.fastcoin_bitcoin_candidate.all_ids (transaction))
 		{
 			if (candidate.bitcoin_genesis != ctx.bitcoin_genesis
 			|| (!ctx.ledger.store.account.get (transaction, candidate.account).has_value () && !candidate.has_account_announcement))
+				continue;
+			auto const stored_candidate = ctx.ledger.store.fastcoin_bitcoin_candidate.get (transaction, candidate.bitcoin_genesis, candidate.account, candidate.txid);
+			if (!stored_candidate)
+				continue;
+			auto totals = candidate_claimable_totals.find (candidate.txid);
+			if (totals == candidate_claimable_totals.end ())
+			{
+				nano::bitcoin::hash_bytes parsed_txid{};
+				std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+				std::map<nano::account, uint64_t> parsed_totals;
+				if (nano::fastcoin::parse_bitcoin_transaction (stored_candidate->raw_transaction, parsed_txid, outputs)
+				&& parsed_txid == candidate.txid)
+					parsed_totals = nano::fastcoin::claimable_output_totals (outputs);
+				totals = candidate_claimable_totals.emplace (candidate.txid, std::move (parsed_totals)).first;
+			}
+			if (!totals->second.contains (candidate.account))
 				continue;
 			auto & entry = snapshot[candidate.account];
 			entry.txids.push_back (candidate.txid);
@@ -1816,12 +1895,10 @@ void topo_strategy::sync_bitcoin_account_inventories ()
 			std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 			if (!nano::fastcoin::parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != evidence.txid)
 				return;
-			std::set<nano::account> accounts;
-			for (auto const & output : outputs)
-				if (auto const account = burn_script_account (output.script))
-					accounts.insert (*account);
-			for (auto const & account : accounts)
+			auto const eligible_accounts = nano::fastcoin::claimable_output_totals (outputs);
+			for (auto const & account_total : eligible_accounts)
 			{
+				auto const & account = account_total.first;
 				if (!inventory_accounts.contains (account) && !ctx.ledger.store.account.get (transaction, account).has_value ())
 					continue;
 				auto & entry = snapshot[account];
@@ -2373,8 +2450,8 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidenc
 			}
 			auto const waiting_claims = ctx.unchecked.get (requested_hash);
 			auto const has_matching_claim = std::any_of (waiting_claims.begin (), waiting_claims.end (), [&] (nano::unchecked_info const & info) {
-				return info.block && info.block->type () == nano::block_type::state
-				&& info.block->link_field ().value_or (0).as_block_hash () == requested_hash;
+				auto const account = info.block && info.block->type () == nano::block_type::state ? info.block->account_field () : std::nullopt;
+				return account && info.block->link_field ().value_or (0).as_block_hash () == requested_hash;
 			});
 			if (!has_matching_claim)
 				continue; // The claim was rolled back or otherwise left the unchecked dependency queue.
@@ -2382,31 +2459,17 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidenc
 		}
 	}
 
+	bool pending_persisted{};
 	if (!pending.empty () && ctx.ledger.store.get_mode () == nano::store::open_mode::read_write)
 	{
 		auto transaction = ctx.ledger.store.tx_begin_write ();
-		std::set<std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>> watched_transactions;
-		for (auto const & candidate : ctx.ledger.store.fastcoin_bitcoin_candidate.all (transaction))
-			if (!candidate.account_announcement.empty ())
-				watched_transactions.emplace (candidate.bitcoin_genesis, candidate.txid);
-		// Reclaim records whose claim has disappeared before applying FIFO pressure.
-		for (auto const & stored : ctx.ledger.store.fastcoin_pending_bitcoin_evidence.all (transaction))
-		{
-			nano::block_hash requested_hash{};
-			std::reverse_copy (stored.txid.begin (), stored.txid.end (), requested_hash.bytes.begin ());
-			auto const waiting_claims = ctx.unchecked.get (requested_hash);
-			auto const has_matching_claim = std::any_of (waiting_claims.begin (), waiting_claims.end (), [&] (nano::unchecked_info const & info) {
-				return info.block && info.block->type () == nano::block_type::state
-				&& info.block->link_field ().value_or (0).as_block_hash () == requested_hash;
-			});
-			auto const has_discovery_watch = watched_transactions.contains ({ stored.bitcoin_genesis, stored.txid });
-			if (!has_matching_claim && !has_discovery_watch)
-				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, stored.bitcoin_genesis, stored.txid, stored.inclusion_block_hash);
-		}
+		auto & pending_store = ctx.ledger.store.fastcoin_pending_bitcoin_evidence;
+		// Keep the reply path bounded: association and full tx parsing belong to
+		// promotion. If the bounded table fills, put_if_capacity evicts FIFO.
 		for (auto const & evidence : pending)
 		{
 			std::optional<nano::store::ledger::fastcoin_bitcoin_evidence> evicted;
-			if (ctx.ledger.store.fastcoin_pending_bitcoin_evidence.put_if_capacity (transaction, evidence, max_pending_peer_evidence, &evicted)
+			if (pending_store.put_if_capacity (transaction, evidence, max_pending_peer_evidence, &evicted)
 			&& evicted)
 			{
 				nano::block_hash evicted_link{};
@@ -2421,7 +2484,12 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidenc
 					peer_evidence_requests.push_back (evicted_link);
 			}
 		}
+		pending_persisted = true;
+	}
+	if (pending_persisted)
+	{
 		ctx.stats.add (nano::stat::type::bootstrap, nano::stat::detail::blocks, nano::stat::dir::in, pending.size ());
+		ctx.stats.add (nano::stat::type::bootstrap, nano::stat::detail::bitcoin_evidence, nano::stat::dir::in, pending.size ());
 	}
 	if (!peer_evidence_requests.empty ())
 		ctx.condition.notify_all ();
@@ -2541,10 +2609,10 @@ void topo_strategy::promote_pending_bitcoin_evidence ()
 	std::vector<nano::store::ledger::fastcoin_bitcoin_evidence> relay;
 	{
 		auto transaction = ctx.ledger.store.tx_begin_write ();
-		std::set<std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>> watched_transactions;
+		std::map<std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>, std::set<nano::account>> watched_transactions;
 		for (auto const & candidate : ctx.ledger.store.fastcoin_bitcoin_candidate.all (transaction))
 			if (!candidate.account_announcement.empty ())
-				watched_transactions.emplace (candidate.bitcoin_genesis, candidate.txid);
+				watched_transactions[{ candidate.bitcoin_genesis, candidate.txid }].insert (candidate.account);
 		for (auto evidence : ctx.ledger.store.fastcoin_pending_bitcoin_evidence.all (transaction))
 		{
 			auto const now = nano::seconds_since_epoch ();
@@ -2555,13 +2623,35 @@ void topo_strategy::promote_pending_bitcoin_evidence ()
 			}
 			nano::block_hash link{};
 			std::reverse_copy (evidence.txid.begin (), evidence.txid.end (), link.bytes.begin ());
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+			if (!nano::fastcoin::parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != evidence.txid)
+			{
+				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
+				continue;
+			}
+			auto const eligible_accounts = nano::fastcoin::claimable_output_totals (outputs);
+			if (eligible_accounts.empty ())
+			{
+				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del_inclusion (transaction, evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
+				continue;
+			}
 			auto const waiting = ctx.unchecked.get (link);
 			auto const has_claim = std::any_of (waiting.begin (), waiting.end (), [&] (nano::unchecked_info const & info) {
-				return info.block && info.block->type () == nano::block_type::state
-				&& info.block->link_field ().value_or (0).as_block_hash () == link;
+				auto const account = info.block && info.block->type () == nano::block_type::state ? info.block->account_field () : std::nullopt;
+				return account && info.block->link_field ().value_or (0).as_block_hash () == link && eligible_accounts.contains (*account);
 			});
-			auto const has_discovery_watch = watched_transactions.contains ({ evidence.bitcoin_genesis, evidence.txid });
-			if (!has_claim && !has_discovery_watch && evidence.received_at == 0)
+			auto const watch = watched_transactions.find ({ evidence.bitcoin_genesis, evidence.txid });
+			auto const has_discovery_watch = watch != watched_transactions.end ()
+			&& std::any_of (watch->second.begin (), watch->second.end (), [&eligible_accounts] (auto const & account) { return eligible_accounts.contains (account); });
+			bool has_signed_account{};
+			for (auto const & account_total : eligible_accounts)
+				if (ctx.ledger.store.account.get (transaction, account_total.first))
+				{
+					has_signed_account = true;
+					break;
+				}
+			if (!has_claim && !has_discovery_watch && !has_signed_account)
 			{
 				ctx.ledger.store.fastcoin_pending_bitcoin_evidence.del (transaction, evidence.bitcoin_genesis, evidence.txid);
 				continue;

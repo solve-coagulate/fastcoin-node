@@ -775,6 +775,18 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 				}
 				existing_candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, txid);
 			}
+			if (existing_candidate)
+			{
+				nano::bitcoin::hash_bytes candidate_txid{};
+				std::vector<nano::fastcoin::bitcoin_transaction_output> candidate_outputs;
+				if (!nano::fastcoin::parse_bitcoin_transaction (existing_candidate->raw_transaction, candidate_txid, candidate_outputs)
+				|| candidate_txid != txid || !nano::fastcoin::has_valid_claim_outputs (candidate_outputs, account))
+				{
+					auto transaction = store.tx_begin_write ();
+					store.fastcoin_bitcoin_candidate.del (transaction, genesis, account, txid);
+					existing_candidate.reset ();
+				}
+			}
 			if (evidence_exists)
 			{
 				if (existing_candidate)
@@ -879,7 +891,7 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 						if (broadcast)
 							broadcast (genesis, txid, *raw);
 					}
-					if (std::none_of (outputs.begin (), outputs.end (), [&account] (auto const & output) { return nano::fastcoin::matches_burn_script (output.script, account); }))
+					if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
 						continue;
 					nano::store::ledger::fastcoin_bitcoin_candidate candidate;
 					candidate.bitcoin_genesis = genesis;
@@ -942,18 +954,22 @@ void nano::fastcoin::bitcoin_service::scan_signed_account_candidates ()
 				{
 					if (candidate.bitcoin_genesis != genesis || candidate.account != account)
 						continue;
+					nano::bitcoin::hash_bytes parsed_txid{};
+					std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+					if (!nano::fastcoin::parse_bitcoin_transaction (candidate.raw_transaction, parsed_txid, outputs)
+					|| parsed_txid != candidate.txid || !nano::fastcoin::has_valid_claim_outputs (outputs, account))
+					{
+						stale.push_back (candidate.txid);
+						continue;
+					}
 					nano::link link;
 					std::reverse_copy (candidate.txid.begin (), candidate.txid.end (), link.bytes.begin ());
 					if (history_txids.contains (link))
 						continue;
-					nano::bitcoin::hash_bytes parsed_txid{};
-					std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
-					if (!nano::fastcoin::parse_bitcoin_transaction (candidate.raw_transaction, parsed_txid, outputs) || parsed_txid != candidate.txid)
-						continue;
 					std::array<bool, 2> candidate_scripts{};
 					for (auto const & output : outputs)
 					{
-						if (!nano::fastcoin::matches_burn_script (output.script, account))
+						if (output.satoshis == 0 || !nano::fastcoin::matches_burn_script (output.script, account))
 							continue;
 						if (output.script[0] == 0x00)
 							candidate_scripts[0] = true;
@@ -1100,6 +1116,16 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 		auto transaction = store.tx_begin_read ();
 		for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, result.bitcoin_genesis, result.txid))
 		{
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<bitcoin_transaction_output> outputs;
+			if (!parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != result.txid)
+				continue;
+			if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
+			{
+				result.status = claim_verification_status::invalid;
+				result.txid_commits_to_non_matching_outputs = true;
+				return result;
+			}
 			auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, result.bitcoin_genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
 			if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
 			{
@@ -1160,6 +1186,12 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 				{
 					uint32_t confirmations{};
 					auto const validation = persist_claim_evidence (account, link, *height, server, std::nullopt, deadline, persist_evidence, require_stored_account, &confirmations);
+					if (validation == nano::fastcoin::bitcoin_evidence_result::invalid)
+					{
+						result.status = claim_verification_status::invalid;
+						result.txid_commits_to_non_matching_outputs = true;
+						return result;
+					}
 					result.status = validation == nano::fastcoin::bitcoin_evidence_result::valid ? claim_verification_status::valid : claim_verification_status::valid_immature;
 					result.inclusion_height = *height;
 					result.confirmations = confirmations;
@@ -1183,10 +1215,7 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 				if (raw && parse_bitcoin_transaction (*raw, parsed_txid, outputs) && parsed_txid == result.txid)
 				{
 					raw_transaction = std::move (*raw);
-					auto const has_account_burn = std::any_of (outputs.begin (), outputs.end (), [&account] (auto const & output) {
-						return nano::fastcoin::matches_burn_script (output.script, account);
-					});
-					if (!has_account_burn)
+					if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
 					{
 						result.status = claim_verification_status::invalid;
 						result.txid_commits_to_non_matching_outputs = true;
@@ -1217,7 +1246,13 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 						continue;
 					auto const inclusion_height = static_cast<uint32_t> (height);
 					uint32_t confirmations{};
-					auto const validation = persist_claim_evidence (account, link, inclusion_height, server, std::move (raw_transaction), deadline, persist_evidence, require_stored_account, &confirmations);
+					auto const validation = persist_claim_evidence (account, link, inclusion_height, server, std::move (raw_transaction), deadline, persist_evidence, require_stored_account, &confirmations,
+					&result.txid_commits_to_non_matching_outputs);
+					if (validation == nano::fastcoin::bitcoin_evidence_result::invalid)
+					{
+						result.status = claim_verification_status::invalid;
+						return result;
+					}
 					result.status = validation == nano::fastcoin::bitcoin_evidence_result::valid ? claim_verification_status::valid : claim_verification_status::valid_immature;
 					result.inclusion_height = inclusion_height;
 					result.confirmations = confirmations;
@@ -1235,7 +1270,8 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 
 nano::fastcoin::bitcoin_evidence_result nano::fastcoin::bitcoin_service::persist_claim_evidence (
 nano::account const & account, nano::link const & link, uint32_t expected_height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction,
-std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evidence, bool require_stored_account, uint32_t * confirmations)
+std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evidence, bool require_stored_account, uint32_t * confirmations,
+bool * txid_commits_to_non_matching_outputs)
 {
 	if (stop_requested.load ())
 		throw std::runtime_error{ "Bitcoin claim lookup cancelled during node shutdown" };
@@ -1246,6 +1282,16 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 		auto transaction = store.tx_begin_read ();
 		for (auto const & evidence : store.fastcoin_bitcoin_evidence.get_all (transaction, genesis, txid))
 		{
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<bitcoin_transaction_output> outputs;
+			if (!parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != txid)
+				continue;
+			if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
+			{
+				if (txid_commits_to_non_matching_outputs)
+					*txid_commits_to_non_matching_outputs = true;
+				continue;
+			}
 			auto const validation = nano::fastcoin::validate_bitcoin_evidence (store, transaction, genesis, evidence, config.fastcoin_bitcoin_required_confirmations);
 			if (validation == nano::fastcoin::bitcoin_evidence_result::valid || validation == nano::fastcoin::bitcoin_evidence_result::immature)
 			{
@@ -1256,6 +1302,8 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 			}
 		}
 	}
+	if (txid_commits_to_non_matching_outputs && *txid_commits_to_non_matching_outputs)
+		return nano::fastcoin::bitcoin_evidence_result::invalid;
 	if (stop_requested.load ())
 		throw std::runtime_error{ "Bitcoin claim lookup cancelled during node shutdown" };
 	auto const proof = electrum_call (server, "blockchain.transaction.get_merkle", "[" + json_quote (link.to_string ()) + "," + std::to_string (expected_height) + "]", config.fastcoin_bitcoin_spv_timeout_ms, deadline);
@@ -1274,6 +1322,16 @@ std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evid
 	}
 	if (!raw_transaction)
 		throw std::runtime_error{ "Electrum returned invalid raw Bitcoin transaction hex" };
+	nano::bitcoin::hash_bytes parsed_txid{};
+	std::vector<bitcoin_transaction_output> outputs;
+	if (!parse_bitcoin_transaction (*raw_transaction, parsed_txid, outputs) || parsed_txid != txid)
+		throw std::runtime_error{ "Electrum raw transaction does not match the requested Bitcoin txid" };
+	if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
+	{
+		if (txid_commits_to_non_matching_outputs)
+			*txid_commits_to_non_matching_outputs = true;
+		return nano::fastcoin::bitcoin_evidence_result::invalid;
+	}
 	nano::store::ledger::fastcoin_bitcoin_evidence evidence;
 	evidence.bitcoin_genesis = genesis;
 	evidence.txid = txid;
@@ -1844,9 +1902,17 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 				try
 				{
 					auto const response = electrum_call (server, "blockchain.transaction.get", "[\"" + txid.to_string () + "\"]", config.fastcoin_bitcoin_spv_timeout_ms, deadline);
-					raw = decode_hex_bytes (electrum_string (response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
-					if (raw)
-						break;
+					auto candidate_raw = decode_hex_bytes (
+					electrum_string (response), nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size);
+					if (!candidate_raw)
+						continue;
+					nano::bitcoin::hash_bytes candidate_txid{};
+					std::vector<nano::fastcoin::bitcoin_transaction_output> candidate_outputs;
+					if (!nano::fastcoin::parse_bitcoin_transaction (*candidate_raw, candidate_txid, candidate_outputs)
+					|| candidate_txid != expected_txid)
+						continue;
+					raw = std::move (candidate_raw);
+					break;
 				}
 				catch (std::exception const &)
 				{
@@ -1872,6 +1938,12 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 				page.provider_scan_complete = false;
 			continue;
 		}
+		if (!nano::fastcoin::has_valid_claim_outputs (outputs, account))
+		{
+			// Candidate rows are account-specific. Ignore stale rows here; startup
+			// cleanup removes them when the store is writable.
+			continue;
+		}
 		wallet_deposit deposit;
 		deposit.txid = txid;
 		auto const effective_inclusion_height = ordering.evidence_height > 0 ? ordering.evidence_height : hinted_height;
@@ -1885,12 +1957,11 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 			for (std::size_t output_index = 0; output_index < outputs.size (); ++output_index)
 			{
 				auto const & output = outputs[output_index];
-				if (!nano::fastcoin::matches_burn_script (output.script, account) || !output.satoshis)
+				if (output.satoshis == 0 || !nano::fastcoin::matches_burn_script (output.script, account))
 					continue;
-				if (output.satoshis > nano::fastcoin::max_bitcoin_satoshis - deposit.satoshis)
-					break;
-				deposit.satoshis += output.satoshis;
 				++deposit.output_count;
+				auto const script_type = output.script.front () == 0x00 ? "OP_0" : "OP_RETURN";
+				deposit.satoshis += output.satoshis;
 				nano::store::ledger::fastcoin_outpoint_key outpoint{ genesis, {}, static_cast<uint32_t> (output_index) };
 				std::reverse_copy (txid.bytes.begin (), txid.bytes.end (), outpoint.txid.begin ());
 				bool const claimed = store.fastcoin_outpoint.exists (transaction, outpoint);
@@ -1898,11 +1969,12 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 					++deposit.claimed_output_count;
 				else
 					deposit.unclaimed_satoshis += output.satoshis;
-				deposit.outputs.push_back ({ static_cast<uint32_t> (output_index), output.satoshis, claimed, output.script.front () == 0x00 ? "OP_0" : "OP_RETURN" });
+				deposit.outputs.push_back ({ static_cast<uint32_t> (output_index), output.satoshis, claimed, script_type });
 			}
 		}
 		if (deposit.output_count == 0)
 			continue;
+		deposit.claim_eligible = true;
 		if (deadline && std::chrono::steady_clock::now () >= *deadline)
 			page.provider_scan_complete = false;
 

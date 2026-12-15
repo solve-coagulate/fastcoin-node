@@ -96,6 +96,7 @@ private:
 	struct output_row
 	{
 		nano::fastcoin::wallet_deposit deposit;
+		bool stale{};
 	};
 
 	void load (bool quiet = false)
@@ -184,8 +185,25 @@ private:
 		QSignalBlocker signal_blocker{ &outputs };
 		std::vector<output_row> updated_rows;
 		updated_rows.reserve (page.deposits.size ());
+		std::set<nano::link> updated_txids;
 		for (auto const & deposit : page.deposits)
+		{
 			updated_rows.push_back ({ deposit });
+			updated_txids.insert (deposit.txid);
+		}
+		bool const scan_incomplete = !page.local_scan_complete
+		|| (provider_scan_finished && page.providers_available && !page.provider_scan_complete);
+		bool const preserve_previous_rows = scan_incomplete || (spv_scan_in_flight && !provider_scan_finished);
+		if (preserve_previous_rows)
+		{
+			for (auto const & previous : rows)
+				if (updated_txids.insert (previous.deposit.txid).second)
+				{
+					auto retained = previous;
+					retained.stale = retained.stale || scan_incomplete;
+					updated_rows.push_back (std::move (retained));
+				}
+		}
 		std::stable_sort (updated_rows.begin (), updated_rows.end (), [] (auto const & lhs, auto const & rhs) {
 			auto const lhs_unclaimed = lhs.deposit.claimed_output_count < lhs.deposit.output_count;
 			auto const rhs_unclaimed = rhs.deposit.claimed_output_count < rhs.deposit.output_count;
@@ -209,7 +227,9 @@ private:
 		for (std::size_t i = 0; i < rows.size (); ++i)
 		{
 			auto const & deposit = rows[i].deposit;
-			auto const state = deposit.claimed_output_count == deposit.output_count ? QStringLiteral ("Claimed")
+			auto const state = rows[i].stale                                                ? QStringLiteral ("Stale · refresh to verify")
+			: deposit.claimed_output_count == deposit.output_count                          ? QStringLiteral ("Claimed")
+			: !deposit.claim_eligible                                               ? QStringLiteral ("Invalid matching output")
 			: deposit.mature                                                        ? QStringLiteral ("Ready to claim")
 			: deposit.proof_verified                                                ? QStringLiteral ("%1 confirmations").arg (deposit.confirmations)
 			: deposit.provider_reports_confirmed                                    ? QStringLiteral ("Bitcoin proof pending")
@@ -243,7 +263,10 @@ private:
 			selected_index = 0;
 		outputs.setCurrentRow (selected_index);
 		loading = false;
-		if (!page.providers_available && rows.empty ())
+		if (scan_incomplete)
+			status.setText (rows.empty () ? "Bitcoin deposit scan incomplete. Refresh to try again."
+			: "Showing partial Bitcoin deposits; the scan did not finish. Refresh to retry.");
+		else if (!page.providers_available && rows.empty ())
 		{
 			if (auto owner = wallet.lock (); owner && owner->node.config.fastcoin_bitcoin_enabled
 				&& owner->node.config.fastcoin_bitcoin_p2p_enabled && owner->node.config.fastcoin_bitcoin_account_discovery_enabled)
@@ -298,7 +321,8 @@ private:
 		copy_txid.setEnabled (!claiming && row != nullptr);
 		using verdict_status = nano::fastcoin::claim_verification_status;
 		auto verdict = verdict_status::invalid;
-		if (auto owner = wallet.lock (); owner && !claiming && row && row->deposit.claimed_output_count < row->deposit.output_count)
+		if (auto owner = wallet.lock (); owner && !claiming && row && !row->stale && row->deposit.claim_eligible
+		&& row->deposit.claimed_output_count < row->deposit.output_count)
 		{
 			if (row->deposit.proof_verified)
 				verdict = row->deposit.mature ? verdict_status::valid : verdict_status::valid_immature;
@@ -310,7 +334,11 @@ private:
 			verdict_timer.start ();
 		else
 			verdict_timer.stop ();
-		if (row && row->deposit.claimed_output_count < row->deposit.output_count && !row->deposit.provider_reports_confirmed && !row->deposit.proof_verified)
+		if (row && row->stale)
+			claim_feedback.setText ("This deposit is from an incomplete scan and may be out of date. Refresh before claiming.");
+		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && !row->deposit.claim_eligible)
+			claim_feedback.setText ("Cannot claim this transaction: a matching Bitcoin output has an unsupported amount.");
+		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && !row->deposit.provider_reports_confirmed && !row->deposit.proof_verified)
 			claim_feedback.setText ("0 confirmations. Waiting for Bitcoin inclusion before checking the proof.");
 		else if (row && row->deposit.claimed_output_count < row->deposit.output_count && verdict == verdict_status::not_yet_synced)
 			claim_feedback.setText ("Checking this transaction with the configured SPV providers and local Bitcoin headers…");
@@ -334,7 +362,7 @@ private:
 	{
 		auto const row = selected ();
 		auto owner = wallet.lock ();
-		if (!owner || !row || claiming || row->deposit.claimed_output_count == row->deposit.output_count)
+		if (!owner || !row || claiming || row->stale || !row->deposit.claim_eligible || row->deposit.claimed_output_count == row->deposit.output_count)
 			return;
 		claiming = true;
 		claim_feedback.setText ("Preparing the Fastcoin claim…");

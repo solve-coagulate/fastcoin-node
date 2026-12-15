@@ -83,6 +83,8 @@ private:
 	bool send_gossip_record (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
 	nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std::shared_ptr<nano::transport::channel> const & exclude = {}, std::shared_ptr<nano::transport::channel> const & target = {});
 	void sync_bitcoin_account_inventories ();
+	void schedule_bitcoin_unclaimable_cleanup ();
+	void cleanup_unclaimable_bitcoin_data ();
 	bool reserve_discovery_result (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &,
 	std::shared_ptr<nano::transport::channel> const &, bool & already_reserved);
 	bool reserve_discovery_proof (nano::account const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::shared_ptr<nano::transport::channel> const &);
@@ -189,5 +191,6 @@ private:
 	// Rate-limits the "not enough peers" warning while discovery is starved
 	nano::interval starvation_warning_interval;
 	nano::interval peer_candidate_expiry_interval;
+	std::atomic_bool bitcoin_unclaimable_cleanup_started{ false };
 };
 }

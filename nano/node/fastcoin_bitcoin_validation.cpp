@@ -15,7 +15,9 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include <cryptopp/sha.h>
@@ -252,6 +254,121 @@ bool matches_burn_script (std::vector<uint8_t> const & script, nano::account con
 {
 	return script.size () == 34 && (script[0] == 0 || script[0] == 0x6a) && script[1] == 32
 	&& std::equal (account.bytes.begin (), account.bytes.end (), script.begin () + 2);
+}
+
+std::map<nano::account, uint64_t> claimable_output_totals (std::vector<bitcoin_transaction_output> const & outputs)
+{
+	std::map<nano::account, uint64_t> totals;
+	std::set<nano::account> invalid_accounts;
+	for (auto const & output : outputs)
+	{
+		auto const & script = output.script;
+		if (script.size () != 34 || (script[0] != 0 && script[0] != 0x6a) || script[1] != 32 || output.satoshis == 0)
+			continue;
+		nano::account account;
+		std::copy_n (script.begin () + 2, account.bytes.size (), account.bytes.begin ());
+		if (invalid_accounts.contains (account))
+			continue;
+		auto const amount = amount_from_satoshis (output.satoshis);
+		auto & total = totals[account];
+		if (!amount || output.satoshis > max_bitcoin_satoshis - total)
+		{
+			totals.erase (account);
+			invalid_accounts.insert (account);
+			continue;
+		}
+		total += output.satoshis;
+	}
+	return totals;
+}
+
+bool has_valid_claim_outputs (std::vector<bitcoin_transaction_output> const & outputs, nano::account const & account)
+{
+	uint64_t total_satoshis{};
+	bool found_matching_output{};
+	for (auto const & output : outputs)
+	{
+		if (!matches_burn_script (output.script, account) || output.satoshis == 0)
+			continue;
+		found_matching_output = true;
+		if (!amount_from_satoshis (output.satoshis) || output.satoshis > max_bitcoin_satoshis - total_satoshis)
+			return false;
+		total_satoshis += output.satoshis;
+	}
+	return found_matching_output;
+}
+
+bool purge_unclaimable_bitcoin_records (nano::store::ledger_store & store)
+{
+	using candidate_key = std::tuple<nano::bitcoin::hash_bytes, nano::account, nano::bitcoin::hash_bytes>;
+	using evidence_key = std::tuple<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>;
+	std::vector<candidate_key> invalid_candidates;
+	std::vector<evidence_key> invalid_evidence;
+	std::vector<evidence_key> invalid_pending_evidence;
+	auto has_any_valid_claim_output = [] (std::vector<bitcoin_transaction_output> const & outputs) {
+		return !claimable_output_totals (outputs).empty ();
+	};
+	{
+		auto read = store.tx_begin_read ();
+		for (auto const & candidate_id : store.fastcoin_bitcoin_candidate.all_ids (read))
+		{
+			auto const candidate = store.fastcoin_bitcoin_candidate.get (read, candidate_id.bitcoin_genesis, candidate_id.account, candidate_id.txid);
+			if (!candidate)
+				continue;
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<bitcoin_transaction_output> outputs;
+			if (!parse_bitcoin_transaction (candidate->raw_transaction, parsed_txid, outputs)
+			|| parsed_txid != candidate->txid || !has_valid_claim_outputs (outputs, candidate->account))
+				invalid_candidates.emplace_back (candidate->bitcoin_genesis, candidate->account, candidate->txid);
+		}
+		auto collect_unclaimable_evidence = [&] (nano::store::ledger::fastcoin_bitcoin_evidence_view & evidence_store, std::vector<evidence_key> & invalid) {
+			evidence_store.for_each (read, [&] (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence) {
+				nano::bitcoin::hash_bytes parsed_txid{};
+				std::vector<bitcoin_transaction_output> outputs;
+				if (!parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, outputs) || parsed_txid != evidence.txid)
+				{
+					invalid.emplace_back (evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
+					return;
+				}
+				if (!has_any_valid_claim_output (outputs))
+					invalid.emplace_back (evidence.bitcoin_genesis, evidence.txid, evidence.inclusion_block_hash);
+			});
+		};
+		collect_unclaimable_evidence (store.fastcoin_bitcoin_evidence, invalid_evidence);
+		collect_unclaimable_evidence (store.fastcoin_pending_bitcoin_evidence, invalid_pending_evidence);
+	}
+	if (invalid_candidates.empty () && invalid_evidence.empty () && invalid_pending_evidence.empty ())
+		return false;
+	bool removed{};
+	auto write = store.tx_begin_write ();
+	for (auto const & [genesis, account, txid] : invalid_candidates)
+	{
+		auto const current = store.fastcoin_bitcoin_candidate.get (write, genesis, account, txid);
+		if (!current)
+			continue;
+		nano::bitcoin::hash_bytes parsed_txid{};
+		std::vector<bitcoin_transaction_output> outputs;
+		if (!parse_bitcoin_transaction (current->raw_transaction, parsed_txid, outputs)
+		|| parsed_txid != current->txid || !has_valid_claim_outputs (outputs, current->account))
+			removed |= store.fastcoin_bitcoin_candidate.del (write, genesis, account, txid);
+	}
+	auto delete_invalid_evidence = [&] (nano::store::ledger::fastcoin_bitcoin_evidence_view & evidence_store, std::vector<evidence_key> const & invalid) {
+		for (auto const & [genesis, txid, block_hash] : invalid)
+		{
+			auto const current = evidence_store.get_for_inclusion (write, genesis, txid, block_hash);
+			if (!current)
+				continue;
+			nano::bitcoin::hash_bytes parsed_txid{};
+			std::vector<bitcoin_transaction_output> outputs;
+			if (!parse_bitcoin_transaction (current->raw_transaction, parsed_txid, outputs) || parsed_txid != current->txid
+			|| !has_any_valid_claim_output (outputs))
+				removed |= evidence_store.del_inclusion (write, genesis, txid, block_hash);
+		}
+	};
+	delete_invalid_evidence (store.fastcoin_bitcoin_evidence, invalid_evidence);
+	delete_invalid_evidence (store.fastcoin_pending_bitcoin_evidence, invalid_pending_evidence);
+	write.commit ();
+	return removed;
 }
 
 std::vector<bitcoin_op0_spend_match> detect_op0_witness_preimages (nano::store::ledger_store & store,
@@ -679,10 +796,15 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 		result.status = claim_verification_status::invalid;
 		return result;
 	}
+	if (!has_valid_claim_outputs (parsed_outputs, account))
+	{
+		result.status = claim_verification_status::invalid;
+		return result;
+	}
 	for (size_t i = 0; i < parsed_outputs.size (); ++i)
 	{
 		auto const & output = parsed_outputs[i];
-		if (!nano::fastcoin::matches_burn_script (output.script, account))
+		if (!nano::fastcoin::matches_burn_script (output.script, account) || output.satoshis == 0)
 			continue;
 		auto const amount = nano::fastcoin::amount_from_satoshis (output.satoshis);
 		if (!amount || i > std::numeric_limits<uint32_t>::max ())

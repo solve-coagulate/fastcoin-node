@@ -8,6 +8,7 @@
 #include <nano/store/ledger_store.hpp>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -74,6 +75,15 @@ std::vector<bitcoin_transaction_input> const & inputs);
 
 /** Match a Fastcoin account's exact OP_0 or OP_RETURN burn script. */
 bool matches_burn_script (std::vector<uint8_t> const &, nano::account const &);
+
+/** Sum valid positive outputs once per account. Accounts with an unsupported or overflowing total are omitted. */
+std::map<nano::account, uint64_t> claimable_output_totals (std::vector<bitcoin_transaction_output> const &);
+
+/** Require at least one matching output, with every matching amount and their total claimable. */
+bool has_valid_claim_outputs (std::vector<bitcoin_transaction_output> const &, nano::account const &);
+
+/** Remove stored account candidates and Bitcoin evidence that cannot support any positive Fastcoin output. */
+bool purge_unclaimable_bitcoin_records (nano::store::ledger_store &);
 
 /** Electrum script hashes are SHA256(script) with the digest bytes reversed for display. */
 nano::bitcoin::hash_bytes electrum_script_hash (std::vector<uint8_t> const & script);

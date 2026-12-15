@@ -4766,6 +4766,7 @@ void nano::json_handler::fastcoin_deposits ()
 					entry.put ("provider_reports_confirmed", deposit.provider_reports_confirmed);
 					entry.put ("proof_verified", deposit.proof_verified);
 					entry.put ("mature", deposit.mature);
+					entry.put ("claim_eligible", deposit.claim_eligible);
 					entry.put ("claimed_output_count", deposit.claimed_output_count);
 					entry.put ("unclaimed_satoshis", std::to_string (deposit.unclaimed_satoshis));
 					entry.put ("provider_height", deposit.provider_height);

@@ -7,6 +7,7 @@
 #include <nano/secure/account_info.hpp>
 #include <nano/secure/fastcoin_amount.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 #include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
 #include <nano/test_common/make_store.hpp>
@@ -187,7 +188,7 @@ void add_regtest_genesis (nano::store::ledger_store & store, nano::store::write_
 	EXPECT_EQ (nano::fastcoin::validate_bitcoin_header (store, txn, "regtest", genesis.bitcoin_genesis, genesis), nano::fastcoin::bitcoin_header_result::valid);
 }
 
-std::vector<uint8_t> make_burn_transaction (nano::account const & account)
+std::vector<uint8_t> make_burn_transaction (nano::account const & account, uint64_t op0_satoshis = 1, uint64_t op_return_satoshis = 2)
 {
 	std::vector<uint8_t> raw;
 	raw.insert (raw.end (), { 2, 0, 0, 0 }); // version
@@ -197,7 +198,7 @@ std::vector<uint8_t> make_burn_transaction (nano::account const & account)
 	raw.push_back (0); // empty scriptSig
 	raw.insert (raw.end (), { 0xff, 0xff, 0xff, 0xff }); // sequence
 	raw.push_back (2); // two outputs
-	for (auto const [value, opcode] : { std::pair<uint64_t, uint8_t>{ 1, 0 }, { 2, 0x6a } })
+	for (auto const [value, opcode] : { std::pair<uint64_t, uint8_t>{ op0_satoshis, 0 }, { op_return_satoshis, 0x6a } })
 	{
 		write_le64 (raw, value);
 		raw.push_back (34);
@@ -207,6 +208,85 @@ std::vector<uint8_t> make_burn_transaction (nano::account const & account)
 	}
 	raw.insert (raw.end (), { 0, 0, 0, 0 }); // lock time
 	return raw;
+}
+
+TEST (fastcoin_bitcoin_evidence_validation, zero_value_outputs_are_not_claimable_and_purge_from_persisted_records)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto const genesis = nano::fastcoin::bitcoin_genesis ("regtest");
+	nano::keypair owner;
+	nano::keypair another_owner;
+	auto const zero_raw = make_burn_transaction (owner.pub, 0, 0);
+	auto const positive_raw = make_burn_transaction (owner.pub, 1, 2);
+	auto const mixed_raw = make_burn_transaction (owner.pub, 0, 2);
+	hash_bytes zero_txid{};
+	hash_bytes positive_txid{};
+	hash_bytes mixed_txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> zero_outputs;
+	std::vector<nano::fastcoin::bitcoin_transaction_output> positive_outputs;
+	std::vector<nano::fastcoin::bitcoin_transaction_output> mixed_outputs;
+	std::vector<nano::fastcoin::bitcoin_transaction_output> other_account_outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (zero_raw, zero_txid, zero_outputs));
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (positive_raw, positive_txid, positive_outputs));
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (mixed_raw, mixed_txid, mixed_outputs));
+	auto const other_account_raw = make_burn_transaction (another_owner.pub, 3, 4);
+	hash_bytes other_account_txid{};
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (other_account_raw, other_account_txid, other_account_outputs));
+	EXPECT_FALSE (nano::fastcoin::has_valid_claim_outputs (zero_outputs, owner.pub));
+	EXPECT_TRUE (nano::fastcoin::has_valid_claim_outputs (positive_outputs, owner.pub));
+	EXPECT_TRUE (nano::fastcoin::has_valid_claim_outputs (mixed_outputs, owner.pub));
+	EXPECT_FALSE (nano::fastcoin::has_valid_claim_outputs (positive_outputs, another_owner.pub));
+	auto combined_outputs = mixed_outputs;
+	combined_outputs.insert (combined_outputs.end (), other_account_outputs.begin (), other_account_outputs.end ());
+	auto const totals = nano::fastcoin::claimable_output_totals (combined_outputs);
+	ASSERT_EQ (totals.size (), 2);
+	EXPECT_EQ (totals.at (owner.pub), 2);
+	EXPECT_EQ (totals.at (another_owner.pub), 7);
+
+	nano::store::ledger::fastcoin_bitcoin_evidence zero_evidence;
+	zero_evidence.bitcoin_genesis = genesis;
+	zero_evidence.txid = zero_txid;
+	zero_evidence.raw_transaction = zero_raw;
+	zero_evidence.inclusion_height = 1;
+	zero_evidence.inclusion_block_hash[0] = 1;
+	nano::store::ledger::fastcoin_bitcoin_evidence positive_evidence;
+	positive_evidence.bitcoin_genesis = genesis;
+	positive_evidence.txid = positive_txid;
+	positive_evidence.raw_transaction = positive_raw;
+	positive_evidence.inclusion_height = 1;
+	positive_evidence.inclusion_block_hash[0] = 2;
+	auto mixed_evidence = positive_evidence;
+	mixed_evidence.txid = mixed_txid;
+	mixed_evidence.raw_transaction = mixed_raw;
+	mixed_evidence.inclusion_block_hash[0] = 3;
+	{
+		auto write = store->tx_begin_write ();
+		store->fastcoin_bitcoin_candidate.put (write, { genesis, owner.pub, zero_txid, zero_raw }, 100);
+		store->fastcoin_bitcoin_candidate.put (write, { genesis, owner.pub, positive_txid, positive_raw }, 100);
+		store->fastcoin_bitcoin_candidate.put (write, { genesis, owner.pub, mixed_txid, mixed_raw }, 100);
+		store->fastcoin_bitcoin_evidence.put (write, zero_evidence);
+		store->fastcoin_bitcoin_evidence.put (write, positive_evidence);
+		store->fastcoin_bitcoin_evidence.put (write, mixed_evidence);
+		store->fastcoin_pending_bitcoin_evidence.put (write, zero_evidence);
+		store->fastcoin_pending_bitcoin_evidence.put (write, positive_evidence);
+		store->fastcoin_pending_bitcoin_evidence.put (write, mixed_evidence);
+		write.commit ();
+	}
+
+	EXPECT_TRUE (nano::fastcoin::purge_unclaimable_bitcoin_records (*store));
+	{
+		auto read = store->tx_begin_read ();
+		EXPECT_FALSE (store->fastcoin_bitcoin_candidate.get (read, genesis, owner.pub, zero_txid));
+		EXPECT_TRUE (store->fastcoin_bitcoin_candidate.get (read, genesis, owner.pub, positive_txid));
+		EXPECT_TRUE (store->fastcoin_bitcoin_candidate.get (read, genesis, owner.pub, mixed_txid));
+		EXPECT_FALSE (store->fastcoin_bitcoin_evidence.get_for_inclusion (read, genesis, zero_txid, zero_evidence.inclusion_block_hash));
+		EXPECT_TRUE (store->fastcoin_bitcoin_evidence.get_for_inclusion (read, genesis, positive_txid, positive_evidence.inclusion_block_hash));
+		EXPECT_TRUE (store->fastcoin_bitcoin_evidence.get_for_inclusion (read, genesis, mixed_txid, mixed_evidence.inclusion_block_hash));
+		EXPECT_FALSE (store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (read, genesis, zero_txid, zero_evidence.inclusion_block_hash));
+		EXPECT_TRUE (store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (read, genesis, positive_txid, positive_evidence.inclusion_block_hash));
+		EXPECT_TRUE (store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (read, genesis, mixed_txid, mixed_evidence.inclusion_block_hash));
+	}
+	EXPECT_FALSE (nano::fastcoin::purge_unclaimable_bitcoin_records (*store));
 }
 
 std::vector<uint8_t> add_witness (std::vector<uint8_t> const & legacy)
@@ -292,7 +372,7 @@ TEST (fastcoin_bitcoin_evidence_validation, checks_merkle_proof_maturity_and_bur
 {
 	auto store = nano::test::make_store (test_store_path ());
 	nano::keypair owner;
-	auto const raw_transaction = make_burn_transaction (owner.pub);
+	auto const raw_transaction = make_burn_transaction (owner.pub, 1, 2);
 	hash_bytes txid{};
 	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw_transaction, txid, outputs));

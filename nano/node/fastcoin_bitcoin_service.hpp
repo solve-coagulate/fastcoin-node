@@ -52,6 +52,7 @@ namespace fastcoin
 		bool provider_reports_confirmed{};
 		bool proof_verified{};
 		bool mature{};
+		bool claim_eligible{};
 		uint32_t claimed_output_count{};
 		uint64_t unclaimed_satoshis{};
 		uint32_t provider_height{};
@@ -111,7 +112,8 @@ namespace fastcoin
 		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool persist_evidence = true, bool require_stored_account = false);
 		nano::fastcoin::bitcoin_evidence_result persist_claim_evidence (
 		nano::account const &, nano::link const &, uint32_t height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction = std::nullopt,
-		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool persist_evidence = true, bool require_stored_account = false, uint32_t * confirmations = nullptr);
+		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool persist_evidence = true, bool require_stored_account = false, uint32_t * confirmations = nullptr,
+		bool * txid_commits_to_non_matching_outputs = nullptr);
 		void synchronize_headers (std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_bytes const & source_tip_hash);
 		void scan_signed_account_candidates ();
 

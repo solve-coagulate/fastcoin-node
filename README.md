@@ -67,7 +67,7 @@ curl --noproxy '*' -fsS 'http://[::1]:28076/' \
 
 A multi-I/O-thread crash has been observed on one local setup: an Intel iMac20,1 running macOS Sonoma 14.8.4 with Apple Clang 15.0.0. To build with the experimental workaround on that setup, configure with `-DNANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND=ON`. It is off by default and CMake limits it to Apple Clang on macOS. When enabled, it applies `optnone` to three TCP send coroutine functions. The successful runs were on a separate Nano V28.2 checkout; this Fastcoin branch has not yet been tested with the option, and the root cause remains unknown. Do not assume this workaround is needed on other Mac hardware or software versions.
 
-Even with the workaround enabled, always launch Fastcoin GUI wallets and daemon nodes on macOS with one node I/O thread: set `NANO_IO_THREADS=1` or set `io_threads = 1` in the `[node]` section of `config-node.toml`. The environment variable sets the default; an explicit TOML value takes precedence.
+On this machine, build node binaries with the workaround enabled and run them with the normal runtime I/O-thread defaults: leave `NANO_IO_THREADS` unset and do not set `io_threads` in `config-node.toml`. Other machines should leave the workaround off unless they independently reproduce a similar crash.
 
 ## Choose a network
 
