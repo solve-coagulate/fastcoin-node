@@ -581,7 +581,7 @@ fn create_failover_provider(
     )?))
 }
 
-fn encode_provider_candidate(
+pub(crate) fn encode_provider_candidate(
     evidence: &BitcoinEvidence,
     network: BitcoinNetwork,
     txid: Txid,
@@ -1614,6 +1614,15 @@ mod tests {
         ));
         assert!(
             encode_provider_candidate(&evidence, BitcoinNetwork::Mainnet, txid, account).is_err()
+        );
+
+        let mut different_transaction = transaction.clone();
+        different_transaction.version = transaction::Version::ONE;
+        let mut mismatched_evidence = evidence.clone();
+        mismatched_evidence.transaction.raw_transaction = serialize(&different_transaction);
+        assert!(
+            encode_provider_candidate(&mismatched_evidence, BitcoinNetwork::Regtest, txid, account)
+                .is_err()
         );
     }
 

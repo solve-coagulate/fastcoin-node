@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddrV6,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -492,7 +492,11 @@ impl NetworkMessageProcessor {
         if cancel_token.is_cancelled() {
             return;
         }
-        *self.bitcoin_evidence_accounts.lock().unwrap() = None;
+        if let Some(verifier) = &self.bitcoin_spv {
+            drop(self.refresh_bitcoin_evidence_account_index(
+                genesis_hash(verifier.config().network).to_byte_array(),
+            ));
+        }
         self.scan_bitcoin_accounts();
         let network = self.network.read().unwrap();
         let active_channels = network
@@ -3184,7 +3188,7 @@ impl NetworkMessageProcessor {
     ) {
         let read_txn = self.ledger.store.begin_read();
         let mut candidate_txids = Vec::new();
-        let mut invalid_candidate_keys = Vec::new();
+        let mut invalid_candidates = Vec::new();
         if let Some(verifier) = &self.bitcoin_spv {
             if let Ok(rows) =
                 self.ledger
@@ -3210,14 +3214,20 @@ impl NetworkMessageProcessor {
                     if let Some(transaction) = valid {
                         candidate_txids.push(transaction.compute_txid().to_byte_array());
                     } else {
-                        invalid_candidate_keys.push(key);
+                        invalid_candidates.push((key, candidate));
                     }
                 }
             }
         }
-        if !invalid_candidate_keys.is_empty() {
+        if !invalid_candidates.is_empty() {
             let mut write_txn = self.ledger.store.begin_write();
-            for key in invalid_candidate_keys {
+            for (key, inspected_candidate) in invalid_candidates {
+                let current_candidate =
+                    self.ledger.store.bitcoin_spv.get_candidate(&write_txn, key);
+                if !matches!(current_candidate, Ok(Some(ref candidate)) if candidate == &inspected_candidate)
+                {
+                    continue;
+                }
                 if let Err(error) = self
                     .ledger
                     .store
@@ -3225,6 +3235,17 @@ impl NetworkMessageProcessor {
                     .delete_candidate(&mut write_txn, key)
                 {
                     tracing::warn!(%error, "Failed to discard invalid Bitcoin account candidate");
+                    continue;
+                }
+                if let Err(error) = crate::node::discard_zero_only_evidence(
+                    &self.ledger,
+                    &mut write_txn,
+                    BitcoinEvidenceKey {
+                        bitcoin_genesis_hash: key.bitcoin_genesis_hash,
+                        transaction_id: key.transaction_id,
+                    },
+                ) {
+                    tracing::warn!(%error, "Failed to discard zero-only Bitcoin evidence");
                 }
             }
             write_txn.commit();
@@ -3375,17 +3396,17 @@ impl NetworkMessageProcessor {
         None
     }
 
-    fn bitcoin_evidence_txids_for_account(
+    fn refresh_bitcoin_evidence_account_index(
         &self,
         bitcoin_genesis: [u8; 32],
-        account: [u8; 32],
-    ) -> BTreeSet<[u8; 32]> {
+    ) -> MutexGuard<'_, Option<BitcoinEvidenceAccountIndex>> {
         let mut index = self.bitcoin_evidence_accounts.lock().unwrap();
         if index
             .as_ref()
             .is_none_or(|index| index.updated_at.elapsed() >= Duration::from_secs(60))
         {
             let mut accounts = HashMap::<[u8; 32], BTreeSet<[u8; 32]>>::new();
+            let mut zero_only_evidence_keys = Vec::new();
             let read = self.ledger.store.begin_read();
             if let Ok(rows) = self
                 .ledger
@@ -3394,7 +3415,8 @@ impl NetworkMessageProcessor {
                 .iter_evidence(&read, &bitcoin_genesis)
             {
                 for row in rows.flatten() {
-                    let Ok(evidence) = decode_candidate(&row.1) else {
+                    let (key, payload) = row;
+                    let Ok(evidence) = decode_candidate(&payload) else {
                         continue;
                     };
                     if evidence.network != self.bitcoin_spv.as_ref().unwrap().config().network {
@@ -3405,10 +3427,18 @@ impl NetworkMessageProcessor {
                     ) else {
                         continue;
                     };
-                    if transaction.compute_txid() != evidence.transaction.claimed_txid {
+                    let txid = transaction.compute_txid();
+                    if txid != evidence.transaction.claimed_txid
+                        || txid.to_byte_array() != key.transaction_id
+                    {
                         continue;
                     }
-                    for account in bitcoin_accounts_from_outputs(&transaction) {
+                    let output_accounts = bitcoin_accounts_from_outputs(&transaction);
+                    if output_accounts.is_empty() {
+                        zero_only_evidence_keys.push(key);
+                        continue;
+                    }
+                    for account in output_accounts {
                         accounts
                             .entry(account)
                             .or_default()
@@ -3416,11 +3446,32 @@ impl NetworkMessageProcessor {
                     }
                 }
             }
+            drop(read);
+            if !zero_only_evidence_keys.is_empty() {
+                let mut write = self.ledger.store.begin_write();
+                for key in zero_only_evidence_keys {
+                    if let Err(error) =
+                        crate::node::discard_zero_only_evidence(&self.ledger, &mut write, key)
+                    {
+                        tracing::warn!(%error, "Failed to discard orphaned zero-only Bitcoin evidence");
+                    }
+                }
+                write.commit();
+            }
             *index = Some(BitcoinEvidenceAccountIndex {
                 updated_at: Instant::now(),
                 accounts,
             });
         }
+        index
+    }
+
+    fn bitcoin_evidence_txids_for_account(
+        &self,
+        bitcoin_genesis: [u8; 32],
+        account: [u8; 32],
+    ) -> BTreeSet<[u8; 32]> {
+        let index = self.refresh_bitcoin_evidence_account_index(bitcoin_genesis);
         index
             .as_ref()
             .and_then(|index| index.accounts.get(&account))
@@ -5037,6 +5088,84 @@ mod bitcoin_gossip_validation_tests {
 mod bitcoin_account_inventory_flow_tests {
     use super::*;
     use rsnano_store_lmdb::BitcoinOutpointKey;
+
+    #[test]
+    fn orphaned_zero_value_evidence_is_discarded_from_the_evidence_cache() {
+        let account = [0x45; 32];
+        let bitcoin_genesis = genesis_hash(BitcoinNetwork::Regtest).to_byte_array();
+        let ledger = Arc::new(Ledger::new_null());
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+        let mut burn_script = vec![0x00, 0x20];
+        burn_script.extend_from_slice(&account);
+        let transaction = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::ZERO,
+                script_pubkey: ScriptBuf::from_bytes(burn_script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: bitcoin_genesis,
+            transaction_id: txid.to_byte_array(),
+        };
+        let evidence = fastcoin_bitcoin_spv::BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: fastcoin_bitcoin_spv::BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: fastcoin_bitcoin_spv::MerkleProof {
+                block_height: 0,
+                block_hash: genesis_hash(BitcoinNetwork::Regtest),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+        let mut write = ledger.store.begin_write();
+        ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(
+                &mut write,
+                evidence_key,
+                &encode_candidate(&evidence).unwrap(),
+            )
+            .unwrap();
+        write.commit();
+
+        let processor = processor(
+            ledger.clone(),
+            verifier,
+            Arc::new(Mutex::new(MessageSender::new_null())),
+        );
+        processor.tick_bitcoin_account_sync(&CancellationToken::new());
+        let read = ledger.store.begin_read();
+        assert_eq!(
+            ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read, evidence_key)
+                .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn zero_value_account_candidates_are_discarded_from_the_inventory_cache() {

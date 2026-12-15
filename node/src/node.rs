@@ -13,8 +13,8 @@ use std::{
 use bitcoin::{Transaction, Txid, consensus::deserialize, hashes::Hash};
 use bounded_vec_deque::BoundedVecDeque;
 use fastcoin_bitcoin_spv::{
-    BitcoinSpvConfig, BitcoinSpvVerifier, ClaimOutput, ClaimStatus, decode_candidate,
-    encode_candidate, genesis_hash, txid_from_link_bytes, verify_claim_outputs,
+    BitcoinSpvConfig, BitcoinSpvVerifier, ClaimOutput, ClaimStatus, decode_candidate, genesis_hash,
+    txid_from_link_bytes, verify_claim_outputs,
 };
 use num_format::{Locale, ToFormattedString};
 use tracing::{error, info, warn};
@@ -124,6 +124,47 @@ fn merge_bitcoin_deposit_candidate(
     if existing.1.is_none() {
         existing.1 = raw_transaction;
     }
+}
+
+pub(crate) fn discard_zero_only_evidence(
+    ledger: &Ledger,
+    txn: &mut rsnano_nullable_lmdb::WriteTransaction,
+    evidence_key: BitcoinEvidenceKey,
+) -> anyhow::Result<()> {
+    let Some(payload) = ledger.store.bitcoin_spv.get_evidence(txn, evidence_key)? else {
+        return Ok(());
+    };
+    let Ok(evidence) = decode_candidate(&payload) else {
+        return Ok(());
+    };
+    if evidence.transaction.claimed_txid.to_byte_array() != evidence_key.transaction_id
+        || genesis_hash(evidence.network).to_byte_array() != evidence_key.bitcoin_genesis_hash
+    {
+        return Ok(());
+    }
+    let Ok(transaction) = deserialize::<Transaction>(&evidence.transaction.raw_transaction) else {
+        return Ok(());
+    };
+    if transaction.compute_txid().to_byte_array() != evidence_key.transaction_id
+        || has_positive_fastcoin_burn_output(&transaction)
+    {
+        return Ok(());
+    }
+    ledger
+        .store
+        .bitcoin_spv
+        .delete_evidence(txn, evidence_key)?;
+    Ok(())
+}
+
+fn has_positive_fastcoin_burn_output(transaction: &Transaction) -> bool {
+    transaction.output.iter().any(|output| {
+        let script = output.script_pubkey.as_bytes();
+        output.value.to_sat() > 0
+            && script.len() == 34
+            && script[1] == 0x20
+            && (script[0] == 0x00 || script[0] == 0x6a)
+    })
 }
 
 #[allow(dead_code)]
@@ -420,7 +461,7 @@ impl Node {
         }
 
         let read_txn = self.ledger.store.begin_read();
-        let mut invalid_candidate_keys = Vec::new();
+        let mut invalid_candidates = Vec::new();
         for row in self.ledger.store.bitcoin_spv.iter_candidates(
             &read_txn,
             &bitcoin_genesis,
@@ -448,16 +489,31 @@ impl Node {
                     Some(candidate.raw_transaction),
                 );
             } else {
-                invalid_candidate_keys.push(key);
+                invalid_candidates.push((key, candidate));
             }
         }
-        if !invalid_candidate_keys.is_empty() {
+        if !invalid_candidates.is_empty() {
             let mut write_txn = self.ledger.store.begin_write();
-            for key in invalid_candidate_keys {
-                self.ledger
+            for (key, inspected_candidate) in invalid_candidates {
+                let current_candidate = self
+                    .ledger
                     .store
                     .bitcoin_spv
-                    .delete_candidate(&mut write_txn, key)?;
+                    .get_candidate(&write_txn, key)?;
+                if current_candidate.as_ref() == Some(&inspected_candidate) {
+                    self.ledger
+                        .store
+                        .bitcoin_spv
+                        .delete_candidate(&mut write_txn, key)?;
+                    discard_zero_only_evidence(
+                        &self.ledger,
+                        &mut write_txn,
+                        BitcoinEvidenceKey {
+                            bitcoin_genesis_hash: key.bitcoin_genesis_hash,
+                            transaction_id: key.transaction_id,
+                        },
+                    )?;
+                }
             }
             write_txn.commit();
         }
@@ -708,50 +764,52 @@ impl Node {
                 };
 
                 if let Some(evidence) = evidence {
-                    if evidence.network != verifier.config().network
-                        || evidence.transaction.claimed_txid != txid
-                    {
-                        status = BitcoinDepositStatus::InvalidEvidence;
-                    } else {
-                        height = Some(evidence.merkle_proof.block_height);
-                        if let Ok(payload) = encode_candidate(&evidence) {
+                    match crate::bitcoin_provider_sync::encode_provider_candidate(
+                        &evidence,
+                        verifier.config().network,
+                        txid,
+                        *account.as_bytes(),
+                    ) {
+                        Err(_) => status = BitcoinDepositStatus::InvalidEvidence,
+                        Ok(evidence_payload) => {
+                            height = Some(evidence.merkle_proof.block_height);
                             let mut write_txn = self.ledger.store.begin_write();
                             self.ledger.store.bitcoin_spv.put_evidence(
                                 &mut write_txn,
                                 evidence_key,
-                                &payload,
+                                &evidence_payload,
                             )?;
                             write_txn.commit();
-                        }
-                        match verifier.verify_claim(&evidence, account.as_bytes()) {
-                            ClaimStatus::Valid { outputs } => {
-                                candidate_outputs = outputs;
-                                confirmations = Some(
-                                    verifier
-                                        .tip_height()
-                                        .saturating_sub(evidence.merkle_proof.block_height)
-                                        .saturating_add(1),
-                                );
-                                status = BitcoinDepositStatus::Verified;
-                                self.network_message_processor
-                                    .announce_bitcoin_proof(&evidence, *account.as_bytes());
-                            }
-                            ClaimStatus::Immature {
-                                outputs,
-                                confirmations: seen,
-                                ..
-                            } => {
-                                candidate_outputs = outputs;
-                                confirmations = Some(seen);
-                                status = BitcoinDepositStatus::Immature;
-                                self.network_message_processor
-                                    .announce_bitcoin_proof(&evidence, *account.as_bytes());
-                            }
-                            ClaimStatus::NotSynced => {
-                                status = BitcoinDepositStatus::HeadersNotSynced;
-                            }
-                            ClaimStatus::Invalid(_) => {
-                                status = BitcoinDepositStatus::InvalidEvidence;
+                            match verifier.verify_claim(&evidence, account.as_bytes()) {
+                                ClaimStatus::Valid { outputs } => {
+                                    candidate_outputs = outputs;
+                                    confirmations = Some(
+                                        verifier
+                                            .tip_height()
+                                            .saturating_sub(evidence.merkle_proof.block_height)
+                                            .saturating_add(1),
+                                    );
+                                    status = BitcoinDepositStatus::Verified;
+                                    self.network_message_processor
+                                        .announce_bitcoin_proof(&evidence, *account.as_bytes());
+                                }
+                                ClaimStatus::Immature {
+                                    outputs,
+                                    confirmations: seen,
+                                    ..
+                                } => {
+                                    candidate_outputs = outputs;
+                                    confirmations = Some(seen);
+                                    status = BitcoinDepositStatus::Immature;
+                                    self.network_message_processor
+                                        .announce_bitcoin_proof(&evidence, *account.as_bytes());
+                                }
+                                ClaimStatus::NotSynced => {
+                                    status = BitcoinDepositStatus::HeadersNotSynced;
+                                }
+                                ClaimStatus::Invalid(_) => {
+                                    status = BitcoinDepositStatus::InvalidEvidence;
+                                }
                             }
                         }
                     }
@@ -2883,6 +2941,56 @@ mod tests {
             account: *account.as_bytes(),
             transaction_id: zero_value_txid.to_byte_array(),
         };
+        let zero_value_evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: zero_value_txid,
+                raw_transaction: serialize(&zero_value_transaction),
+            },
+            merkle_proof: evidence.merkle_proof.clone(),
+        };
+        let zero_value_evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: evidence_key.bitcoin_genesis_hash,
+            transaction_id: zero_value_txid.to_byte_array(),
+        };
+        let other_account = [0x55; 32];
+        let mut other_account_script = vec![0x00, 0x20];
+        other_account_script.extend_from_slice(&other_account);
+        let zero_for_account_transaction = bitcoin::Transaction {
+            output: vec![
+                TxOut {
+                    value: BitcoinAmount::ZERO,
+                    script_pubkey: ScriptBuf::from_bytes({
+                        let mut script = vec![0x00, 0x20];
+                        script.extend_from_slice(account.as_bytes());
+                        script
+                    }),
+                },
+                TxOut {
+                    value: BitcoinAmount::from_sat(1),
+                    script_pubkey: ScriptBuf::from_bytes(other_account_script),
+                },
+            ],
+            ..zero_value_transaction.clone()
+        };
+        let zero_for_account_txid = zero_for_account_transaction.compute_txid();
+        let zero_for_account_candidate_key = BitcoinCandidateKey {
+            bitcoin_genesis_hash: evidence_key.bitcoin_genesis_hash,
+            account: *account.as_bytes(),
+            transaction_id: zero_for_account_txid.to_byte_array(),
+        };
+        let zero_for_account_evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: evidence_key.bitcoin_genesis_hash,
+            transaction_id: zero_for_account_txid.to_byte_array(),
+        };
+        let zero_for_account_evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: zero_for_account_txid,
+                raw_transaction: serialize(&zero_for_account_transaction),
+            },
+            merkle_proof: evidence.merkle_proof.clone(),
+        };
         let mut write = node.ledger.store.begin_write();
         node.ledger
             .store
@@ -2894,6 +3002,36 @@ mod tests {
                     raw_transaction: serialize(&zero_value_transaction),
                     account_announcement: Vec::new(),
                 },
+            )
+            .unwrap();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .put_candidate(
+                &mut write,
+                zero_for_account_candidate_key,
+                &BitcoinCandidate {
+                    raw_transaction: serialize(&zero_for_account_transaction),
+                    account_announcement: Vec::new(),
+                },
+            )
+            .unwrap();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(
+                &mut write,
+                zero_value_evidence_key,
+                &encode_candidate(&zero_value_evidence).unwrap(),
+            )
+            .unwrap();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .put_evidence(
+                &mut write,
+                zero_for_account_evidence_key,
+                &encode_candidate(&zero_for_account_evidence).unwrap(),
             )
             .unwrap();
         write.commit();
@@ -2921,6 +3059,30 @@ mod tests {
                 .get_candidate(&read, zero_value_candidate_key)
                 .unwrap(),
             None
+        );
+        assert_eq!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_candidate(&read, zero_for_account_candidate_key)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read, zero_value_evidence_key)
+                .unwrap(),
+            None
+        );
+        assert!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read, zero_for_account_evidence_key)
+                .unwrap()
+                .is_some()
         );
     }
 
