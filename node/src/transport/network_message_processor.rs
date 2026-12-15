@@ -92,6 +92,7 @@ pub struct NetworkMessageProcessor {
     announced_bitcoin_watch_proofs: Mutex<HashMap<([u8; 32], [u8; 32], [u8; 32]), Instant>>,
     bitcoin_inventory_announced_peers: Mutex<HashMap<ChannelId, Instant>>,
     bitcoin_inventory_cursors: Mutex<HashMap<ChannelId, [u8; 32]>>,
+    bitcoin_inventory_full_candidate_pages: Mutex<HashMap<(ChannelId, [u8; 32]), Instant>>,
     bitcoin_claim_accounts_snapshot: Mutex<BitcoinClaimAccountSnapshot>,
     bitcoin_inventory_summary_candidate_cursors: Mutex<HashMap<(ChannelId, [u8; 32]), [u8; 32]>>,
     bitcoin_inventory_candidate_cursors: Mutex<HashMap<(ChannelId, [u8; 32]), [u8; 32]>>,
@@ -961,6 +962,26 @@ impl NetworkMessageProcessor {
                 {
                     return;
                 }
+                let account_key = (channel.channel_id(), remote.account);
+                let now = Instant::now();
+                let peer_sent_full_candidate_page = {
+                    let mut full_pages =
+                        self.bitcoin_inventory_full_candidate_pages.lock().unwrap();
+                    full_pages.retain(|_, seen| {
+                        now.saturating_duration_since(*seen) < Duration::from_secs(3600)
+                    });
+                    if remote.candidate_count as usize
+                        == rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES
+                    {
+                        if full_pages.len() >= 4096 && !full_pages.contains_key(&account_key) {
+                            full_pages.clear();
+                        }
+                        full_pages.insert(account_key, now);
+                        true
+                    } else {
+                        full_pages.contains_key(&account_key)
+                    }
+                };
                 let (all_candidate_txids, all_proofs) =
                     self.local_bitcoin_inventory(bitcoin_genesis, remote.account);
                 let request_cursor_key = (channel.channel_id(), remote.account);
@@ -1005,7 +1026,13 @@ impl NetworkMessageProcessor {
                     proofs.len() as u32,
                     proof_digest,
                 );
-                if !candidate_inventory_is_worth_requesting && !proof_inventory_is_worth_requesting
+                let differing_short_candidate_page = peer_sent_full_candidate_page
+                    && remote.candidate_count > 0
+                    && remote.candidate_count < candidate_txids.len() as u32
+                    && remote.candidate_digest != candidate_digest;
+                if !candidate_inventory_is_worth_requesting
+                    && !proof_inventory_is_worth_requesting
+                    && !differing_short_candidate_page
                 {
                     return;
                 }
@@ -4461,6 +4488,7 @@ impl NetworkMessageProcessor {
             announced_bitcoin_watch_proofs: Mutex::new(HashMap::new()),
             bitcoin_inventory_announced_peers: Mutex::new(HashMap::new()),
             bitcoin_inventory_cursors: Mutex::new(HashMap::new()),
+            bitcoin_inventory_full_candidate_pages: Mutex::new(HashMap::new()),
             bitcoin_claim_accounts_snapshot: Mutex::new(BitcoinClaimAccountSnapshot::default()),
             bitcoin_inventory_summary_candidate_cursors: Mutex::new(HashMap::new()),
             bitcoin_inventory_candidate_cursors: Mutex::new(HashMap::new()),
@@ -5356,7 +5384,7 @@ mod bitcoin_account_inventory_flow_tests {
     }
 
     #[test]
-    fn received_summary_sends_a_wire_bounded_request_for_large_local_accounts() {
+    fn short_inventory_tail_is_requested_after_matching_full_page() {
         use rsnano_types::AccountInfo;
 
         let key = PrivateKey::from(9334);
@@ -5370,7 +5398,7 @@ mod bitcoin_account_inventory_flow_tests {
         let mut script = vec![0x00, 0x20];
         script.extend_from_slice(&account);
         let mut write = ledger.store.begin_write();
-        for index in 0..1_001u32 {
+        for index in 0..rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES as u32 {
             let transaction = bitcoin::Transaction {
                 version: transaction::Version::TWO,
                 lock_time: absolute::LockTime::ZERO,
@@ -5421,23 +5449,29 @@ mod bitcoin_account_inventory_flow_tests {
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_mode(ChannelMode::Established);
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
-        let lower_count_summary = BitcoinAccountInventorySummary {
+        let local_txids = processor.local_bitcoin_inventory(genesis, account).0;
+        let local_first_page = next_txid_page(
+            &local_txids,
+            None,
+            rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES,
+        );
+        let matching_full_page_summary = BitcoinAccountInventorySummary {
             account,
             fastcoin_height: 0,
-            candidate_count: 1,
-            candidate_digest: [0x33; 32],
+            candidate_count: local_first_page.len() as u32,
+            candidate_digest: xor_hashes(&local_first_page),
             proof_count: 0,
             proof_digest: [0; 32],
         }
         .encode()
         .unwrap();
-        let lower_count_records = encode_bitcoin_gossip_chunks(
+        let matching_full_page_records = encode_bitcoin_gossip_chunks(
             BitcoinGossipKind::AccountInventory,
             genesis,
             [0; 32],
             [9; 32],
             [0; 32],
-            &lower_count_summary,
+            &matching_full_page_summary,
         )
         .unwrap();
         processor.process_bitcoin_gossip_ack(
@@ -5445,17 +5479,17 @@ mod bitcoin_account_inventory_flow_tests {
                 id: 1,
                 pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
                     blocks: Default::default(),
-                    evidence_records: lower_count_records,
+                    evidence_records: matching_full_page_records,
                 }),
             },
             &channel,
         );
         assert!(sent.output().is_empty());
 
-        let summary = BitcoinAccountInventorySummary {
+        let remote_tail_summary = BitcoinAccountInventorySummary {
             account,
             fastcoin_height: 0,
-            candidate_count: rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES as u32,
+            candidate_count: 1,
             candidate_digest: [0x55; 32],
             proof_count: 0,
             proof_digest: [0; 32],
@@ -5468,7 +5502,7 @@ mod bitcoin_account_inventory_flow_tests {
             [0; 32],
             [9; 32],
             [0; 32],
-            &summary,
+            &remote_tail_summary,
         )
         .unwrap();
         channel.close();
@@ -5498,6 +5532,110 @@ mod bitcoin_account_inventory_flow_tests {
             &channel,
         );
 
+        let request = next_gossip_ack(
+            &sent,
+            channel.channel_id(),
+            BitcoinGossipKind::AccountInventoryRequest,
+        );
+        let AscPullAckType::BitcoinGossip(payload) = request.pull_type else {
+            panic!("expected inventory request payload")
+        };
+        let chunk = BitcoinGossipChunk::decode(&payload.evidence_records[0]).unwrap();
+        let decoded = BitcoinAccountInventoryRequest::decode(&chunk.data).unwrap();
+        assert_eq!(
+            decoded.candidate_txids.len(),
+            rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES
+        );
+
+        let extra_transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::from_consensus(10_001),
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::from_sat(10_002),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }],
+        };
+        let extra_txid = extra_transaction.compute_txid().to_byte_array();
+        let mut write = processor.ledger.store.begin_write();
+        processor
+            .ledger
+            .store
+            .bitcoin_spv
+            .put_candidate(
+                &mut write,
+                BitcoinCandidateKey {
+                    bitcoin_genesis_hash: genesis,
+                    account,
+                    transaction_id: extra_txid,
+                },
+                &BitcoinCandidate {
+                    raw_transaction: serialize(&extra_transaction),
+                    account_announcement: Vec::new(),
+                },
+            )
+            .unwrap();
+        write.commit();
+
+        let updated_local_txids = processor.local_bitcoin_inventory(genesis, account).0;
+        assert_eq!(updated_local_txids.len(), 1_001);
+        let updated_local_page = next_txid_page(
+            &updated_local_txids,
+            None,
+            rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES,
+        );
+        let mut different_digest = xor_hashes(&updated_local_page);
+        different_digest[0] ^= 1;
+        let larger_local_summary = BitcoinAccountInventorySummary {
+            account,
+            fastcoin_height: 0,
+            candidate_count: rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES as u32,
+            candidate_digest: different_digest,
+            proof_count: 0,
+            proof_digest: [0; 32],
+        }
+        .encode()
+        .unwrap();
+        let larger_local_records = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountInventory,
+            genesis,
+            [0; 32],
+            [10; 32],
+            [0; 32],
+            &larger_local_summary,
+        )
+        .unwrap();
+        channel.close();
+        processor.process_bitcoin_gossip_ack(
+            AscPullAck {
+                id: 3,
+                pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                    blocks: Default::default(),
+                    evidence_records: larger_local_records.clone(),
+                }),
+            },
+            &channel,
+        );
+        sent.clear();
+
+        let channel = Arc::new(Channel::new_test_instance_with_id(channel.channel_id()));
+        channel.set_mode(ChannelMode::Established);
+        channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
+        processor.process_bitcoin_gossip_ack(
+            AscPullAck {
+                id: 4,
+                pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                    blocks: Default::default(),
+                    evidence_records: larger_local_records,
+                }),
+            },
+            &channel,
+        );
         let request = next_gossip_ack(
             &sent,
             channel.channel_id(),
