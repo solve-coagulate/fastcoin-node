@@ -124,6 +124,21 @@ set(NANO_FUZZER_TEST
 set(NANO_ASIO_HANDLER_TRACKING
     OFF
     CACHE BOOL "")
+
+option(
+  NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND
+  "Apply the experimental TCP coroutine optimization workaround on macOS"
+  OFF
+)
+if(NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND)
+  if(NOT APPLE)
+    message(FATAL_ERROR "NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND requires macOS")
+  elseif(NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    message(FATAL_ERROR "NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND requires Apple Clang")
+  endif()
+  add_compile_definitions(NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND)
+  message(WARNING "Experimental macOS TCP coroutine workaround enabled")
+endif()
 set(NANO_ROCKSDB_TOOLS
     OFF
     CACHE BOOL "")
