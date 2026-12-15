@@ -615,11 +615,13 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 		return result;
 	std::optional<nano::store::ledger::fastcoin_bitcoin_evidence> selected;
 	bitcoin_evidence_result proof{ bitcoin_evidence_result::invalid };
+	uint32_t selected_confirmations{};
 	bool has_unresolved{};
 	for (unsigned attempt = 0; attempt < 2; ++attempt)
 	{
 		selected.reset ();
 		proof = bitcoin_evidence_result::invalid;
+		selected_confirmations = 0;
 		has_unresolved = false;
 		auto transaction = store.tx_begin_read ();
 		for (auto const & candidate : evidences)
@@ -629,12 +631,18 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 			{
 				selected = candidate;
 				proof = candidate_result;
+				auto const tip = store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
+				if (tip && tip->height >= candidate.inclusion_height)
+					selected_confirmations = tip->height - candidate.inclusion_height + 1;
 				break;
 			}
 			if (candidate_result == bitcoin_evidence_result::immature)
 			{
 				selected = candidate;
 				proof = candidate_result;
+				auto const tip = store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
+				if (tip && tip->height >= candidate.inclusion_height)
+					selected_confirmations = tip->height - candidate.inclusion_height + 1;
 			}
 			else if (candidate_result == bitcoin_evidence_result::missing_header || candidate_result == bitcoin_evidence_result::inactive_chain)
 			{
@@ -662,6 +670,8 @@ nano::fastcoin::state_claim_verification_result stored_bitcoin_claim_verifier::v
 		return result;
 	}
 	auto const & evidence = *selected;
+	result.inclusion_height = evidence.inclusion_height;
+	result.confirmations = selected_confirmations;
 	nano::bitcoin::hash_bytes parsed_txid{};
 	std::vector<bitcoin_transaction_output> parsed_outputs;
 	if (!parse_bitcoin_transaction (evidence.raw_transaction, parsed_txid, parsed_outputs) || parsed_txid != result.txid)

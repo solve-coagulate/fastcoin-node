@@ -29,6 +29,8 @@ struct state_claim_verification_result
 	claim_verification_status status{ claim_verification_status::invalid };
 	nano::bitcoin::hash_bytes bitcoin_genesis{};
 	nano::bitcoin::hash_bytes txid{};
+	std::uint32_t inclusion_height{};
+	std::uint32_t confirmations{};
 	std::vector<state_claim_output> outputs;
 	/** True when a parsed transaction matching txid has no burn output for the requested account. */
 	bool txid_commits_to_non_matching_outputs{};

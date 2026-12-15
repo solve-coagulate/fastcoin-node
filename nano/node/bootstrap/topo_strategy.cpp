@@ -1249,7 +1249,7 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 						} guard{ active_discovery_searches };
 						try
 						{
-							auto const page = ctx.node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 16, false, true);
+							auto const page = ctx.node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 16, true);
 							for (std::size_t i = 0; i < page.deposits.size () && i < 16; ++i)
 							{
 								auto const & deposit = page.deposits[i];

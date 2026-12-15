@@ -151,7 +151,7 @@ private:
 				bool provider_scan_succeeded = false;
 				try
 				{
-					page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 100'000, true, false);
+					page = owner->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 100'000, false);
 					provider_scan_succeeded = true;
 				}
 				catch (std::exception const &)

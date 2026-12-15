@@ -52,6 +52,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <vector>
 
@@ -63,6 +64,16 @@ ipc_json_handler_no_arg_func_map create_ipc_json_handler_no_arg_func_map ();
 auto ipc_json_handler_no_arg_funcs = create_ipc_json_handler_no_arg_func_map ();
 bool block_confirmed (nano::node & node, nano::secure::transaction & transaction, nano::block_hash const & hash, bool include_active, bool include_only_confirmed);
 char const * epoch_as_string (nano::epoch);
+std::atomic_size_t active_fastcoin_deposit_requests{};
+constexpr std::size_t max_active_fastcoin_deposit_requests{ 4 };
+
+struct fastcoin_deposit_request_permit
+{
+	~fastcoin_deposit_request_permit ()
+	{
+		active_fastcoin_deposit_requests.fetch_sub (1);
+	}
+};
 }
 
 nano::json_handler::json_handler (nano::node & node_a, nano::node_rpc_config const & node_rpc_config_a, std::string const & body_a, std::function<void (std::string const &)> const & response_a, std::function<void ()> stop_callback_a) :
@@ -4709,6 +4720,104 @@ void nano::json_handler::fastcoin_claimed_outputs ()
 	response_errors ();
 }
 
+void nano::json_handler::fastcoin_deposits ()
+{
+	if (!node.network_params.network.is_fastcoin_network ())
+	{
+		ec = nano::error_rpc::invalid_missing_type;
+		response_errors ();
+		return;
+	}
+	if (!node.fastcoin_bitcoin_service_impl)
+	{
+		ec = nano::error_rpc::generic;
+		response_errors ();
+		return;
+	}
+	auto const account = account_impl ();
+	if (!ec)
+	{
+		auto active = active_fastcoin_deposit_requests.load ();
+		while (active < max_active_fastcoin_deposit_requests && !active_fastcoin_deposit_requests.compare_exchange_weak (active, active + 1))
+		{
+		}
+		if (active >= max_active_fastcoin_deposit_requests)
+		{
+			response_l.put ("error", "Too many concurrent fastcoin_deposits lookups");
+			response_errors ();
+			return;
+		}
+		auto const deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds{ node.config.fastcoin_bitcoin_spv_timeout_ms };
+		std::shared_ptr<fastcoin_deposit_request_permit> permit;
+		try
+		{
+			permit = std::make_shared<fastcoin_deposit_request_permit> ();
+			node.workers.post (create_worker_task ([account, deadline, permit] (std::shared_ptr<nano::json_handler> const & rpc_l) {
+				// Unsigned account results are returned to this caller but never persisted or gossiped.
+				auto const page = rpc_l->node.fastcoin_bitcoin_service_impl->wallet_deposits (account, true, 100'000, false, deadline);
+				boost::property_tree::ptree deposits;
+				for (auto const & deposit : page.deposits)
+				{
+					boost::property_tree::ptree entry;
+					entry.put ("txid", deposit.txid.to_string ());
+					entry.put ("satoshis", std::to_string (deposit.satoshis));
+					entry.put ("output_count", deposit.output_count);
+					entry.put ("confirmations", deposit.confirmations);
+					entry.put ("provider_reports_confirmed", deposit.provider_reports_confirmed);
+					entry.put ("proof_verified", deposit.proof_verified);
+					entry.put ("mature", deposit.mature);
+					entry.put ("claimed_output_count", deposit.claimed_output_count);
+					entry.put ("unclaimed_satoshis", std::to_string (deposit.unclaimed_satoshis));
+					entry.put ("provider_height", deposit.provider_height);
+
+					boost::property_tree::ptree outputs;
+					for (auto const & output : deposit.outputs)
+					{
+						boost::property_tree::ptree output_entry;
+						output_entry.put ("vout", output.vout);
+						output_entry.put ("satoshis", std::to_string (output.satoshis));
+						output_entry.put ("claimed", output.claimed);
+						output_entry.put ("script_type", output.script_type);
+						outputs.push_back ({ "", output_entry });
+					}
+					entry.add_child ("outputs", outputs);
+					deposits.push_back ({ "", entry });
+				}
+				rpc_l->response_l.put ("providers_available", page.providers_available);
+				rpc_l->response_l.put ("local_scan_complete", page.local_scan_complete);
+				rpc_l->response_l.put ("provider_scan_complete", page.provider_scan_complete);
+				if (deposits.empty ())
+				{
+					rpc_l->response_l.put ("deposits", "__FASTCOIN_EMPTY_ARRAY__");
+					std::stringstream ostream;
+					boost::property_tree::write_json (ostream, rpc_l->response_l);
+					auto json = ostream.str ();
+					auto const marker = json.find ("\"__FASTCOIN_EMPTY_ARRAY__\"");
+					if (marker != std::string::npos)
+						json.replace (marker, std::string{ "\"__FASTCOIN_EMPTY_ARRAY__\"" }.size (), "[]");
+					rpc_l->response (json);
+				}
+				else
+				{
+					rpc_l->response_l.add_child ("deposits", deposits);
+					rpc_l->response_errors ();
+				}
+			}));
+		}
+		catch (...)
+		{
+			// If allocation failed before ownership moved into the queued task, release here.
+			if (!permit)
+				active_fastcoin_deposit_requests.fetch_sub (1);
+			throw;
+		}
+	}
+	else
+	{
+		response_errors ();
+	}
+}
+
 void nano::json_handler::version ()
 {
 	response_l.put ("rpc_version", "1");
@@ -5693,6 +5802,7 @@ ipc_json_handler_no_arg_func_map create_ipc_json_handler_no_arg_func_map ()
 	no_arg_funcs.emplace ("account_get", &nano::json_handler::account_get);
 	no_arg_funcs.emplace ("account_history", &nano::json_handler::account_history);
 	no_arg_funcs.emplace ("fastcoin_claimed_outputs", &nano::json_handler::fastcoin_claimed_outputs);
+	no_arg_funcs.emplace ("fastcoin_deposits", &nano::json_handler::fastcoin_deposits);
 	no_arg_funcs.emplace ("account_info", &nano::json_handler::account_info);
 	no_arg_funcs.emplace ("account_key", &nano::json_handler::account_key);
 	no_arg_funcs.emplace ("account_list", &nano::json_handler::account_list);

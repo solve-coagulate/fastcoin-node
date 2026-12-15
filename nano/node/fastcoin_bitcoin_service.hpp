@@ -35,6 +35,14 @@ namespace fastcoin
 
 	struct wallet_deposit
 	{
+		struct output
+		{
+			uint32_t vout{};
+			uint64_t satoshis{};
+			bool claimed{};
+			std::string script_type;
+		};
+
 		nano::link txid;
 		uint64_t satoshis{};
 		uint32_t output_count{};
@@ -49,12 +57,15 @@ namespace fastcoin
 		uint64_t provider_history_order{};
 		uint64_t first_seen{};
 		std::vector<uint8_t> raw_transaction;
+		std::vector<output> outputs;
 	};
 
 	struct wallet_deposit_page
 	{
 		std::vector<wallet_deposit> deposits;
 		bool providers_available{};
+		bool local_scan_complete{ true };
+		bool provider_scan_complete{};
 	};
 
 	/** Fetches candidate data from optional, untrusted Electrum SPV providers. */
@@ -79,9 +90,12 @@ namespace fastcoin
 		void set_evidence_broadcast_trigger (std::function<void (nano::store::ledger::fastcoin_bitcoin_evidence const &)>);
 		bool is_synchronized () const;
 		std::optional<uint32_t> bitcoin_header_height () const;
-		/** List local claims and retained candidates, with provider history discovery and local proof checks. */
+		/** List local claims and retained candidates, with optional provider history discovery and local proof checks.
+		 * Candidate and proof persistence follows the existing signed-account policy; callers cannot override it.
+		 */
 		wallet_deposit_page wallet_deposits (nano::account const &, bool query_spv = true, std::size_t max_results = 100'000,
-		bool persist_candidates = false, bool include_raw_transactions = false);
+		bool include_raw_transactions = false,
+		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
 
 	private:
 		friend class nano::node;
@@ -91,9 +105,11 @@ namespace fastcoin
 		void set_view (std::string revision, std::string tip);
 		/** Called with mutex held; retain capacity only for current unchecked/pending work. */
 		void trim_claim_cache (std::size_t spare = 0) const;
-		state_claim_verification_result fetch_state_claim (nano::account const &, nano::link const &, std::string const & revision);
-		void persist_claim_evidence (
-		nano::link const &, uint32_t height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction = std::nullopt);
+		state_claim_verification_result fetch_state_claim (nano::account const &, nano::link const &, std::string const & revision,
+		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool persist_evidence = true, bool require_stored_account = false);
+		nano::fastcoin::bitcoin_evidence_result persist_claim_evidence (
+		nano::account const &, nano::link const &, uint32_t height, std::string const & server, std::optional<std::vector<uint8_t>> raw_transaction = std::nullopt,
+		std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool persist_evidence = true, bool require_stored_account = false, uint32_t * confirmations = nullptr);
 		void synchronize_headers (std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_bytes const & source_tip_hash);
 		void scan_signed_account_candidates ();
 
