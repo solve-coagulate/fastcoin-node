@@ -58,6 +58,7 @@ The provider's verbose transaction lookup could reach proof persistence before t
 
 - `cmake --build build/claim-node --target core_test -j 2` succeeded after the final code changes.
 - The four focused cleanup, mixed-output claim-verifier, candidate-gossip, and peer-only evidence tests passed after the final synchronization changes.
+- `fastcoin_spv_sources.rejects_zero_only_transaction_from_verbose_spv_proof` passed against a local Electrum fixture with a mined regtest header and valid Merkle proof. The fixture asserts the exact verbose lookup → Merkle proof request at the expected txid and height → raw transaction request sequence.
 - `git diff --check` passed after the fixes.
 
-The Sol 6.2 rereview scored the final changes 9/10 with no remaining actionable production or test-synchronization findings. The SPV provider's verbose-proof branch is covered by the same production eligibility guard but does not yet have a dedicated fake-provider regression fixture; the peer-only promotion test covers the zero-only proof lifecycle independently. The stored-proof verifier test also confirms that positive `OP_0` and `OP_RETURN` outputs to the same account are both returned with their original output indices and amounts.
+The Sol 6.2 rereview scored the prior changes 9/10, with a dedicated verbose SPV test requested as optional coverage. That regression now directly checks the provider-backed path and its fixture shutdown is synchronized. The stored-proof verifier test also confirms that positive `OP_0` and `OP_RETURN` outputs to the same account are both returned with their original output indices and amounts.

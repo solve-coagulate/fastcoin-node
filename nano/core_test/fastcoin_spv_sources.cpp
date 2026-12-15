@@ -74,6 +74,44 @@ std::string hex (std::span<uint8_t const> bytes)
 	return result;
 }
 
+void write_le32 (uint8_t * destination, uint32_t value)
+{
+	for (size_t i = 0; i < 4; ++i)
+		destination[i] = static_cast<uint8_t> (value >> (i * 8));
+}
+
+bool meets_regtest_pow (nano::bitcoin::hash_bytes const & hash)
+{
+	// Regtest's 0x207fffff target: 0x7fffff followed by 29 zero bytes.
+	for (size_t i = hash.size (); i > 0; --i)
+	{
+		auto const index = i - 1;
+		auto const target_byte = index == 31 ? uint8_t{ 0x7f } : index >= 29 ? uint8_t{ 0xff } : uint8_t{ 0 };
+		if (hash[index] != target_byte)
+			return hash[index] < target_byte;
+	}
+	return true;
+}
+
+std::array<uint8_t, 80> regtest_header_for_txid (nano::bitcoin::hash_bytes const & txid)
+{
+	auto raw = regtest_genesis_raw ();
+	auto const parent = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
+	raw[0] = 4;
+	std::fill (raw.begin () + 1, raw.begin () + 4, 0);
+	std::copy (parent.begin (), parent.end (), raw.begin () + 4);
+	std::copy (txid.begin (), txid.end (), raw.begin () + 36);
+	write_le32 (raw.data () + 68, 1'296'689'202);
+	write_le32 (raw.data () + 72, 0x207fffff);
+	for (uint32_t nonce = 0; nonce < 1'000'000; ++nonce)
+	{
+		write_le32 (raw.data () + 76, nonce);
+		if (meets_regtest_pow (nano::store::ledger::fastcoin_bitcoin_header_hash (raw)))
+			return raw;
+	}
+	throw std::runtime_error{ "failed to mine a regtest header for the SPV fixture" };
+}
+
 void write_le64 (std::vector<uint8_t> & destination, uint64_t value)
 {
 	for (size_t i = 0; i < 8; ++i)
@@ -210,7 +248,7 @@ public:
 private:
 	static std::string read_line (boost::asio::ip::tcp::socket & socket, std::string & incoming)
 	{
-		auto const deadline = std::chrono::steady_clock::now () + 5s;
+		auto const deadline = std::chrono::steady_clock::now () + 2s;
 		std::array<char, 4096> chunk{};
 		while (std::chrono::steady_clock::now () < deadline)
 		{
@@ -343,6 +381,205 @@ private:
 	std::atomic<uint32_t> claim_lookups{};
 	bool expect_claim_lookup{};
 };
+
+class verbose_zero_output_electrum_fixture
+{
+public:
+	verbose_zero_output_electrum_fixture (std::vector<uint8_t> raw_transaction_a, std::array<uint8_t, 80> header_a, std::string expected_txid_a) :
+		acceptor{ io, { boost::asio::ip::make_address ("127.0.0.1"), 0 } },
+		raw_transaction{ std::move (raw_transaction_a) },
+		header{ header_a },
+		genesis{ regtest_genesis_raw () },
+		expected_txid{ std::move (expected_txid_a) }
+	{
+		bound_port = acceptor.local_endpoint ().port ();
+		acceptor.non_blocking (true);
+		worker = std::thread{ [this] { serve (); } };
+	}
+
+	~verbose_zero_output_electrum_fixture ()
+	{
+		stop ();
+	}
+
+	void stop ()
+	{
+		stopping = true;
+		if (worker.joinable ())
+			worker.join ();
+		boost::system::error_code ignored;
+		acceptor.cancel (ignored);
+		acceptor.close (ignored);
+		for (auto & client : clients)
+			if (client.joinable ())
+				client.join ();
+	}
+
+	uint16_t port () const { return bound_port; }
+	bool claim_request_sequence_valid () const { return verbose_seen && merkle_seen && raw_seen; }
+
+	void rethrow ()
+	{
+		std::lock_guard guard{ error_mutex };
+		if (error)
+			std::rethrow_exception (error);
+	}
+
+private:
+	std::string read_line (boost::asio::ip::tcp::socket & socket, std::string & incoming)
+	{
+		auto const deadline = std::chrono::steady_clock::now () + 2s;
+		std::array<char, 4096> chunk{};
+		while (!stopping && std::chrono::steady_clock::now () < deadline)
+		{
+			if (auto const newline = incoming.find ('\n'); newline != std::string::npos)
+			{
+				auto line = incoming.substr (0, newline);
+				incoming.erase (0, newline + 1);
+				return line;
+			}
+			boost::system::error_code ec;
+			auto const available = socket.available (ec);
+			if (ec)
+				throw boost::system::system_error{ ec };
+			if (available == 0)
+			{
+				std::this_thread::sleep_for (1ms);
+				continue;
+			}
+			auto const size = socket.read_some (boost::asio::buffer (chunk), ec);
+			if (ec)
+				throw boost::system::system_error{ ec };
+			incoming.append (chunk.data (), size);
+		}
+		throw std::runtime_error{ stopping ? "Electrum fixture stopping" : "timed out waiting for Electrum request in verbose proof fixture" };
+	}
+
+	void set_error (std::exception_ptr value)
+	{
+		std::lock_guard guard{ error_mutex };
+		if (!error)
+			error = std::move (value);
+	}
+
+	void serve ()
+	{
+		try
+		{
+			while (!stopping)
+			{
+				boost::asio::ip::tcp::socket socket{ io };
+				boost::system::error_code ec;
+				acceptor.accept (socket, ec);
+				if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again)
+				{
+					std::this_thread::sleep_for (1ms);
+					continue;
+				}
+				if (ec)
+				{
+					if (stopping)
+						break;
+					throw boost::system::system_error{ ec };
+				}
+				clients.emplace_back ([this, socket = std::move (socket)] () mutable { serve_client (socket); });
+			}
+		}
+		catch (...)
+		{
+			set_error (std::current_exception ());
+		}
+	}
+
+	void serve_client (boost::asio::ip::tcp::socket & socket)
+	{
+		try
+		{
+			std::string incoming;
+			bool version_seen{};
+			while (!stopping)
+			{
+				std::string const request_line = read_line (socket, incoming);
+				std::istringstream request_stream{ request_line };
+				boost::property_tree::ptree request;
+				boost::property_tree::read_json (request_stream, request);
+				auto const method = request.get<std::string> ("method");
+				auto const id = request.get<std::string> ("id");
+				std::string result;
+				if (method == "server.version")
+				{
+					version_seen = true;
+					result = "[\"test\",\"1.4\"]";
+				}
+				else if (!version_seen)
+					throw std::runtime_error{ "Electrum method request arrived before version handshake" };
+				else if (method == "blockchain.headers.subscribe")
+					result = "{\"height\":1,\"hex\":\"" + hex (header) + "\"}";
+				else if (method == "blockchain.block.headers")
+					result = "{\"count\":2,\"hex\":\"" + hex (genesis) + hex (header) + "\",\"max\":2016}";
+				else if (method == "blockchain.block.header")
+					result = "\"" + hex (genesis) + "\"";
+				else if (method == "blockchain.transaction.get")
+				{
+					auto const & request_params = request.get_child ("params");
+					if (request_params.empty () || request_params.begin ()->second.get_value<std::string> () != expected_txid)
+						throw std::runtime_error{ "verbose claim request used an unexpected txid" };
+					if (request_params.size () > 1)
+					{
+						if (std::next (request_params.begin ())->second.get_value<std::string> () != "true")
+							throw std::runtime_error{ "expected a verbose transaction lookup" };
+						verbose_seen = true;
+						result = "{\"height\":1,\"confirmations\":1}";
+					}
+					else
+					{
+						if (!merkle_seen)
+							throw std::runtime_error{ "raw transaction lookup arrived before the Merkle proof request" };
+						raw_seen = true;
+						result = "\"" + hex (raw_transaction) + "\"";
+					}
+				}
+				else if (method == "blockchain.transaction.get_merkle")
+				{
+					auto const & request_params = request.get_child ("params");
+					if (!verbose_seen || request_params.size () != 2
+					|| request_params.begin ()->second.get_value<std::string> () != expected_txid
+					|| std::next (request_params.begin ())->second.get_value<std::string> () != "1")
+						throw std::runtime_error{ "expected a Merkle proof request for the verbose txid at height 1" };
+					merkle_seen = true;
+					result = "{\"block_height\":1,\"merkle\":[],\"pos\":0}";
+				}
+				else if (method == "blockchain.scripthash.get_history")
+					result = "[]";
+				else
+					throw std::runtime_error{ "unexpected Electrum method in verbose proof test: " + method };
+				auto const response = "{\"id\":" + id + ",\"result\":" + result + "}\n";
+				boost::asio::write (socket, boost::asio::buffer (response));
+			}
+		}
+		catch (std::exception const & exception)
+		{
+			if (!stopping)
+				set_error (std::make_exception_ptr (std::runtime_error{ exception.what () }));
+		}
+	}
+
+	boost::asio::io_context io;
+	boost::asio::ip::tcp::acceptor acceptor;
+	std::vector<uint8_t> raw_transaction;
+	std::array<uint8_t, 80> header;
+	std::array<uint8_t, 80> genesis;
+	std::string expected_txid;
+	uint16_t bound_port{};
+	std::atomic<bool> verbose_seen{};
+	std::atomic<bool> merkle_seen{};
+	std::atomic<bool> raw_seen{};
+	std::thread worker;
+	std::vector<std::thread> clients;
+	std::atomic<bool> stopping{};
+	std::mutex error_mutex;
+	std::exception_ptr error;
+};
 }
 
 TEST (fastcoin_spv_sources, configured_provider_list_is_optional)
@@ -400,6 +637,45 @@ TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
 	ASSERT_TRUE (tip);
 	EXPECT_EQ (0, tip->height);
 	EXPECT_EQ (genesis, tip->hash);
+}
+
+TEST (fastcoin_spv_sources, rejects_zero_only_transaction_from_verbose_spv_proof)
+{
+	nano::test::system system;
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::keypair owner;
+	auto const raw_transaction = make_burn_transaction (owner.pub, 0);
+	nano::bitcoin::hash_bytes txid{};
+	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw_transaction, txid, outputs));
+	auto const inclusion_header = regtest_header_for_txid (txid);
+	nano::link link{};
+	std::reverse_copy (txid.begin (), txid.end (), link.bytes.begin ());
+	verbose_zero_output_electrum_fixture provider{ raw_transaction, inclusion_header, link.to_string () };
+	nano::node_config config{ params };
+	config.peering_port = system.get_available_port ();
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	config.fastcoin_bitcoin_spv_servers = { "127.0.0.1:" + std::to_string (provider.port ()) };
+	config.fastcoin_bitcoin_required_confirmations = 1;
+	config.fastcoin_bitcoin_spv_timeout_ms = 1'000;
+	auto node = std::make_shared<nano::node> (nano::unique_path (), config, system.work, nano::node_flags{});
+	auto service = node->fastcoin_bitcoin_service_impl;
+	service->start ();
+	ASSERT_TIMELY (10s, service->is_synchronized ());
+	nano::fastcoin::state_claim_verification_result result;
+	ASSERT_TIMELY (10s, [&] {
+		result = service->verify_state_claim (owner.pub, link);
+		return result.status == nano::fastcoin::claim_verification_status::invalid;
+	}());
+	EXPECT_TRUE (result.txid_commits_to_non_matching_outputs);
+	EXPECT_EQ (result.txid, txid);
+	service->stop ();
+	provider.stop ();
+	provider.rethrow ();
+	EXPECT_TRUE (provider.claim_request_sequence_valid ());
+	auto transaction = node->store.tx_begin_read ();
+	EXPECT_FALSE (node->store.fastcoin_bitcoin_evidence.get (transaction, nano::fastcoin::bitcoin_genesis ("regtest"), txid));
 }
 
 TEST (fastcoin_spv_sources, startup_backfills_persisted_claim_evidence)
