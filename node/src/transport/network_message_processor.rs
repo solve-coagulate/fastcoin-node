@@ -964,8 +964,8 @@ impl NetworkMessageProcessor {
                 let (all_candidate_txids, all_proofs) =
                     self.local_bitcoin_inventory(bitcoin_genesis, remote.account);
                 let request_cursor_key = (channel.channel_id(), remote.account);
-                let (candidate_txids, proofs) = {
-                    let mut cursors = self
+                let (candidate_txids, proofs, candidate_cursor) = {
+                    let cursors = self
                         .bitcoin_inventory_request_candidate_cursors
                         .lock()
                         .unwrap();
@@ -975,17 +975,6 @@ impl NetworkMessageProcessor {
                         cursor,
                         rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES,
                     );
-                    if all_candidate_txids.len() > rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES
-                    {
-                        if let Some(last) = candidate_txids.last() {
-                            if cursors.len() >= 4096 && !cursors.contains_key(&request_cursor_key) {
-                                cursors.clear();
-                            }
-                            cursors.insert(request_cursor_key, *last);
-                        }
-                    } else {
-                        cursors.remove(&request_cursor_key);
-                    }
                     let candidate_set = candidate_txids.iter().copied().collect::<HashSet<_>>();
                     let proofs = if requester_open {
                         all_proofs
@@ -995,7 +984,7 @@ impl NetworkMessageProcessor {
                             .filter(|proof| candidate_set.contains(&proof.txid))
                             .collect()
                     };
-                    (candidate_txids, proofs)
+                    (candidate_txids, proofs, cursor)
                 };
                 let candidate_digest = xor_hashes(&candidate_txids);
                 let proof_digest = xor_hashes(
@@ -1004,13 +993,23 @@ impl NetworkMessageProcessor {
                         .map(|proof| inventory_proof_identity(proof.txid, proof.inclusion_hash))
                         .collect::<Vec<_>>(),
                 );
-                if candidate_txids.len() == remote.candidate_count as usize
-                    && candidate_digest == remote.candidate_digest
-                    && proofs.len() == remote.proof_count as usize
-                    && proof_digest == remote.proof_digest
+                let candidate_inventory_is_worth_requesting = inventory_may_have_missing_records(
+                    remote.candidate_count,
+                    remote.candidate_digest,
+                    candidate_txids.len() as u32,
+                    candidate_digest,
+                );
+                let proof_inventory_is_worth_requesting = inventory_may_have_missing_records(
+                    remote.proof_count,
+                    remote.proof_digest,
+                    proofs.len() as u32,
+                    proof_digest,
+                );
+                if !candidate_inventory_is_worth_requesting && !proof_inventory_is_worth_requesting
                 {
                     return;
                 }
+                let next_candidate_cursor = candidate_txids.last().copied();
                 let mut request_id = [0; 32];
                 request_id[..8].copy_from_slice(
                     &self
@@ -1050,6 +1049,27 @@ impl NetworkMessageProcessor {
                         .unwrap()
                         .remove(&pending_key);
                 } else {
+                    let mut cursors = self
+                        .bitcoin_inventory_request_candidate_cursors
+                        .lock()
+                        .unwrap();
+                    if cursors.get(&request_cursor_key).copied() == candidate_cursor {
+                        if all_candidate_txids.len()
+                            > rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES
+                        {
+                            if let Some(last) = next_candidate_cursor {
+                                if cursors.len() >= 4096
+                                    && !cursors.contains_key(&request_cursor_key)
+                                {
+                                    cursors.clear();
+                                }
+                                cursors.insert(request_cursor_key, last);
+                            }
+                        } else {
+                            cursors.remove(&request_cursor_key);
+                        }
+                    }
+                    drop(cursors);
                     tracing::debug!(
                         target: "fastcoin_bitcoin_gossip",
                         peer = %channel.peer_addr(),
@@ -4702,6 +4722,15 @@ fn xor_hashes(hashes: &[[u8; 32]]) -> [u8; 32] {
     digest
 }
 
+fn inventory_may_have_missing_records(
+    remote_count: u32,
+    remote_digest: [u8; 32],
+    local_count: u32,
+    local_digest: [u8; 32],
+) -> bool {
+    remote_count > local_count || (remote_count == local_count && remote_digest != local_digest)
+}
+
 fn should_advertise_bitcoin_inventory(account_open: bool, candidate: &BitcoinCandidate) -> bool {
     account_open || !candidate.account_announcement.is_empty()
 }
@@ -4965,6 +4994,37 @@ mod bitcoin_gossip_validation_tests {
 mod bitcoin_account_inventory_flow_tests {
     use super::*;
     use rsnano_store_lmdb::BitcoinOutpointKey;
+
+    #[test]
+    fn inventory_reconciliation_is_directional_by_count_and_digest() {
+        let local_digest = [0x11; 32];
+        let different_digest = [0x22; 32];
+
+        assert!(!inventory_may_have_missing_records(
+            2,
+            different_digest,
+            3,
+            local_digest
+        ));
+        assert!(inventory_may_have_missing_records(
+            4,
+            local_digest,
+            3,
+            local_digest
+        ));
+        assert!(inventory_may_have_missing_records(
+            3,
+            different_digest,
+            3,
+            local_digest
+        ));
+        assert!(!inventory_may_have_missing_records(
+            3,
+            local_digest,
+            3,
+            local_digest
+        ));
+    }
 
     #[test]
     fn claim_account_snapshot_is_shared_until_its_ttl_expires() {
@@ -5361,10 +5421,41 @@ mod bitcoin_account_inventory_flow_tests {
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_mode(ChannelMode::Established);
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
-        let summary = BitcoinAccountInventorySummary {
+        let lower_count_summary = BitcoinAccountInventorySummary {
             account,
             fastcoin_height: 0,
             candidate_count: 1,
+            candidate_digest: [0x33; 32],
+            proof_count: 0,
+            proof_digest: [0; 32],
+        }
+        .encode()
+        .unwrap();
+        let lower_count_records = encode_bitcoin_gossip_chunks(
+            BitcoinGossipKind::AccountInventory,
+            genesis,
+            [0; 32],
+            [9; 32],
+            [0; 32],
+            &lower_count_summary,
+        )
+        .unwrap();
+        processor.process_bitcoin_gossip_ack(
+            AscPullAck {
+                id: 1,
+                pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                    blocks: Default::default(),
+                    evidence_records: lower_count_records,
+                }),
+            },
+            &channel,
+        );
+        assert!(sent.output().is_empty());
+
+        let summary = BitcoinAccountInventorySummary {
+            account,
+            fastcoin_height: 0,
+            candidate_count: rsnano_messages::MAX_ACCOUNT_INVENTORY_CANDIDATES as u32,
             candidate_digest: [0x55; 32],
             proof_count: 0,
             proof_digest: [0; 32],
@@ -5380,9 +5471,25 @@ mod bitcoin_account_inventory_flow_tests {
             &summary,
         )
         .unwrap();
+        channel.close();
         processor.process_bitcoin_gossip_ack(
             AscPullAck {
                 id: 1,
+                pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
+                    blocks: Default::default(),
+                    evidence_records: records.clone(),
+                }),
+            },
+            &channel,
+        );
+        sent.clear();
+
+        let channel = Arc::new(Channel::new_test_instance_with_id(channel.channel_id()));
+        channel.set_mode(ChannelMode::Established);
+        channel.set_remote_capabilities(CAPABILITY_BITCOIN_ACCOUNT_INVENTORY);
+        processor.process_bitcoin_gossip_ack(
+            AscPullAck {
+                id: 2,
                 pull_type: AscPullAckType::BitcoinGossip(BlocksRandomEvidencePayload {
                     blocks: Default::default(),
                     evidence_records: records,
