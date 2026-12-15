@@ -61,7 +61,7 @@ curl --noproxy '*' -fsS 'http://[::1]:28076/' \
   -H 'Content-Type: application/json' -d '{"action":"peers"}'
 ```
 
-`version` reports the selected Fastcoin network and Bitcoin claim settings. New claims wait until validated Bitcoin evidence arrives from a provider or a peer. On macOS, run Fastcoin with one node I/O thread: set `NANO_IO_THREADS=1` when launching, or set `io_threads = 1` in the `[node]` section of `config-node.toml`. Apply this to GUI wallets as well as daemon nodes. This is the required macOS setting for this project because multi-threaded I/O has repeatedly crashed during local runs. The environment variable sets the default; an explicit `[node] io_threads` value in TOML takes precedence.
+`version` reports the selected Fastcoin network and Bitcoin claim settings. New claims wait until validated Bitcoin evidence arrives from a provider or a peer. The TCP channel send coroutines have a Clang `optnone` workaround for an optimization-sensitive macOS crash with multiple node I/O threads. It is promising, but has only been exercised on the separate Nano V28.2 source; that four-thread mainnet run stayed up for 26m55s but did not finish syncing. Until this branch is validated, use one node I/O thread for conservative macOS operation: set `NANO_IO_THREADS=1` when launching, or set `io_threads = 1` in the `[node]` section of `config-node.toml`. Apply this to GUI wallets as well as daemon nodes. The environment variable sets the default; an explicit `[node] io_threads` value in TOML takes precedence.
 
 ## Choose a network
 
