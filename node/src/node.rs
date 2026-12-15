@@ -95,9 +95,9 @@ use crate::{
     },
     tokio_runner::TokioRunner,
     transport::{
-        KeepaliveOnEstablishedHandler, MessageFlooder, MessageProcessor, MessageSender,
-        NetworkMessageProcessor, NetworkThreads, PeerCacheConnector, PeerCacheUpdater,
-        RepCrawlerOnEstablishedHandler,
+        BitcoinAccountSyncTicker, KeepaliveOnEstablishedHandler, MessageFlooder, MessageProcessor,
+        MessageSender, NetworkMessageProcessor, NetworkThreads, PeerCacheConnector,
+        PeerCacheUpdater, RepCrawlerOnEstablishedHandler,
         keepalive::{KeepaliveMessageFactory, KeepalivePublisher},
         run_loopback_channel_adapter,
     },
@@ -395,6 +395,8 @@ impl Node {
         let bitcoin_genesis = genesis_hash(verifier.config().network).to_byte_array();
         let provider_sync = self.bitcoin_provider_sync.as_ref();
         let mut candidates = std::collections::BTreeMap::<Txid, (i32, Option<Vec<u8>>)>::new();
+        let mut claimed_txids = std::collections::HashSet::new();
+        let mut claimed_evidence = std::collections::HashMap::new();
         if let Some(provider_sync) = provider_sync {
             match provider_sync.fetch_account_history(*account.as_bytes()) {
                 Ok(history) => {
@@ -432,9 +434,109 @@ impl Node {
                 Some(candidate.raw_transaction),
             );
         }
+        let any = self.ledger.any();
+        let mut account_block = any.account_head(&account);
+        while let Some(block_hash) = account_block {
+            let Some(block) = any.get_block(&block_hash) else {
+                break;
+            };
+            if self
+                .ledger
+                .store
+                .bitcoin_spv
+                .has_claims_for_block(&read_txn, block_hash.as_bytes())?
+            {
+                let txid = txid_from_link_bytes(*block.source_or_link().as_bytes());
+                claimed_txids.insert(txid);
+                merge_bitcoin_deposit_candidate(&mut candidates, txid, 0, None);
+                if let Some(payload) = self
+                    .ledger
+                    .store
+                    .bitcoin_spv
+                    .get_claim_evidence(&read_txn, block_hash.as_bytes())?
+                {
+                    if let Ok(evidence) = decode_candidate(payload)
+                        && evidence.network == verifier.config().network
+                        && evidence.transaction.claimed_txid == txid
+                    {
+                        claimed_evidence.insert(txid, evidence);
+                    }
+                }
+            }
+            account_block = (!block.previous().is_zero()).then_some(block.previous());
+        }
+        drop(any);
+
+        // Cemented claims can outlive the candidate cache row. Reuse their
+        // retained evidence to reconstruct the same account deposit record.
+        // Look up only this account's claimed txids instead of scanning the
+        // full evidence table on every account query.
+        for txid in claimed_txids.iter().copied() {
+            let evidence_key = BitcoinEvidenceKey {
+                bitcoin_genesis_hash: bitcoin_genesis,
+                transaction_id: txid.to_byte_array(),
+            };
+            let evidence = match claimed_evidence.get(&txid) {
+                Some(evidence) => evidence.clone(),
+                None => {
+                    let Some(payload) = self
+                        .ledger
+                        .store
+                        .bitcoin_spv
+                        .get_evidence(&read_txn, evidence_key)?
+                    else {
+                        continue;
+                    };
+                    let Ok(evidence) = decode_candidate(payload) else {
+                        continue;
+                    };
+                    evidence
+                }
+            };
+            if evidence.network != verifier.config().network {
+                continue;
+            }
+            let Ok(transaction) = deserialize::<Transaction>(&evidence.transaction.raw_transaction)
+            else {
+                continue;
+            };
+            if transaction.compute_txid() != evidence.transaction.claimed_txid
+                || verify_claim_outputs(
+                    &transaction,
+                    account.as_bytes(),
+                    genesis_hash(verifier.config().network),
+                    evidence.transaction.claimed_txid,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            merge_bitcoin_deposit_candidate(
+                &mut candidates,
+                evidence.transaction.claimed_txid,
+                i32::try_from(evidence.merkle_proof.block_height).unwrap_or(i32::MAX),
+                Some(evidence.transaction.raw_transaction),
+            );
+        }
         let mut evidence_fetches = 0;
-        for (txid, (candidate_height, raw_transaction)) in candidates {
+        for (txid, (mut candidate_height, mut raw_transaction)) in candidates {
+            if let Some(evidence) = claimed_evidence.get(&txid) {
+                candidate_height =
+                    i32::try_from(evidence.merkle_proof.block_height).unwrap_or(i32::MAX);
+                raw_transaction = Some(evidence.transaction.raw_transaction.clone());
+            }
             let Some(raw_transaction) = raw_transaction else {
+                if claimed_txids.contains(&txid) {
+                    lookup.transaction_data_complete = false;
+                    lookup.deposits.push(BitcoinDeposit {
+                        txid,
+                        height: None,
+                        confirmations: None,
+                        status: BitcoinDepositStatus::EvidenceUnavailable,
+                        claimable: false,
+                        outputs: Vec::new(),
+                    });
+                }
                 continue;
             };
             if raw_transaction.len() > 4_000_000 {
@@ -560,6 +662,15 @@ impl Node {
                     });
                 let evidence = match cached_evidence {
                     Some(evidence) => Some(evidence),
+                    None if claimed_evidence.get(&txid).is_some_and(|evidence| {
+                        !matches!(
+                            verifier.verify_claim(evidence, account.as_bytes()),
+                            ClaimStatus::Invalid(_)
+                        )
+                    }) =>
+                    {
+                        claimed_evidence.get(&txid).cloned()
+                    }
                     None if evidence_fetches < MAX_DEPOSIT_EVIDENCE_FETCHES_PER_LOOKUP => {
                         evidence_fetches += 1;
                         provider_sync.and_then(|provider_sync| {
@@ -1471,6 +1582,13 @@ impl Node {
             ledger_snapshots.clone(),
         ));
 
+        if network_params.network.current_network.is_fastcoin() && bitcoin_spv.is_some() {
+            ticker_pool.insert(
+                BitcoinAccountSyncTicker(network_message_processor.clone()),
+                Duration::from_secs(60),
+            );
+        }
+
         let block_processor = Arc::new(BlockProcessor::new(
             block_processor_queue.clone(),
             ledger.clone(),
@@ -2333,8 +2451,10 @@ mod tests {
         BitcoinEvidence, BitcoinNetwork, BitcoinTransaction, MerkleProof, SATOSHI_RAW,
         encode_candidate, genesis_hash, link_bytes_from_txid,
     };
+    use rsnano_ledger::BlockSource;
+    use rsnano_types::{Link, TestBlockBuilder};
     use rsnano_utils::{stats::StatsSource, ticker::Tickable};
-    use std::any::type_name;
+    use std::{any::type_name, collections::HashMap};
 
     const REGTEST_NOW: u64 = 2_000_000_000;
     const CLAIM_SATOSHIS: u64 = 1234;
@@ -2601,6 +2721,128 @@ mod tests {
                 .unwrap(),
             Some(*saved.hash().as_bytes())
         );
+    }
+
+    #[test]
+    fn fastcoin_deposits_includes_claims_without_candidate_cache_rows() {
+        let network_params = NetworkParams::new(NetworkType::FastcoinTestNetwork);
+        let args = NodeArgs {
+            config: NodeConfig::new(None, &network_params, 2),
+            network_params,
+            bitcoin_spv_config: Some(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            }),
+            ..NodeArgs::create_test_instance()
+        };
+        let node = Node::new(args, true, NodeIdKeyFile::new_null());
+        let key = PrivateKey::from(8124);
+        let account = key.account();
+        let verifier = node.bitcoin_spv.as_ref().unwrap();
+        let mut script = vec![0x00, 0x20];
+        script.extend_from_slice(account.as_bytes());
+        let transaction = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::null(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: BitcoinAmount::from_sat(CLAIM_SATOSHIS),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }],
+        };
+        let txid = transaction.compute_txid();
+        let mut header = block::Header {
+            version: block::Version::from_consensus(1),
+            prev_blockhash: verifier.genesis_hash(),
+            merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+            time: 1_296_688_603,
+            bits: CompactTarget::from_consensus(0x207f_ffff),
+            nonce: 0,
+        };
+        loop {
+            match verifier.accept_typed_header(&header, REGTEST_NOW) {
+                Ok(_) => break,
+                Err(fastcoin_bitcoin_spv::HeaderChainError::InvalidProofOfWork) => {
+                    header.nonce += 1
+                }
+                Err(error) => panic!("unexpected regtest header error: {error}"),
+            }
+        }
+        let evidence = BitcoinEvidence {
+            network: BitcoinNetwork::Regtest,
+            transaction: BitcoinTransaction {
+                claimed_txid: txid,
+                raw_transaction: serialize(&transaction),
+            },
+            merkle_proof: MerkleProof {
+                block_height: 1,
+                block_hash: header.block_hash(),
+                position: 0,
+                branch: Vec::new(),
+            },
+        };
+        let increase = Amount::raw(u128::from(CLAIM_SATOSHIS) * SATOSHI_RAW);
+        let claim = verifier
+            .verify_claim_for_block(&evidence, account.as_bytes(), txid, increase.number())
+            .unwrap();
+        let mut block = TestBlockBuilder::state()
+            .key(&key)
+            .previous(BlockHash::ZERO)
+            .representative(account)
+            .balance(increase)
+            .link(Link::from_bytes(link_bytes_from_txid(txid)))
+            .is_receive()
+            .build();
+        let root = block.root();
+        block.set_work(node.work_generate_dev(root));
+        let claims = HashMap::from([(block.hash(), claim)]);
+        assert!(
+            node.ledger
+                .process_batch_with_claims([(&block, BlockSource::Local)], &claims)
+                .unwrap()[0]
+                .status
+                .is_ok()
+        );
+
+        let evidence_key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
+            transaction_id: txid.to_byte_array(),
+        };
+        let mut write = node.ledger.store.begin_write();
+        node.ledger
+            .store
+            .bitcoin_spv
+            .delete_evidence(&mut write, evidence_key)
+            .unwrap();
+        write.commit();
+        let read = node.ledger.store.begin_read();
+        assert_eq!(
+            node.ledger
+                .store
+                .bitcoin_spv
+                .get_evidence(&read, evidence_key)
+                .unwrap(),
+            None
+        );
+        drop(read);
+
+        let deposits = node.discover_bitcoin_deposits(account).unwrap();
+        let deposit = deposits
+            .deposits
+            .iter()
+            .find(|deposit| deposit.txid == txid)
+            .expect("claimed deposit should be listed without a candidate row");
+        assert_eq!(deposit.outputs.len(), 1);
+        assert_eq!(deposit.outputs[0].claimed_by, Some(block.hash()));
+        assert!(!deposit.claimable);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use fastcoin_bitcoin_spv::VerifiedClaim;
+use fastcoin_bitcoin_spv::{VerifiedClaim, encode_candidate};
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddrV6,
@@ -809,6 +809,12 @@ impl Ledger {
                                         }
                                     }
                                 }
+                                let evidence = encode_candidate(claim.evidence())?;
+                                self.store.bitcoin_spv.put_claim_evidence(
+                                    &mut txn,
+                                    block.hash().as_bytes(),
+                                    &evidence,
+                                )?;
                             }
                             processed.push(ProcessResult {
                                 block: block.clone(),

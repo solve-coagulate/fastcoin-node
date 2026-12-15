@@ -8,6 +8,7 @@ const HEADER_RECORDS_DB: &str = "fastcoin_bitcoin_headers";
 const ACTIVE_CHAIN_DB: &str = "fastcoin_bitcoin_active";
 const CLAIM_OUTPOINTS_DB: &str = "fastcoin_bitcoin_claims";
 const CLAIMS_BY_BLOCK_DB: &str = "fastcoin_bitcoin_claims_by_block";
+const CLAIM_EVIDENCE_DB: &str = "fastcoin_bitcoin_claim_evidence";
 const EVIDENCE_DB: &str = "fastcoin_bitcoin_evidence";
 const CANDIDATES_DB: &str = "fastcoin_bitcoin_candidates";
 
@@ -411,6 +412,7 @@ pub struct LmdbBitcoinSpvStore {
     active_chain: LmdbDatabase,
     claim_outpoints: LmdbDatabase,
     claims_by_block: LmdbDatabase,
+    claim_evidence: LmdbDatabase,
     evidence: LmdbDatabase,
     candidates: LmdbDatabase,
 }
@@ -422,6 +424,7 @@ impl LmdbBitcoinSpvStore {
             active_chain: env.create_db(Some(ACTIVE_CHAIN_DB), DatabaseFlags::empty())?,
             claim_outpoints: env.create_db(Some(CLAIM_OUTPOINTS_DB), DatabaseFlags::empty())?,
             claims_by_block: env.create_db(Some(CLAIMS_BY_BLOCK_DB), DatabaseFlags::empty())?,
+            claim_evidence: env.create_db(Some(CLAIM_EVIDENCE_DB), DatabaseFlags::empty())?,
             evidence: env.create_db(Some(EVIDENCE_DB), DatabaseFlags::empty())?,
             candidates: env.create_db(Some(CANDIDATES_DB), DatabaseFlags::empty())?,
         })
@@ -483,6 +486,16 @@ impl LmdbBitcoinSpvStore {
         key: BitcoinEvidenceKey,
         payload: &[u8],
     ) -> Result<(), BitcoinEvidenceStoreError> {
+        self.put_evidence_with_limit(txn, key, payload, MAX_BITCOIN_EVIDENCE_CACHE_BYTES)
+    }
+
+    fn put_evidence_with_limit(
+        &self,
+        txn: &mut WriteTransaction,
+        key: BitcoinEvidenceKey,
+        payload: &[u8],
+        cache_limit: usize,
+    ) -> Result<(), BitcoinEvidenceStoreError> {
         if payload.len() > MAX_BITCOIN_EVIDENCE_BYTES {
             return Err(BitcoinEvidenceStoreError::PayloadTooLarge {
                 actual: payload.len(),
@@ -504,8 +517,8 @@ impl LmdbBitcoinSpvStore {
         // validated header databases are separate and are never touched here.
         // Exclude the target key: its old value is already accounted for above.
         let mut resulting_bytes = attempted;
-        if resulting_bytes > MAX_BITCOIN_EVIDENCE_CACHE_BYTES {
-            let mut evictions = Vec::new();
+        let mut evictions = Vec::new();
+        if resulting_bytes > cache_limit {
             {
                 let cursor = txn.open_ro_cursor(self.evidence)?;
                 let mut operation = MDB_FIRST;
@@ -518,7 +531,7 @@ impl LmdbBitcoinSpvStore {
                             }
                             evictions.push((candidate.to_vec(), value.len()));
                             resulting_bytes = resulting_bytes.saturating_sub(value.len());
-                            if resulting_bytes <= MAX_BITCOIN_EVIDENCE_CACHE_BYTES {
+                            if resulting_bytes <= cache_limit {
                                 break;
                             }
                         }
@@ -527,15 +540,15 @@ impl LmdbBitcoinSpvStore {
                     }
                 }
             }
-            for (candidate, _) in evictions {
-                txn.delete(self.evidence, &candidate, None)?;
-            }
         }
-        if resulting_bytes > MAX_BITCOIN_EVIDENCE_CACHE_BYTES {
+        if resulting_bytes > cache_limit {
             return Err(BitcoinEvidenceStoreError::CacheQuotaExceeded {
                 attempted: resulting_bytes,
-                maximum: MAX_BITCOIN_EVIDENCE_CACHE_BYTES,
+                maximum: cache_limit,
             });
+        }
+        for (candidate, _) in evictions {
+            txn.delete(self.evidence, &candidate, None)?;
         }
         txn.put(self.evidence, &key, payload, WriteFlags::empty())?;
         txn.put(
@@ -703,6 +716,37 @@ impl LmdbBitcoinSpvStore {
         })
     }
 
+    /// Return ordered candidate identities without decoding or copying their
+    /// raw transaction payloads.
+    pub fn candidate_keys(
+        &self,
+        txn: &dyn Transaction,
+        bitcoin_genesis_hash: &[u8; 32],
+        account: &[u8; 32],
+    ) -> Result<Vec<BitcoinCandidateKey>, BitcoinCandidateStoreError> {
+        let mut prefix = Vec::with_capacity(CANDIDATE_PREFIX_BYTES);
+        prefix.extend_from_slice(bitcoin_genesis_hash);
+        prefix.extend_from_slice(account);
+        let cursor = txn.open_ro_cursor(self.candidates)?;
+        let mut operation = MDB_SET_RANGE;
+        let mut keys = Vec::new();
+        loop {
+            match cursor.get(
+                (operation == MDB_SET_RANGE).then_some(prefix.as_slice()),
+                None,
+                operation,
+            ) {
+                Ok((Some(key), _)) if key.starts_with(&prefix) => {
+                    keys.push(BitcoinCandidateKey::from_key(key)?);
+                    operation = MDB_NEXT;
+                }
+                Ok(_) | Err(Error::NotFound) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(keys)
+    }
+
     /// Iterate all account candidates for one Bitcoin genesis in database key order.
     pub fn iter_candidates_for_genesis<'txn>(
         &self,
@@ -813,6 +857,85 @@ impl LmdbBitcoinSpvStore {
             WriteFlags::empty(),
         )?;
         Ok(())
+    }
+
+    /// Persist the exact locally verified evidence used by a Fastcoin claim.
+    /// Unlike the replaceable txid cache, this record is keyed by the Fastcoin
+    /// claim block and is written atomically with its outpoint mappings.
+    pub fn put_claim_evidence(
+        &self,
+        txn: &mut WriteTransaction,
+        fastcoin_claim_hash: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<(), Error> {
+        match txn.get(self.claim_evidence, fastcoin_claim_hash) {
+            Ok(_) => Ok(()),
+            Err(Error::NotFound) => txn.put(
+                self.claim_evidence,
+                fastcoin_claim_hash,
+                payload,
+                WriteFlags::NO_OVERWRITE,
+            ),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn get_claim_evidence<'txn>(
+        &self,
+        txn: &'txn dyn Transaction,
+        fastcoin_claim_hash: &[u8; 32],
+    ) -> Result<Option<&'txn [u8]>, Error> {
+        match txn.get(self.claim_evidence, fastcoin_claim_hash) {
+            Ok(payload) => Ok(Some(payload)),
+            Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Return retained evidence records for claims that spent outputs from a
+    /// Bitcoin transaction. Several Fastcoin claim blocks may share a txid.
+    pub fn claim_evidence_for_txid<'txn>(
+        &self,
+        txn: &'txn dyn Transaction,
+        key: BitcoinEvidenceKey,
+    ) -> Result<Vec<&'txn [u8]>, Error> {
+        let evidence_key = key.to_key();
+        let cursor = txn.open_ro_cursor(self.claim_outpoints)?;
+        let mut operation = MDB_SET_RANGE;
+        let mut seen_claims = std::collections::HashSet::new();
+        let mut evidence_records = Vec::new();
+        loop {
+            match cursor.get(Some(&evidence_key), None, operation) {
+                Ok((Some(outpoint_key), claim_hash))
+                    if outpoint_key.len() == OUTPOINT_KEY_BYTES
+                        && outpoint_key.starts_with(&evidence_key) =>
+                {
+                    operation = MDB_NEXT;
+                    let claim_hash: [u8; 32] = claim_hash
+                        .try_into()
+                        .expect("Bitcoin claim mapping values must be 32-byte block hashes");
+                    if seen_claims.insert(claim_hash)
+                        && let Some(payload) = self.get_claim_evidence(txn, &claim_hash)?
+                    {
+                        evidence_records.push(payload);
+                    }
+                }
+                Ok(_) | Err(Error::NotFound) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(evidence_records)
+    }
+
+    pub fn delete_claim_evidence(
+        &self,
+        txn: &mut WriteTransaction,
+        fastcoin_claim_hash: &[u8; 32],
+    ) -> Result<(), Error> {
+        match txn.delete(self.claim_evidence, fastcoin_claim_hash, None) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn evidence_cache_bytes(
@@ -1004,6 +1127,7 @@ impl LmdbBitcoinSpvStore {
                 Err(error) => return Err(error),
             }
         }
+        self.delete_claim_evidence(txn, fastcoin_claim_hash)?;
         Ok(())
     }
 
@@ -1230,6 +1354,81 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(rows, vec![(first, vec![0xaa]), (second, vec![0xbb, 0xcc])]);
+    }
+
+    #[test]
+    fn claim_history_is_separate_from_replaceable_evidence_cache_and_quota_failure_is_atomic() {
+        let fixture = Fixture::new();
+        let key = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [2; 32],
+        };
+        let outpoint = BitcoinOutpointKey {
+            bitcoin_genesis_hash: key.bitcoin_genesis_hash,
+            transaction_id: key.transaction_id,
+            output_index: 0,
+        };
+        let filler = BitcoinEvidenceKey {
+            bitcoin_genesis_hash: [1; 32],
+            transaction_id: [3; 32],
+        };
+        let original = [0xaa; 4];
+        // This history payload is larger than the small cache limit below;
+        // permanent claim records do not consume replaceable-cache quota.
+        let historical = [0xdd; 16];
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_evidence(&mut write, key, &original)
+            .unwrap();
+        fixture
+            .store
+            .put_claim_evidence(&mut write, &[4; 32], &historical)
+            .unwrap();
+        fixture
+            .store
+            .put_claim_evidence(&mut write, &[4; 32], &[0xff])
+            .unwrap();
+        fixture
+            .store
+            .insert_claim_for_outpoint(&mut write, outpoint, &[4; 32])
+            .unwrap();
+        write.commit();
+
+        let mut write = fixture.env.begin_write();
+        fixture
+            .store
+            .put_evidence(&mut write, key, &[0xbb; 4])
+            .unwrap();
+        fixture
+            .store
+            .put_evidence_with_limit(&mut write, filler, &[0xcc; 4], 4)
+            .unwrap();
+        assert!(matches!(
+            fixture.store.put_evidence_with_limit(
+                &mut write,
+                BitcoinEvidenceKey {
+                    bitcoin_genesis_hash: [1; 32],
+                    transaction_id: [5; 32],
+                },
+                &[0xee; 4],
+                3,
+            ),
+            Err(BitcoinEvidenceStoreError::CacheQuotaExceeded { .. })
+        ));
+        fixture.store.delete_evidence(&mut write, key).unwrap();
+        assert_eq!(
+            fixture.store.get_evidence(&write, filler).unwrap(),
+            Some(&[0xcc; 4][..])
+        );
+        write.commit();
+
+        let read = fixture.env.begin_read();
+        assert_eq!(fixture.store.get_evidence(&read, key).unwrap(), None);
+        assert_eq!(
+            fixture.store.get_claim_evidence(&read, &[4; 32]).unwrap(),
+            Some(&historical[..])
+        );
     }
 
     #[test]

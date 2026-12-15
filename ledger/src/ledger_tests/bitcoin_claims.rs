@@ -4,10 +4,10 @@ use bitcoin::{
 };
 use fastcoin_bitcoin_spv::{
     BitcoinEvidence, BitcoinNetwork, BitcoinSpvConfig, BitcoinSpvVerifier, BitcoinTransaction,
-    MerkleProof, SATOSHI_RAW,
+    MerkleProof, SATOSHI_RAW, encode_candidate,
 };
 use rsnano_nullable_lmdb::LmdbEnvironmentFactory;
-use rsnano_store_lmdb::BitcoinOutpointKey;
+use rsnano_store_lmdb::{BitcoinEvidenceKey, BitcoinOutpointKey};
 use rsnano_store_lmdb::{LmdbConfig, SyncStrategy};
 use rsnano_types::{Amount, Block, BlockHash, Link, NetworkType, PrivateKey, TestBlockBuilder};
 use rsnano_work::WorkThresholds;
@@ -208,10 +208,19 @@ fn mine_regtest_header(
     previous: bitcoin::BlockHash,
     time: u32,
 ) -> block::Header {
+    mine_regtest_header_with_root(verifier, previous, time, TxMerkleNode::all_zeros())
+}
+
+fn mine_regtest_header_with_root(
+    verifier: &BitcoinSpvVerifier,
+    previous: bitcoin::BlockHash,
+    time: u32,
+    merkle_root: TxMerkleNode,
+) -> block::Header {
     let mut header = block::Header {
         version: block::Version::from_consensus(1),
         prev_blockhash: previous,
-        merkle_root: TxMerkleNode::all_zeros(),
+        merkle_root,
         time,
         bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
         nonce: 0,
@@ -314,6 +323,20 @@ fn cemented_claim_remains_ledger_truth_after_bitcoin_reorg_excludes_its_proof() 
     let (verifier, claim, evidence) = claim_fixture_with_evidence(&key, SATOSHIS);
     let block = claim_block(&key, &claim, 1);
     let claims = HashMap::from([(block.hash(), claim.clone())]);
+    let evidence_key = BitcoinEvidenceKey {
+        bitcoin_genesis_hash: verifier.genesis_hash().to_byte_array(),
+        transaction_id: claim.link().to_byte_array(),
+    };
+    // Model a concurrent provider/RPC cache update after verification but
+    // before ledger admission. The verified token must carry the exact proof
+    // bytes that admission archives for this claim block.
+    let mut cache_update = ledger.store.begin_write();
+    ledger
+        .store
+        .bitcoin_spv
+        .put_evidence(&mut cache_update, evidence_key, b"replacement candidate")
+        .unwrap();
+    cache_update.commit();
     assert!(
         ledger
             .process_batch_with_claims([(&block, BlockSource::Local)], &claims)
@@ -322,6 +345,17 @@ fn cemented_claim_remains_ledger_truth_after_bitcoin_reorg_excludes_its_proof() 
             .is_ok()
     );
     assert_eq!(ledger.confirm(block.hash()).len(), 1);
+
+    let txn = ledger.store.begin_read();
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_evidence(&txn, block.hash().as_bytes())
+            .unwrap(),
+        Some(encode_candidate(&evidence).unwrap().as_slice())
+    );
+    drop(txn);
 
     let genesis = verifier.genesis_hash();
     let competing_first = mine_regtest_header(&verifier, genesis, 1_296_688_604);
@@ -363,6 +397,142 @@ fn cemented_claim_remains_ledger_truth_after_bitcoin_reorg_excludes_its_proof() 
 }
 
 #[test]
+fn reincluded_transaction_keeps_separate_evidence_for_each_fastcoin_claim() {
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
+    let account_a = PrivateKey::from(8121);
+    let account_b = PrivateKey::from(8122);
+    let verifier = BitcoinSpvVerifier::new(BitcoinSpvConfig {
+        network: BitcoinNetwork::Regtest,
+        minimum_confirmations: 1,
+        provider_endpoints: Vec::new(),
+        discover_providers: false,
+        use_discovered_providers_for_evidence: false,
+    })
+    .unwrap();
+    let outputs = [&account_a, &account_b]
+        .into_iter()
+        .map(|key| {
+            let mut script = vec![0x00, 0x20];
+            script.extend_from_slice(key.public_key().as_bytes());
+            TxOut {
+                value: BitcoinAmount::from_sat(SATOSHIS),
+                script_pubkey: ScriptBuf::from_bytes(script),
+            }
+        })
+        .collect();
+    let transaction = bitcoin::Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: outputs,
+    };
+    let txid = transaction.compute_txid();
+    let raw_transaction = serialize(&transaction);
+    let first_header = mine_regtest_header_with_root(
+        &verifier,
+        verifier.genesis_hash(),
+        1_296_688_603,
+        TxMerkleNode::from_byte_array(txid.to_byte_array()),
+    );
+    let first_evidence = BitcoinEvidence {
+        network: BitcoinNetwork::Regtest,
+        transaction: BitcoinTransaction {
+            claimed_txid: txid,
+            raw_transaction: raw_transaction.clone(),
+        },
+        merkle_proof: MerkleProof {
+            block_height: 1,
+            block_hash: first_header.block_hash(),
+            position: 0,
+            branch: Vec::new(),
+        },
+    };
+    let claim_a = verifier
+        .verify_claim_for_block(
+            &first_evidence,
+            account_a.public_key().as_bytes(),
+            txid,
+            u128::from(SATOSHIS) * SATOSHI_RAW,
+        )
+        .unwrap();
+    let block_a = claim_block(&account_a, &claim_a, 1);
+    let claims_a = HashMap::from([(block_a.hash(), claim_a)]);
+    assert!(
+        ledger
+            .process_batch_with_claims([(&block_a, BlockSource::Local)], &claims_a)
+            .unwrap()[0]
+            .status
+            .is_ok()
+    );
+    assert_eq!(ledger.confirm(block_a.hash()).len(), 1);
+
+    let competing_first = mine_regtest_header_with_root(
+        &verifier,
+        verifier.genesis_hash(),
+        1_296_688_604,
+        TxMerkleNode::from_byte_array(txid.to_byte_array()),
+    );
+    let competing_second =
+        mine_regtest_header(&verifier, competing_first.block_hash(), 1_296_689_204);
+    assert_eq!(verifier.active_hash(1), Some(competing_first.block_hash()));
+    let reincluded_evidence = BitcoinEvidence {
+        network: BitcoinNetwork::Regtest,
+        transaction: BitcoinTransaction {
+            claimed_txid: txid,
+            raw_transaction,
+        },
+        merkle_proof: MerkleProof {
+            block_height: 1,
+            block_hash: competing_first.block_hash(),
+            position: 0,
+            branch: Vec::new(),
+        },
+    };
+    let claim_b = verifier
+        .verify_claim_for_block(
+            &reincluded_evidence,
+            account_b.public_key().as_bytes(),
+            txid,
+            u128::from(SATOSHIS) * SATOSHI_RAW,
+        )
+        .unwrap();
+    let block_b = claim_block(&account_b, &claim_b, 2);
+    let claims_b = HashMap::from([(block_b.hash(), claim_b)]);
+    assert!(
+        ledger
+            .process_batch_with_claims([(&block_b, BlockSource::Local)], &claims_b)
+            .unwrap()[0]
+            .status
+            .is_ok()
+    );
+
+    let txn = ledger.store.begin_read();
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_evidence(&txn, block_a.hash().as_bytes())
+            .unwrap(),
+        Some(encode_candidate(&first_evidence).unwrap().as_slice())
+    );
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_evidence(&txn, block_b.hash().as_bytes())
+            .unwrap(),
+        Some(encode_candidate(&reincluded_evidence).unwrap().as_slice())
+    );
+    assert_eq!(verifier.active_hash(1), Some(competing_first.block_hash()));
+    assert_ne!(first_header.block_hash(), competing_second.block_hash());
+}
+
+#[test]
 fn rollback_claim_removes_outpoint_reservation_without_pending_send() {
     let ledger = Ledger::new_null();
     let key = PrivateKey::from(8102);
@@ -384,6 +554,14 @@ fn rollback_claim_removes_outpoint_reservation_without_pending_send() {
             .unwrap(),
         Some(*block.hash().as_bytes())
     );
+    assert!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_evidence(&txn, block.hash().as_bytes())
+            .unwrap()
+            .is_some()
+    );
     drop(txn);
 
     ledger.roll_back(&block.hash()).unwrap();
@@ -394,6 +572,14 @@ fn rollback_claim_removes_outpoint_reservation_without_pending_send() {
             .store
             .bitcoin_spv
             .get_claim_for_outpoint(&txn, outpoint)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ledger
+            .store
+            .bitcoin_spv
+            .get_claim_evidence(&txn, block.hash().as_bytes())
             .unwrap(),
         None
     );

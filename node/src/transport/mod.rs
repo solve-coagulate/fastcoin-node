@@ -19,6 +19,7 @@ pub(crate) use loopback_channel_adapter::run_loopback_channel_adapter;
 pub use message_flooder::*;
 pub use message_processor::*;
 pub use message_sender::*;
+pub(crate) use network_message_processor::BitcoinAccountSyncTicker;
 pub use network_message_processor::NetworkMessageProcessor;
 pub(crate) use network_threads::*;
 pub use peer_cache_connector::*;

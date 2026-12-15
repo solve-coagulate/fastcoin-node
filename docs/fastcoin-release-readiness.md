@@ -38,6 +38,10 @@ header-sync measurement. The corresponding artifact is
 - [x] Document cemented-claim finality: cemented Fastcoin history remains that
   node's truth across later Bitcoin reorganizations; a new node may reject it
   against its own Bitcoin view.
+- [x] For newly admitted claims, preserve the exact verified Bitcoin
+  transaction and proof under the Fastcoin claim block in a separate LMDB table,
+  outside the replaceable evidence-cache quota. Existing claim rows are not
+  backfilled automatically.
 - [x] Keep the mainnet first-burn flow operator-initiated: the live node
   validates a Bitcoin mainnet burn locally after the configured confirmation
   threshold; no sacrificial mainnet transaction is required for release.

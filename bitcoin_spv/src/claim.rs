@@ -79,6 +79,7 @@ pub struct VerifiedClaim {
     account_public_key: [u8; 32],
     balance_increase: u128,
     outputs: Vec<ClaimOutput>,
+    evidence: BitcoinEvidence,
 }
 
 impl VerifiedClaim {
@@ -92,6 +93,10 @@ impl VerifiedClaim {
 
     pub fn account_public_key(&self) -> [u8; 32] {
         self.account_public_key
+    }
+
+    pub fn evidence(&self) -> &BitcoinEvidence {
+        &self.evidence
     }
 
     pub fn link_bytes(&self) -> [u8; 32] {
@@ -151,6 +156,7 @@ pub(crate) fn bind_verified_claim_to_block(
     account_public_key: [u8; 32],
     block_link: Txid,
     balance_increase: u128,
+    evidence: &BitcoinEvidence,
 ) -> Result<VerifiedClaim, ClaimBlockError> {
     let outputs = match status {
         ClaimStatus::Valid { outputs } => outputs,
@@ -178,6 +184,7 @@ pub(crate) fn bind_verified_claim_to_block(
         account_public_key,
         balance_increase,
         outputs: outputs.clone(),
+        evidence: evidence.clone(),
     })
 }
 

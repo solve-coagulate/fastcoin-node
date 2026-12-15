@@ -323,7 +323,13 @@ impl BitcoinSpvVerifier {
         balance_increase: u128,
     ) -> Result<VerifiedClaim, ClaimBlockError> {
         let status = self.verify_claim(evidence, account_public_key);
-        bind_verified_claim_to_block(&status, *account_public_key, block_link, balance_increase)
+        bind_verified_claim_to_block(
+            &status,
+            *account_public_key,
+            block_link,
+            balance_increase,
+            evidence,
+        )
     }
 
     /// Serialize and validate a typed header received from an untrusted source.

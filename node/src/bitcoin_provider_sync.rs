@@ -17,8 +17,9 @@ use fastcoin_bitcoin_spv::{
     link_bytes_from_txid,
 };
 use rsnano_ledger::Ledger;
-use rsnano_store_lmdb::BitcoinActiveTip;
-use rsnano_store_lmdb::BitcoinEvidenceKey;
+use rsnano_store_lmdb::{
+    BitcoinActiveTip, BitcoinCandidate, BitcoinCandidateKey, BitcoinEvidenceKey,
+};
 use rsnano_types::BlockHash;
 use tokio::{
     runtime::Handle,
@@ -85,12 +86,30 @@ impl BitcoinProviderSync {
         let Some(provider) = create_provider(config)? else {
             return Ok(None);
         };
+        Ok(Some(Self::with_provider(
+            config,
+            verifier,
+            ledger,
+            header_update_lock,
+            unchecked_reenqueuer,
+            provider,
+        )))
+    }
+
+    fn with_provider(
+        config: &BitcoinSpvConfig,
+        verifier: Arc<BitcoinSpvVerifier>,
+        ledger: Arc<Ledger>,
+        header_update_lock: Arc<Mutex<()>>,
+        unchecked_reenqueuer: UncheckedBlockReenqueuer,
+        provider: Arc<FailoverBitcoinProvider>,
+    ) -> Self {
         let header_providers = Arc::new(vec![
             provider.clone();
             MAX_CONCURRENT_PROVIDER_HEADER_FETCHES
         ]);
 
-        Ok(Some(Self {
+        Self {
             network: config.network,
             provider_discovery_enabled: config.discover_providers,
             provider,
@@ -109,7 +128,26 @@ impl BitcoinProviderSync {
             synchronized: Arc::new(AtomicBool::new(false)),
             cancellation: CancellationToken::new(),
             task: Mutex::new(None),
-        }))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_provider_for_test(
+        config: &BitcoinSpvConfig,
+        verifier: Arc<BitcoinSpvVerifier>,
+        ledger: Arc<Ledger>,
+        header_update_lock: Arc<Mutex<()>>,
+        unchecked_reenqueuer: UncheckedBlockReenqueuer,
+        provider: Arc<FailoverBitcoinProvider>,
+    ) -> Self {
+        Self::with_provider(
+            config,
+            verifier,
+            ledger,
+            header_update_lock,
+            unchecked_reenqueuer,
+            provider,
+        )
     }
 
     pub(crate) fn start(&self, runtime: &Handle) {
@@ -359,6 +397,25 @@ impl BitcoinProviderSync {
                 let store = &ledger.store.bitcoin_spv;
                 let mut txn = ledger.store.begin_write();
                 store.put_evidence(&mut txn, key, &payload)?;
+                let candidate_key = BitcoinCandidateKey {
+                    bitcoin_genesis_hash: key.bitcoin_genesis_hash,
+                    account: account_public_key,
+                    transaction_id: key.transaction_id,
+                };
+                let announcement = store
+                    .get_candidate(&txn, candidate_key)
+                    .ok()
+                    .flatten()
+                    .map(|candidate| candidate.account_announcement)
+                    .unwrap_or_default();
+                let _ = store.put_candidate(
+                    &mut txn,
+                    candidate_key,
+                    &BitcoinCandidate {
+                        raw_transaction: evidence.transaction.raw_transaction.clone(),
+                        account_announcement: announcement,
+                    },
+                );
                 txn.commit();
                 let dependency = BlockHash::from_bytes(link_bytes_from_txid(txid));
                 unchecked_reenqueuer
