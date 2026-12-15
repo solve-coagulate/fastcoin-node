@@ -2,7 +2,7 @@
 
 ## macOS node and wallet runs
 
-- `nano/node/transport/tcp_channel.cpp` applies Clang's `optnone` attribute to `tcp_channel::start_sending()`, `run_sending()`, and `send_one()` as a workaround for the optimization-sensitive multi-I/O-thread crash.
-- The three-function workaround is promising, not confirmed as a durable fix on this branch: it was tested on Nano V28.2, where a four-thread mainnet run stayed up for 26m55s but did not sync the ledger. Do not remove these attributes without repeating the crash investigation.
-- For macOS builds without these attributes, or when stability is uncertain, use one node I/O thread: set `NANO_IO_THREADS=1` and, with a dedicated data directory, `io_threads = 1` in `[node]` in `config-node.toml`.
+- The experimental `NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND` CMake option (off by default) applies Clang's `optnone` attribute to three TCP send coroutines and is limited to Apple Clang on macOS.
+- A multi-I/O-thread coroutine crash was reproduced on one Intel Mac setup. If a similar issue occurs on macOS, this opt-in workaround may be investigated; do not assume it is needed on other Macs or treat it as a confirmed fix. Evidence so far comes from a separate Nano V28.2 source, not this Fastcoin branch.
+- Always launch Fastcoin GUI wallets and daemon nodes on macOS with one node I/O thread, including when this option is enabled: set `NANO_IO_THREADS=1` and, with a dedicated data directory, `io_threads = 1` in `[node]` in `config-node.toml`.
 - Before reporting a macOS node as running, confirm its effective I/O thread count from the startup log or configuration.

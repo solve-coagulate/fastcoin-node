@@ -45,8 +45,9 @@ void nano::transport::tcp_channel::start ()
 	});
 }
 
-// TODO: Remove this optimization workaround once the multi-I/O-thread coroutine crash is fixed and covered by regression testing.
-#if defined (__clang__)
+// FIXME: Investigate the macOS multi-I/O-thread coroutine crash before removing this opt-in workaround.
+// See docs/investigations/multi-io-thread-crash.md and NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND in CMakeLists.txt.
+#if defined (NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND) && defined (__clang__)
 __attribute__ ((optnone))
 #endif
 asio::awaitable<void> nano::transport::tcp_channel::start_sending (nano::async::condition & condition)
@@ -116,8 +117,7 @@ bool nano::transport::tcp_channel::send_buffer_impl (nano::shared_const_buffer c
 	return false;
 }
 
-// TODO: Remove this optimization workaround once the multi-I/O-thread coroutine crash is fixed and covered by regression testing.
-#if defined (__clang__)
+#if defined (NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND) && defined (__clang__)
 __attribute__ ((optnone))
 #endif
 asio::awaitable<void> nano::transport::tcp_channel::run_sending (nano::async::condition & condition)
@@ -150,8 +150,7 @@ asio::awaitable<void> nano::transport::tcp_channel::run_sending (nano::async::co
 	}
 }
 
-// TODO: Remove this optimization workaround once the multi-I/O-thread coroutine crash is fixed and covered by regression testing.
-#if defined (__clang__)
+#if defined (NANO_MACOS_TCP_SEND_COROUTINE_OPTNONE_WORKAROUND) && defined (__clang__)
 __attribute__ ((optnone))
 #endif
 asio::awaitable<boost::system::error_code> nano::transport::tcp_channel::send_one (traffic_type type, tcp_channel_queue::entry_t const & item)
