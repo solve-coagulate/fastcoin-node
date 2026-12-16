@@ -86,7 +86,8 @@ bool meets_regtest_pow (nano::bitcoin::hash_bytes const & hash)
 	for (size_t i = hash.size (); i > 0; --i)
 	{
 		auto const index = i - 1;
-		auto const target_byte = index == 31 ? uint8_t{ 0x7f } : index >= 29 ? uint8_t{ 0xff } : uint8_t{ 0 };
+		auto const target_byte = index == 31 ? uint8_t{ 0x7f } : index >= 29 ? uint8_t{ 0xff }
+																			 : uint8_t{ 0 };
 		if (hash[index] != target_byte)
 			return hash[index] < target_byte;
 	}
@@ -415,8 +416,14 @@ public:
 				client.join ();
 	}
 
-	uint16_t port () const { return bound_port; }
-	bool claim_request_sequence_valid () const { return verbose_seen && merkle_seen && raw_seen; }
+	uint16_t port () const
+	{
+		return bound_port;
+	}
+	bool claim_request_sequence_valid () const
+	{
+		return verbose_seen && merkle_seen && raw_seen;
+	}
 
 	void rethrow ()
 	{
