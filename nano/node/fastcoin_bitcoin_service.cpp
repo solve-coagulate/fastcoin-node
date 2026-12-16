@@ -234,8 +234,8 @@ private:
 		asio::steady_timer deadline{ io, std::chrono::milliseconds{ timeout_ms } };
 		auto finish = [&] (boost::system::error_code const & ec) {
 			result_ec = ec;
+			// Drain the cancelled timer handler before its stack captures expire.
 			deadline.cancel ();
-			io.stop ();
 		};
 		deadline.async_wait ([&] (boost::system::error_code const & ec) {
 			if (!ec)
