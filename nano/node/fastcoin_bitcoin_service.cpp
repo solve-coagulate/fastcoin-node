@@ -372,7 +372,11 @@ private:
 		}
 		catch (...)
 		{
+			// Cancel and drain outstanding handlers while their stack captures are alive.
+			deadline.cancel ();
 			close ();
+			io.restart ();
+			io.run ();
 			throw;
 		}
 		if (timed_out || result_ec)
