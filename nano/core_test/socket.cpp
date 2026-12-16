@@ -20,6 +20,39 @@
 
 using namespace std::chrono_literals;
 
+TEST (socket, operations_after_close_complete)
+{
+	nano::test::system system;
+	auto node = system.add_node ();
+	auto socket = std::make_shared<nano::transport::tcp_socket> (*node);
+	socket->close ();
+	ASSERT_TIMELY (5s, socket->is_closed ());
+
+	auto connect = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto read = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto write = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto connect_result = connect->get_future ();
+	auto read_result = read->get_future ();
+	auto write_result = write->get_future ();
+
+	socket->async_connect ({ boost::asio::ip::address_v6::loopback (), 1 }, [connect] (auto const & ec) {
+		connect->set_value (ec);
+	});
+	socket->async_read (std::make_shared<std::vector<uint8_t>> (1), 1, [read] (auto const & ec, size_t) {
+		read->set_value (ec);
+	});
+	socket->async_write (nano::shared_const_buffer{ uint8_t{ 1 } }, [write] (auto const & ec, size_t) {
+		write->set_value (ec);
+	});
+
+	ASSERT_TIMELY (5s, connect_result.wait_for (0s) == std::future_status::ready);
+	ASSERT_TIMELY (5s, read_result.wait_for (0s) == std::future_status::ready);
+	ASSERT_TIMELY (5s, write_result.wait_for (0s) == std::future_status::ready);
+	EXPECT_EQ (connect_result.get (), boost::asio::error::operation_aborted);
+	EXPECT_EQ (read_result.get (), boost::asio::error::operation_aborted);
+	EXPECT_EQ (write_result.get (), boost::asio::error::operation_aborted);
+}
+
 TEST (socket_functions, limited_subnet_address)
 {
 	auto address = boost::asio::ip::make_address ("a41d:b7b2:8298:cf45:672e:bd1a:e7fb:f713");
