@@ -14,11 +14,10 @@ nano::transport::tcp_channel::tcp_channel (nano::node & node_a, std::shared_ptr<
 	channel (node_a),
 	socket{ socket_a },
 	strand{ node_a.io_ctx.get_executor () },
-	sending_task{ strand }
+	send_timer{ strand }
 {
 	remote_endpoint = socket_a->remote_endpoint ();
 	local_endpoint = socket_a->local_endpoint ();
-	start ();
 }
 
 nano::transport::tcp_channel::~tcp_channel ()
@@ -28,43 +27,9 @@ nano::transport::tcp_channel::~tcp_channel ()
 
 void nano::transport::tcp_channel::close ()
 {
-	stop ();
-	socket->close ();
-	closed = true;
-}
-
-void nano::transport::tcp_channel::start ()
-{
-	sending_task = nano::async::task (strand, [this] (nano::async::condition & condition) {
-		return start_sending (condition); // This is not a coroutine, but a corotuine factory
-	});
-}
-
-asio::awaitable<void> nano::transport::tcp_channel::start_sending (nano::async::condition & condition)
-{
-	debug_assert (strand.running_in_this_thread ());
-	try
+	if (!closed.exchange (true))
 	{
-		co_await run_sending (condition);
-	}
-	catch (boost::system::system_error const & ex)
-	{
-		// Operation aborted is expected when cancelling the acceptor
-		debug_assert (ex.code () == asio::error::operation_aborted);
-	}
-	debug_assert (strand.running_in_this_thread ());
-}
-
-void nano::transport::tcp_channel::stop ()
-{
-	if (sending_task.running ())
-	{
-		// Node context must be running to gracefully stop async tasks
-		debug_assert (!node.io_ctx.stopped ());
-		// Ensure that we are not trying to await the task while running on the same thread / io_context
-		debug_assert (!node.io_ctx.get_executor ().running_in_this_thread ());
-		sending_task.cancel ();
-		sending_task.join ();
+		socket->close ();
 	}
 }
 
@@ -87,7 +52,14 @@ bool nano::transport::tcp_channel::send_impl (nano::message const & message, nan
 		node.stats.inc (nano::stat::type::tcp_channel, nano::stat::detail::queued, nano::stat::dir::out);
 		node.stats.inc (nano::stat::type::tcp_channel_queued, to_stat_detail (type), nano::stat::dir::out);
 
-		sending_task.notify (); // Wake up the sending task
+		// Only access sender state on the strand. The weak pointer lets a
+		// disconnected channel be destroyed while a retry is pending.
+		asio::post (strand, [weak = weak_from_this ()] () {
+			if (auto self = weak.lock ())
+			{
+				self->pump_sending ();
+			}
+		});
 
 		return true;
 	}
@@ -101,64 +73,87 @@ bool nano::transport::tcp_channel::send_impl (nano::message const & message, nan
 	return false;
 }
 
-asio::awaitable<void> nano::transport::tcp_channel::run_sending (nano::async::condition & condition)
+void nano::transport::tcp_channel::retry_sending ()
 {
-	while (!co_await nano::async::cancelled ())
+	debug_assert (strand.running_in_this_thread ());
+	if (retry_pending || closed)
 	{
-		debug_assert (strand.running_in_this_thread ());
-
-		auto next_batch = [this] () {
-			const size_t max_batch = 8; // TODO: Make this configurable
-			nano::lock_guard<nano::mutex> lock{ mutex };
-			return queue.next_batch (max_batch);
-		};
-
-		if (auto batch = next_batch (); !batch.empty ())
+		return;
+	}
+	retry_pending = true;
+	send_timer.expires_after (std::chrono::milliseconds{ 100 });
+	send_timer.async_wait ([weak = weak_from_this ()] (boost::system::error_code const & ec) {
+		if (auto self = weak.lock ())
 		{
-			for (auto const & [type, item] : batch)
+			self->retry_pending = false;
+			if (!ec)
 			{
-				co_await send_one (type, item);
+				self->pump_sending ();
 			}
 		}
-		else
+	});
+}
+
+void nano::transport::tcp_channel::pump_sending ()
+{
+	debug_assert (strand.running_in_this_thread ());
+	if (closed || retry_pending)
+	{
+		return;
+	}
+
+	for (size_t count = 0; count < 8 && !closed; ++count)
+	{
+		if (!pending_send)
 		{
-			co_await condition.wait ();
+			nano::lock_guard<nano::mutex> lock{ mutex };
+			if (queue.empty ())
+			{
+				return;
+			}
+			pending_send = queue.next ();
 		}
+
+		auto const & [type, item] = *pending_send;
+		if (socket->full ())
+		{
+			node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_socket, nano::stat::dir::out);
+			retry_sending ();
+			return;
+		}
+
+		constexpr size_t bandwidth_chunk = 128 * 1024;
+		auto const size = item.first.size ();
+		while (allocated_bandwidth < size)
+		{
+			if (!node.outbound_limiter.should_pass (bandwidth_chunk, type))
+			{
+				node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+				retry_sending ();
+				return;
+			}
+			allocated_bandwidth += bandwidth_chunk;
+		}
+		allocated_bandwidth -= size;
+		send_one (type, item);
+		pending_send.reset ();
+	}
+
+	if (!closed)
+	{
+		asio::post (strand, [weak = weak_from_this ()] () {
+			if (auto self = weak.lock ())
+			{
+				self->pump_sending ();
+			}
+		});
 	}
 }
 
-asio::awaitable<void> nano::transport::tcp_channel::send_one (traffic_type type, tcp_channel_queue::entry_t const & item)
+void nano::transport::tcp_channel::send_one (traffic_type type, tcp_channel_queue::entry_t const & item)
 {
 	debug_assert (strand.running_in_this_thread ());
-
 	auto const & [buffer, callback] = item;
-	auto const size = buffer.size ();
-
-	// Wait for socket
-	while (socket->full ())
-	{
-		node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_socket, nano::stat::dir::out);
-		co_await nano::async::sleep_for (100ms); // TODO: Exponential backoff
-	}
-
-	// Wait for bandwidth
-	// This is somewhat inefficient
-	// The performance impact *should* be mitigated by the fact that we allocate it in larger chunks, so this happens relatively infrequently
-	const size_t bandwidth_chunk = 128 * 1024; // TODO: Make this configurable
-	while (allocated_bandwidth < size)
-	{
-		// TODO: Consider implementing a subsribe/notification mechanism for bandwidth allocation
-		if (node.outbound_limiter.should_pass (bandwidth_chunk, type)) // Allocate bandwidth in larger chunks
-		{
-			allocated_bandwidth += bandwidth_chunk;
-		}
-		else
-		{
-			node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
-			co_await nano::async::sleep_for (100ms); // TODO: Exponential backoff
-		}
-	}
-	allocated_bandwidth -= size;
 
 	node.stats.inc (nano::stat::type::tcp_channel, nano::stat::detail::send, nano::stat::dir::out);
 	node.stats.inc (nano::stat::type::tcp_channel_send, to_stat_detail (type), nano::stat::dir::out);

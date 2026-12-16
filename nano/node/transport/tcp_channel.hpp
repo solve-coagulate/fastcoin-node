@@ -69,12 +69,9 @@ protected:
 	bool send_impl (nano::message const &, nano::transport::traffic_type, nano::transport::channel::callback_t) override;
 
 private:
-	void start ();
-	void stop ();
-
-	asio::awaitable<void> start_sending (nano::async::condition &);
-	asio::awaitable<void> run_sending (nano::async::condition &);
-	asio::awaitable<void> send_one (traffic_type, tcp_channel_queue::entry_t const &);
+	void pump_sending ();
+	void retry_sending ();
+	void send_one (traffic_type, tcp_channel_queue::entry_t const &);
 
 public:
 	std::shared_ptr<nano::transport::tcp_socket> socket;
@@ -84,7 +81,9 @@ private:
 	nano::endpoint local_endpoint;
 
 	nano::async::strand strand;
-	nano::async::task sending_task;
+	asio::steady_timer send_timer;
+	std::optional<tcp_channel_queue::value_t> pending_send;
+	bool retry_pending{ false };
 
 	mutable nano::mutex mutex;
 	tcp_channel_queue queue;
