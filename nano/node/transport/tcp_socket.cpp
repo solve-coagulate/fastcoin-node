@@ -33,6 +33,7 @@ nano::transport::tcp_socket::tcp_socket (nano::node & node_a, boost::asio::ip::t
 	timeout{ std::numeric_limits<uint64_t>::max () },
 	last_completion_time_or_init{ nano::seconds_since_epoch () },
 	last_receive_time_or_init{ nano::seconds_since_epoch () },
+	last_send_time_or_init{ nano::seconds_since_epoch () },
 	default_timeout{ node_a.config.tcp_io_timeout },
 	silent_connection_tolerance_time{ node_a.network_params.network.silent_connection_tolerance_time }
 {
@@ -78,6 +79,8 @@ void nano::transport::tcp_socket::async_connect (nano::tcp_endpoint const & endp
 			else
 			{
 				this_l->set_last_completion ();
+				this_l->set_last_receive_time ();
+				this_l->set_last_send_time ();
 				{
 					// Best effort attempt to get endpoint address
 					boost::system::error_code ec;
@@ -214,6 +217,7 @@ void nano::transport::tcp_socket::write_queued_messages ()
 		{
 			node_l->stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::out, size, /* aggregate all */ true);
 			this_l->set_last_completion ();
+			this_l->set_last_send_time ();
 		}
 
 		if (next.callback)
@@ -265,6 +269,11 @@ void nano::transport::tcp_socket::set_last_receive_time ()
 	last_receive_time_or_init = nano::seconds_since_epoch ();
 }
 
+void nano::transport::tcp_socket::set_last_send_time ()
+{
+	last_send_time_or_init = nano::seconds_since_epoch ();
+}
+
 void nano::transport::tcp_socket::ongoing_checkup ()
 {
 	auto node_l = node_w.lock ();
@@ -296,8 +305,13 @@ void nano::transport::tcp_socket::ongoing_checkup ()
 		nano::seconds_t now = nano::seconds_since_epoch ();
 		auto condition_to_disconnect{ false };
 
-		// if this is a server socket, and no data is received for silent_connection_tolerance_time seconds then disconnect
-		if (this_l->endpoint_type () == socket_endpoint::server && (now - this_l->last_receive_time_or_init) > static_cast<uint64_t> (this_l->silent_connection_tolerance_time.count ()))
+		// A zero threshold disables silence checks. Ignore unset timestamps.
+		auto const silence_threshold = this_l->silent_connection_tolerance_time.count ();
+		auto const last_receive = this_l->last_receive_time_or_init.load ();
+		auto const last_send = this_l->last_send_time_or_init.load ();
+		if (silence_threshold > 0 &&
+		((last_receive > 0 && now >= last_receive && now - last_receive > static_cast<uint64_t> (silence_threshold)) ||
+		(last_send > 0 && now >= last_send && now - last_send > static_cast<uint64_t> (silence_threshold))))
 		{
 			node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_silent_connection_drop, nano::stat::dir::in);
 

@@ -170,6 +170,9 @@ protected:
 	 */
 	std::atomic<nano::seconds_t> last_receive_time_or_init;
 
+	/** Timestamp of the last successful send or connection. */
+	std::atomic<nano::seconds_t> last_send_time_or_init;
+
 	/** Flag that is set when cleanup decides to close the socket due to timeout.
 	 *  NOTE: Currently used by tcp_server::timeout() but I suspect that this and tcp_server::timeout() are not needed.
 	 */
@@ -193,6 +196,7 @@ protected:
 	void set_default_timeout ();
 	void set_last_completion ();
 	void set_last_receive_time ();
+	void set_last_send_time ();
 	void ongoing_checkup ();
 	void read_impl (std::shared_ptr<std::vector<uint8_t>> const & data_a, std::size_t size_a, std::function<void (boost::system::error_code const &, std::size_t)> callback_a);
 
