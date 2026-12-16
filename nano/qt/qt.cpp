@@ -227,13 +227,13 @@ private:
 		for (std::size_t i = 0; i < rows.size (); ++i)
 		{
 			auto const & deposit = rows[i].deposit;
-			auto const state = rows[i].stale                                                ? QStringLiteral ("Stale · refresh to verify")
-			: deposit.claimed_output_count == deposit.output_count                          ? QStringLiteral ("Claimed")
-			: !deposit.claim_eligible                                               ? QStringLiteral ("Invalid matching output")
-			: deposit.mature                                                        ? QStringLiteral ("Ready to claim")
-			: deposit.proof_verified                                                ? QStringLiteral ("%1 confirmations").arg (deposit.confirmations)
-			: deposit.provider_reports_confirmed                                    ? QStringLiteral ("Bitcoin proof pending")
-																					: QStringLiteral ("0 confirmations");
+			auto const state = rows[i].stale                       ? QStringLiteral ("Stale · refresh to verify")
+			: deposit.claimed_output_count == deposit.output_count ? QStringLiteral ("Claimed")
+			: !deposit.claim_eligible                              ? QStringLiteral ("Invalid matching output")
+			: deposit.mature                                       ? QStringLiteral ("Ready to claim")
+			: deposit.proof_verified                               ? QStringLiteral ("%1 confirmations").arg (deposit.confirmations)
+			: deposit.provider_reports_confirmed                   ? QStringLiteral ("Bitcoin proof pending")
+																   : QStringLiteral ("0 confirmations");
 			auto const txid = QString::fromStdString (deposit.txid.to_string ());
 			auto const text = QStringLiteral ("%1 sats · %2 unclaimed · %3 output(s) · %4 · %5…")
 							  .arg (static_cast<qulonglong> (deposit.satoshis))
@@ -265,7 +265,7 @@ private:
 		loading = false;
 		if (scan_incomplete)
 			status.setText (rows.empty () ? "Bitcoin deposit scan incomplete. Refresh to try again."
-			: "Showing partial Bitcoin deposits; the scan did not finish. Refresh to retry.");
+										  : "Showing partial Bitcoin deposits; the scan did not finish. Refresh to retry.");
 		else if (!page.providers_available && rows.empty ())
 		{
 			if (auto owner = wallet.lock (); owner && owner->node.config.fastcoin_bitcoin_enabled
@@ -322,7 +322,7 @@ private:
 		using verdict_status = nano::fastcoin::claim_verification_status;
 		auto verdict = verdict_status::invalid;
 		if (auto owner = wallet.lock (); owner && !claiming && row && !row->stale && row->deposit.claim_eligible
-		&& row->deposit.claimed_output_count < row->deposit.output_count)
+			&& row->deposit.claimed_output_count < row->deposit.output_count)
 		{
 			if (row->deposit.proof_verified)
 				verdict = row->deposit.mature ? verdict_status::valid : verdict_status::valid_immature;
