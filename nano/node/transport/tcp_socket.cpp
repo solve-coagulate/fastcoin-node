@@ -161,7 +161,6 @@ auto nano::transport::tcp_socket::run_checkup () -> asio::awaitable<void>
 				break; // Cancelled, the socket is closing
 			}
 
-			timestamp += sleep_duration.count ();
 		}
 	}
 }
@@ -178,55 +177,47 @@ bool nano::transport::tcp_socket::checkup ()
 			return false; // Bad
 		}
 
-		debug_assert (timestamp >= read_timestamp);
-		debug_assert (timestamp >= write_timestamp);
-		debug_assert (timestamp >= last_receive);
-		debug_assert (timestamp >= last_send);
+		auto const now = clock::now ();
+		auto const io_threshold = node.config.tcp->io_timeout;
+		auto const silence_threshold = node.config.tcp->silent_timeout;
+		auto age = [now] (clock::time_point since) {
+			return std::chrono::duration_cast<std::chrono::seconds> (now - since);
+		};
 
-		std::chrono::seconds const io_threshold = node.config.tcp->io_timeout;
-		std::chrono::seconds const silence_threshold = node.config.tcp->silent_timeout;
-
-		// Timeout threshold of 0 indicates no timeout
 		if (io_threshold.count () > 0)
 		{
-			if (read_timestamp > 0 && timestamp - read_timestamp > io_threshold.count ())
+			if (read_started != clock::time_point{} && age (read_started) > io_threshold)
 			{
 				node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::timeout);
 				node.stats.inc (nano::stat::type::tcp_socket_timeout, nano::stat::detail::timeout_receive);
 				node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_io_timeout_drop, nano::stat::dir::in);
-
 				timed_out = true;
-				return false; // Bad
+				return false;
 			}
-			if (write_timestamp > 0 && timestamp - write_timestamp > io_threshold.count ())
+			if (write_started != clock::time_point{} && age (write_started) > io_threshold)
 			{
 				node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::timeout);
 				node.stats.inc (nano::stat::type::tcp_socket_timeout, nano::stat::detail::timeout_send);
 				node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_io_timeout_drop, nano::stat::dir::out);
-
 				timed_out = true;
-				return false; // Bad
+				return false;
 			}
 		}
-		if (silence_threshold.count () > 0)
+		if (silence_threshold.count () > 0 && (age (last_receive) > silence_threshold || age (last_send) > silence_threshold))
 		{
-			if ((timestamp - last_receive) > silence_threshold.count () || (timestamp - last_send) > silence_threshold.count ())
-			{
-				node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::timeout);
-				node.stats.inc (nano::stat::type::tcp_socket_timeout, nano::stat::detail::timeout_silence);
-				node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_silent_connection_drop, nano::stat::dir::in);
-
-				timed_out = true;
-				return false; // Bad
-			}
+			node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::timeout);
+			node.stats.inc (nano::stat::type::tcp_socket_timeout, nano::stat::detail::timeout_silence);
+			node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_silent_connection_drop, nano::stat::dir::in);
+			timed_out = true;
+			return false;
 		}
 	}
 	else // Not connected yet
 	{
 		auto const now = std::chrono::steady_clock::now ();
-		auto const cutoff = now - node.config.tcp->connect_timeout;
+		auto const elapsed = std::chrono::duration_cast<std::chrono::seconds> (now - time_created);
 
-		if (time_created < cutoff)
+		if (elapsed > node.config.tcp->connect_timeout)
 		{
 			node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::timeout);
 			node.stats.inc (nano::stat::type::tcp_socket_timeout, nano::stat::detail::timeout_connect);
@@ -244,11 +235,26 @@ auto nano::transport::tcp_socket::co_connect_impl (nano::endpoint endpoint) -> a
 {
 	debug_assert (strand.running_in_this_thread ());
 	debug_assert (endpoint_type == socket_endpoint::client);
-	debug_assert (!raw_socket.is_open ());
-	debug_assert (connect_in_progress.exchange (true) == false);
+	if (closed)
+	{
+		co_return asio::error::operation_aborted;
+	}
+	if (connect_in_progress.exchange (true))
+	{
+		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+	}
+	if (raw_socket.is_open ())
+	{
+		connect_in_progress = false;
+		co_return asio::error::already_connected;
+	}
 
 	auto const result = co_await raw_socket.async_connect (endpoint, nano::async::use_result);
-	debug_assert (connect_in_progress.exchange (false) == true);
+	connect_in_progress = false;
+	if (closed)
+	{
+		co_return asio::error::operation_aborted;
+	}
 
 	if (!result)
 	{
@@ -269,7 +275,8 @@ auto nano::transport::tcp_socket::co_connect_impl (nano::endpoint endpoint) -> a
 	remote_endpoint = raw_socket.remote_endpoint (ec_ignored);
 
 	connected = true; // Mark as connected
-	time_connected = std::chrono::steady_clock::now ();
+	time_connected = clock::now ();
+	last_send = last_receive = time_connected.load ();
 
 	node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_success);
 	node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::connect_success);
@@ -311,13 +318,20 @@ boost::system::error_code nano::transport::tcp_socket::blocking_connect (nano::e
 auto nano::transport::tcp_socket::co_read (nano::shared_buffer buffer, size_t target_size) -> asio::awaitable<nano::io_result<void>>
 {
 	debug_assert (strand.running_in_this_thread ());
-	debug_assert (read_in_progress.exchange (true) == false);
+	if (closed)
+	{
+		co_return asio::error::operation_aborted;
+	}
+	if (read_in_progress.exchange (true))
+	{
+		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+	}
 	release_assert (target_size <= buffer->size (), "read buffer size mismatch");
 
-	read_timestamp = timestamp;
+	read_started = clock::now ();
 	auto const size_read = co_await asio::async_read (raw_socket, asio::buffer (buffer->data (), target_size), nano::async::use_result);
-	read_timestamp = 0;
-	debug_assert (read_in_progress.exchange (false) == true);
+	read_started = {};
+	read_in_progress = false;
 
 	if (!size_read)
 	{
@@ -334,7 +348,7 @@ auto nano::transport::tcp_socket::co_read (nano::shared_buffer buffer, size_t ta
 	// Callers take the whole buffer as read, so a completed read must have filled it
 	release_assert (*size_read == target_size, "read completed without filling the buffer");
 
-	last_receive = timestamp;
+	last_receive = clock::now ();
 	node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::in, *size_read);
 
 	co_return nano::io_success ();
@@ -356,13 +370,20 @@ boost::system::error_code nano::transport::tcp_socket::blocking_read (nano::shar
 auto nano::transport::tcp_socket::co_write (nano::shared_buffer buffer, size_t target_size) -> asio::awaitable<nano::io_result<void>>
 {
 	debug_assert (strand.running_in_this_thread ());
-	debug_assert (write_in_progress.exchange (true) == false);
+	if (closed)
+	{
+		co_return asio::error::operation_aborted;
+	}
+	if (write_in_progress.exchange (true))
+	{
+		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+	}
 	release_assert (target_size <= buffer->size (), "write buffer size mismatch");
 
-	write_timestamp = timestamp;
+	write_started = clock::now ();
 	auto const size_written = co_await asio::async_write (raw_socket, asio::buffer (buffer->data (), target_size), nano::async::use_result);
-	write_timestamp = 0;
-	debug_assert (write_in_progress.exchange (false) == true);
+	write_started = {};
+	write_in_progress = false;
 
 	if (!size_written)
 	{
@@ -378,7 +399,7 @@ auto nano::transport::tcp_socket::co_write (nano::shared_buffer buffer, size_t t
 
 	debug_assert (*size_written == target_size);
 
-	last_send = timestamp;
+	last_send = clock::now ();
 	node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::out, *size_written);
 
 	co_return nano::io_success ();

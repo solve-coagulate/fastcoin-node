@@ -54,6 +54,9 @@ public:
 
 	// Attempts to consume tokens; returns true when granted
 	bool consume (std::size_t tokens = 1, clock::time_point now = clock::now ());
+
+	// Consume only the tokens available now, without borrowing from future refills.
+	std::size_t consume_up_to (std::size_t tokens, clock::time_point now = clock::now ());
 	// Checks whether tokens could be consumed right now, without consuming
 	bool can_consume (std::size_t tokens = 1, clock::time_point now = clock::now ()) const;
 	// Time until `tokens` become consumable; zero if consumable now
@@ -118,6 +121,12 @@ public:
 			return { true };
 		}
 		return { false, bucket.time_to_consume (tokens, now) };
+	}
+
+	std::size_t consume_up_to (std::size_t tokens, clock::time_point now = clock::now ())
+	{
+		nano::lock_guard<Mutex> guard{ mutex };
+		return bucket.consume_up_to (tokens, now);
 	}
 
 	// Convenience wrapper when the retry hint is not needed

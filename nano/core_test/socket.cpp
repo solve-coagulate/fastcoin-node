@@ -17,6 +17,27 @@
 
 using namespace std::chrono_literals;
 
+TEST (socket, overlapping_reads_are_rejected)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	nano::test::peer_listener listener{ node };
+	auto socket = std::make_shared<nano::transport::tcp_socket> (node);
+	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
+
+	auto buffer = std::make_shared<std::vector<uint8_t>> (1);
+	auto first = asio::co_spawn (socket->get_strand (), socket->co_read (buffer, 1), asio::use_future);
+	auto second = asio::co_spawn (socket->get_strand (), socket->co_read (buffer, 1), asio::use_future);
+	ASSERT_EQ (second.wait_for (5s), std::future_status::ready);
+	auto const rejected = second.get ();
+	ASSERT_FALSE (rejected);
+	EXPECT_EQ (rejected.error (), boost::system::errc::make_error_code (boost::system::errc::operation_in_progress));
+
+	socket->close ();
+	ASSERT_EQ (first.wait_for (5s), std::future_status::ready);
+	EXPECT_FALSE (first.get ());
+}
+
 /*
  * A connection that carries no traffic is closed once the silence timeout passes, and counted as a silent drop rather than an I/O timeout.
  * The test peer is not a node socket, so the node's side of the connection is the only socket counted

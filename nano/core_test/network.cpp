@@ -39,11 +39,52 @@
 #include <variant>
 #include <vector>
 
+#include <future>
+
 using namespace std::chrono_literals;
 
 /*
  * A configured peering port is the port the network and the listener report
  */
+TEST (network, channel_bandwidth_progress_and_close)
+{
+	nano::test::system system (2);
+	auto & node = *system.nodes[0];
+	ASSERT_TIMELY_EQ (5s, node.network.size (), 1);
+	auto channel = node.network.list ().front ();
+	nano::messages::keepalive const message{ nano::dev::network_params.network };
+	auto const bootstrap = nano::transport::traffic_type::bootstrap_server;
+	ASSERT_GT (message.to_shared_const_buffer ().size (), 64);
+	node.outbound_limiter.reset (nano::rate_limit{ 64, 1.0 }, bootstrap);
+	node.outbound_limiter.consume_up_to (64, bootstrap);
+	auto const waits = node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+
+	auto result = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto completion = result->get_future ();
+	ASSERT_TRUE (channel->send (message, bootstrap, [result] (auto const & ec) { result->set_value (ec); }));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > waits);
+
+	auto generic = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto generic_result = generic->get_future ();
+	ASSERT_TRUE (channel->send (message, nano::transport::traffic_type::test, [generic] (auto const & ec) { generic->set_value (ec); }));
+	ASSERT_TIMELY (5s, generic_result.wait_for (0s) == std::future_status::ready);
+	EXPECT_FALSE (generic_result.get ());
+	ASSERT_TIMELY (10s, completion.wait_for (0s) == std::future_status::ready);
+	EXPECT_FALSE (completion.get ());
+
+	// A stalled send and its queued successors must complete when the channel closes.
+	node.outbound_limiter.reset (nano::rate_limit{ 1, 1.0 }, bootstrap);
+	node.outbound_limiter.consume_up_to (1, bootstrap);
+	auto const previous = node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+	auto aborted = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto aborted_result = aborted->get_future ();
+	ASSERT_TRUE (channel->send (message, bootstrap, [aborted] (auto const & ec) { aborted->set_value (ec); }));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > previous);
+	channel->close ();
+	ASSERT_TIMELY (5s, aborted_result.wait_for (0s) == std::future_status::ready);
+	EXPECT_EQ (aborted_result.get (), boost::asio::error::operation_aborted);
+}
+
 TEST (network, construction_with_specified_port)
 {
 	nano::test::system system;

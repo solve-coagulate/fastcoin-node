@@ -20,7 +20,8 @@ nano::transport::tcp_channel::tcp_channel (nano::node & node_a, std::shared_ptr<
 	socket{ socket_a },
 	strand{ socket_a->get_strand () },
 	sending_task{ strand },
-	queue{ [] (nano::transport::traffic_type) { return full_queue_size; }, nano::transport::traffic_priority }
+	generic_queue{ [] (nano::transport::traffic_type) { return full_queue_size; }, nano::transport::traffic_priority },
+	bootstrap_queue{ [] (nano::transport::traffic_type) { return full_queue_size; }, nano::transport::traffic_priority }
 {
 	remote_endpoint = socket_a->get_remote_endpoint ();
 	local_endpoint = socket_a->get_local_endpoint ();
@@ -34,12 +35,20 @@ nano::transport::tcp_channel::~tcp_channel ()
 
 void nano::transport::tcp_channel::close ()
 {
+	{
+		nano::lock_guard<nano::mutex> lock{ mutex };
+		closing = true;
+	}
 	stop ();
 	socket->close ();
 }
 
 void nano::transport::tcp_channel::close_async ()
 {
+	{
+		nano::lock_guard<nano::mutex> lock{ mutex };
+		closing = true;
+	}
 	socket->close_async ();
 }
 
@@ -69,8 +78,9 @@ asio::awaitable<void> nano::transport::tcp_channel::start_sending (nano::async::
 		debug_assert (false, "unexpected exception");
 	}
 
-	// Ensure socket gets closed if task is stopped
+	// Reject new sends before releasing pending callbacks.
 	close_async ();
+	finish_pending ();
 }
 
 void nano::transport::tcp_channel::stop ()
@@ -85,14 +95,15 @@ void nano::transport::tcp_channel::stop ()
 bool nano::transport::tcp_channel::max_impl (nano::transport::traffic_type traffic_type)
 {
 	nano::lock_guard<nano::mutex> guard{ mutex };
-	return queue.size (traffic_type) >= max_queue_size;
+	return queue_for (traffic_type).size (traffic_type) >= max_queue_size;
 }
 
 bool nano::transport::tcp_channel::send_buffer_impl (nano::shared_const_buffer const & buffer, nano::transport::traffic_type type, nano::transport::send_callback callback)
 {
 	nano::unique_lock<nano::mutex> lock{ mutex };
 	// A full queue is checked first, so a dropped send builds no entry
-	if (!queue.full (type) && queue.push ({ buffer, std::move (callback) }, type))
+	auto & queue = queue_for (type);
+	if (!closing && socket->alive () && !queue.full (type) && queue.push ({ buffer, std::move (callback) }, type))
 	{
 		lock.unlock ();
 
@@ -113,142 +124,137 @@ bool nano::transport::tcp_channel::send_buffer_impl (nano::shared_const_buffer c
 	return false;
 }
 
+auto nano::transport::tcp_channel::queue_for (nano::transport::traffic_type type) -> traffic_queue &
+{
+	return type == traffic_type::bootstrap_server ? bootstrap_queue : generic_queue;
+}
+
 auto nano::transport::tcp_channel::run_sending (nano::async::condition & condition) -> asio::awaitable<nano::io_result<void>>
 {
-	while (!co_await nano::async::cancelled ())
+	while (!closing && socket->alive () && !co_await nano::async::cancelled ())
 	{
 		debug_assert (strand.running_in_this_thread ());
-
-		auto next_batch = [this] () {
-			nano::lock_guard<nano::mutex> lock{ mutex };
-			return queue.next_batch (nano::transport::traffic_queue::batch_capacity);
-		};
-
-		if (auto batch = next_batch (); !batch.empty ())
+		bool sent = false;
+		for (size_t offset = 0; offset < pending.size (); ++offset)
 		{
-			for (auto const & [entry, type] : batch)
+			auto const index = (next_bucket + offset) % pending.size ();
+			auto & item = pending[index];
+			if (!item)
 			{
-				auto const & [buffer, callback] = entry;
-
-				auto const result = co_await send_one (type, buffer);
-				if (!result)
+				nano::lock_guard<nano::mutex> lock{ mutex };
+				auto & queue = index == 1 ? bootstrap_queue : generic_queue;
+				if (!queue.empty ())
 				{
-					node.stats.inc (nano::stat::type::tcp_channel_ec, nano::to_stat_detail (result.error ()), nano::stat::dir::out);
-				}
-
-				// The one place a send is reported, whichever step it ended at
-				if (callback)
-				{
-					callback (result.error ()); // Empty on success
-				}
-
-				if (!result)
-				{
-					co_return result.error (); // Stop on error
+					item = pending_send{ queue.next () };
 				}
 			}
+			if (!item)
+			{
+				continue;
+			}
+
+			auto const & [entry, type] = item->value;
+			auto const & [buffer, callback] = entry;
+			while (item->reserved < buffer.size ())
+			{
+				auto const amount = std::min<size_t> (128 * 1024, buffer.size () - item->reserved);
+				auto const granted = node.outbound_limiter.consume_up_to (amount, type);
+				if (granted == 0)
+				{
+					node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+					break;
+				}
+				item->reserved += granted;
+			}
+			if (item->reserved < buffer.size ())
+			{
+				continue;
+			}
+
+			auto const result = co_await send_one (type, buffer);
+			auto completed = std::move (item->value.first.second);
+			item.reset ();
+			if (!result)
+			{
+				node.stats.inc (nano::stat::type::tcp_channel_ec, nano::to_stat_detail (result.error ()), nano::stat::dir::out);
+			}
+			if (completed)
+			{
+				completed (result.error ());
+			}
+			if (!result)
+			{
+				co_return result.error ();
+			}
+			next_bucket = (index + 1) % pending.size ();
+			sent = true;
+			break;
 		}
-		else
+		if (!sent)
 		{
-			co_await condition.wait ();
+			if (pending[0] || pending[1])
+			{
+				co_await condition.wait_for (std::chrono::milliseconds{ 100 });
+			}
+			else
+			{
+				co_await condition.wait ();
+			}
 		}
 	}
-
 	co_return nano::io_success ();
+}
+
+void nano::transport::tcp_channel::finish_pending ()
+{
+	debug_assert (strand.running_in_this_thread ());
+	std::vector<send_callback> callbacks;
+	for (auto & item : pending)
+	{
+		if (item)
+		{
+			callbacks.push_back (std::move (item->value.first.second));
+			item.reset ();
+		}
+	}
+	{
+		nano::lock_guard<nano::mutex> lock{ mutex };
+		for (auto * queue : { &generic_queue, &bootstrap_queue })
+		{
+			while (!queue->empty ())
+			{
+				callbacks.push_back (std::move (queue->next ().first.second));
+			}
+		}
+	}
+	for (auto & callback : callbacks)
+	{
+		if (callback)
+		{
+			callback (asio::error::operation_aborted);
+		}
+	}
 }
 
 auto nano::transport::tcp_channel::send_one (nano::transport::traffic_type type, nano::shared_const_buffer const & buffer) -> asio::awaitable<nano::io_result<void>>
 {
 	debug_assert (strand.running_in_this_thread ());
-
-	auto const size = buffer.size ();
-
-	// Kept apart per limiter, so bandwidth one of them granted is never spent on traffic charged to the other
-	auto & allocated = allocated_bandwidth.at (nano::to_bandwidth_limit_type (type));
-
-	// Waits only when the bandwidth left over from earlier sends does not cover this one
-	if (allocated < size)
-	{
-		auto const waited = co_await wait_bandwidth (type, size);
-		if (!waited)
-		{
-			co_return waited.error ();
-		}
-	}
-
-	if (allocated < size)
-	{
-		// A finished wait leaves enough allocated, so a shortfall is a bug, and the send fails rather than get past the limiter
-		debug_assert (false, "outbound bandwidth not allocated");
-		co_return asio::error::no_buffer_space;
-	}
-	else
-	{
-		// The send's bytes come out of the allocation
-		allocated -= size;
-	}
-
 	node.stats.inc (nano::stat::type::tcp_channel, nano::stat::detail::send, nano::stat::dir::out);
 	node.stats.inc (nano::stat::type::tcp_channel_send, to_stat_detail (type), nano::stat::dir::out);
-
 	auto const written = co_await socket->co_write (buffer, buffer.size ());
 	debug_assert (strand.running_in_this_thread ());
-
 	if (!written)
 	{
 		co_return written.error ();
 	}
-
-	node.stats.add (nano::stat::type::traffic_tcp_type, to_stat_detail (type), nano::stat::dir::out, size);
+	node.stats.add (nano::stat::type::traffic_tcp_type, to_stat_detail (type), nano::stat::dir::out, buffer.size ());
 	set_last_packet_sent (std::chrono::steady_clock::now ());
-
-	co_return nano::io_success ();
-}
-
-auto nano::transport::tcp_channel::wait_bandwidth (nano::transport::traffic_type type, size_t size) -> asio::awaitable<nano::io_result<void>>
-{
-	debug_assert (strand.running_in_this_thread ());
-
-	auto & allocated = allocated_bandwidth.at (nano::to_bandwidth_limit_type (type));
-	while (allocated < size)
-	{
-		// Every write to a closed socket fails, so waiting on would only delay reporting the send
-		if (!socket->alive ())
-		{
-			co_return asio::error::operation_aborted;
-		}
-
-		// What this send still lacks, never zero while the loop runs
-		auto const missing = size - allocated;
-		debug_assert (missing <= size, "missing bandwidth wrapped around");
-
-		// Allocated in larger amounts to reduce the number of limiter calls, but at least what is missing, so a small or zero setting still makes progress
-		auto const amount = std::max (node.config.tcp->bandwidth_allocation, missing);
-		if (auto result = node.outbound_limiter.consume (amount, type))
-		{
-			allocated += amount;
-		}
-		else
-		{
-			node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
-
-			// Cap the wait so channel teardown is not delayed by long refill times
-			auto const slept = co_await nano::async::sleep_for (std::min<std::chrono::milliseconds> (result.retry_after, 100ms));
-
-			// A cancelled wait ends the send with its error
-			if (!slept)
-			{
-				co_return slept.error ();
-			}
-		}
-	}
-
 	co_return nano::io_success ();
 }
 
 bool nano::transport::tcp_channel::alive () const
 {
-	return socket->alive ();
+	return !closing && socket->alive ();
 }
 
 nano::endpoint nano::transport::tcp_channel::get_remote_endpoint () const

@@ -8,6 +8,9 @@
 #include <nano/node/transport/fwd.hpp>
 #include <nano/node/transport/transport.hpp>
 
+#include <array>
+#include <optional>
+
 namespace nano::transport
 {
 // A message waiting in a channel to be sent, with the callback to run once it is written or has failed
@@ -55,8 +58,8 @@ private:
 	asio::awaitable<nano::io_result<void>> run_sending (nano::async::condition &);
 	// Writes one buffer once its bandwidth is allocated, returning the first failure; the caller reports it to the send's callback
 	asio::awaitable<nano::io_result<void>> send_one (nano::transport::traffic_type, nano::shared_const_buffer const &);
-	// Allocates outbound bandwidth until at least `size` bytes are available, waiting for the limiter; operation_aborted once the socket closes or the wait is cancelled
-	asio::awaitable<nano::io_result<void>> wait_bandwidth (nano::transport::traffic_type, size_t size);
+	void finish_pending ();
+	traffic_queue & queue_for (nano::transport::traffic_type);
 
 public:
 	std::shared_ptr<nano::transport::tcp_socket> socket;
@@ -69,10 +72,19 @@ private:
 	nano::async::task sending_task;
 
 	mutable nano::mutex mutex;
-	nano::transport::traffic_queue queue;
+	// Each limiter has its own fair queue so a throttled send cannot block the other.
+	traffic_queue generic_queue;
+	traffic_queue bootstrap_queue;
+	std::atomic<bool> closing{ false };
 
-	// Unspent bandwidth per limiter, strand only
-	nano::enum_array<nano::bandwidth_limit_type, size_t> allocated_bandwidth{};
+	struct pending_send
+	{
+		traffic_queue::value_type value;
+		size_t reserved{ 0 };
+	};
+	// Accessed only on the strand.
+	std::array<std::optional<pending_send>, 2> pending;
+	size_t next_bucket{ 0 };
 
 public: // Logging
 	void operator() (nano::object_stream &) const override;

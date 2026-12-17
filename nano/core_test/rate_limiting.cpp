@@ -70,6 +70,20 @@ TEST (token_bucket, unlimited)
 	ASSERT_EQ (bucket.available (now), 0);
 }
 
+TEST (token_bucket, consume_up_to)
+{
+	auto const now = test_clock::now ();
+	nano::rate::token_bucket bucket{ 10, 1.0, now };
+	ASSERT_EQ (bucket.consume_up_to (20, now), 10);
+	ASSERT_EQ (bucket.consume_up_to (20, now), 0);
+	ASSERT_EQ (bucket.consume_up_to (20, now + 500ms), 5);
+	ASSERT_TRUE (bucket.consume (20, now + 1500ms));
+	ASSERT_EQ (bucket.consume_up_to (1, now + 1500ms), 0);
+
+	nano::rate::token_bucket unlimited{ 0, 1.0, now };
+	ASSERT_EQ (unlimited.consume_up_to (20, now), 20);
+}
+
 TEST (token_bucket, burst_capacity)
 {
 	auto const now = test_clock::now ();

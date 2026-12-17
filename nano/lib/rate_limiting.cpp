@@ -52,6 +52,20 @@ bool nano::rate::token_bucket::consume (std::size_t tokens, clock::time_point no
 	return granted;
 }
 
+std::size_t nano::rate::token_bucket::consume_up_to (std::size_t tokens, clock::time_point now)
+{
+	if (limit_m.rate == 0)
+	{
+		return tokens;
+	}
+	auto const granted = std::min (tokens, available (now));
+	if (granted > 0)
+	{
+		consume (granted, now);
+	}
+	return granted;
+}
+
 bool nano::rate::token_bucket::can_consume (std::size_t tokens, clock::time_point now) const
 {
 	// Rate 0 means limiting is disabled; consuming nothing always succeeds

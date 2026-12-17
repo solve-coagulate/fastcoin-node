@@ -36,6 +36,8 @@ public:
 
 	// Attempts to consume bandwidth tokens; on failure includes how long until retry is worthwhile
 	nano::limiter_result consume (std::size_t buffer_size, nano::transport::traffic_type type);
+	// Consume up to the available bandwidth without borrowing.
+	std::size_t consume_up_to (std::size_t buffer_size, nano::transport::traffic_type type);
 	// Convenience wrapper when the retry hint is not needed
 	bool try_consume (std::size_t buffer_size, nano::transport::traffic_type type);
 	// Resets limits of selected limiter type to values passed in arguments

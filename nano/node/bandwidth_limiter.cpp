@@ -47,6 +47,11 @@ nano::limiter_result nano::bandwidth_limiter::consume (std::size_t buffer_size, 
 	return limiter.consume (buffer_size);
 }
 
+std::size_t nano::bandwidth_limiter::consume_up_to (std::size_t buffer_size, nano::transport::traffic_type type)
+{
+	return select_limiter (type).consume_up_to (buffer_size);
+}
+
 bool nano::bandwidth_limiter::try_consume (std::size_t buffer_size, nano::transport::traffic_type type)
 {
 	auto & limiter = select_limiter (type);

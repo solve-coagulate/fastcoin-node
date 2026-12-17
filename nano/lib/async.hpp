@@ -172,18 +172,13 @@ public:
 	// Spuriously wakes up
 	asio::awaitable<void> wait ()
 	{
-		debug_assert (strand.running_in_this_thread ());
-		co_await wait_for (std::chrono::seconds{ 1 });
+		return wait_for (std::chrono::seconds{ 1 });
 	}
 
 	asio::awaitable<void> wait_for (auto duration)
 	{
-		debug_assert (strand.running_in_this_thread ());
 		release_assert (state);
-		state->timer.expires_after (duration);
-		boost::system::error_code ec; // Swallow error from cancellation
-		co_await state->timer.async_wait (asio::redirect_error (asio::use_awaitable, ec));
-		debug_assert (!ec || ec == asio::error::operation_aborted);
+		return wait_for_impl (state, duration);
 	}
 
 	void cancel ()
@@ -205,12 +200,23 @@ public:
 private:
 	struct shared_state
 	{
+		nano::async::strand strand;
 		asio::steady_timer timer;
 		std::atomic<bool> scheduled{ false };
 
-		explicit shared_state (nano::async::strand & strand) :
+		explicit shared_state (nano::async::strand & strand_a) :
+			strand{ strand_a },
 			timer{ strand } {};
 	};
+
+	static asio::awaitable<void> wait_for_impl (std::shared_ptr<shared_state> state, auto duration)
+	{
+		debug_assert (state->strand.running_in_this_thread ());
+		state->timer.expires_after (duration);
+		boost::system::error_code ec;
+		co_await state->timer.async_wait (asio::redirect_error (asio::use_awaitable, ec));
+		debug_assert (!ec || ec == asio::error::operation_aborted);
+	}
 	std::shared_ptr<shared_state> state;
 };
 

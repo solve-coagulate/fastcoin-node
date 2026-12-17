@@ -111,12 +111,12 @@ private:
 	std::atomic<nano::transport::socket_type> type_m{ nano::transport::socket_type::undefined };
 
 private: // Accessed only from strand
-	// Using a low-resolution clock to track timeouts to avoid system clock overhead
-	uint64_t timestamp{ 1 };
-	uint64_t read_timestamp{ 0 };
-	uint64_t write_timestamp{ 0 };
-	uint64_t last_send{ 0 };
-	uint64_t last_receive{ 0 };
+	// Accessed only on the strand. An empty timestamp means no operation is pending.
+	using clock = std::chrono::steady_clock;
+	clock::time_point read_started{};
+	clock::time_point write_started{};
+	clock::time_point last_send{ time_created };
+	clock::time_point last_receive{ time_created };
 
 public: // Logging
 	void operator() (nano::object_stream &) const;
