@@ -48,7 +48,6 @@ public:
 
 	bool insert (buffer_t const &, callback_t, nano::transport::traffic_type);
 	std::optional<result_t> pop ();
-	void clear ();
 	std::size_t size (nano::transport::traffic_type) const;
 	bool empty () const;
 
@@ -161,15 +160,10 @@ protected:
 	 */
 	std::atomic<uint64_t> timeout;
 
-	/** the timestamp (in seconds since epoch) of the last time there was successful activity on the socket
-	 *  activity is any successful connect, send or receive event
-	 */
-	std::atomic<uint64_t> last_completion_time_or_init;
-
-	/** the timestamp (in seconds since epoch) of the last time there was successful receive on the socket
-	 *  successful receive includes graceful closing of the socket by the peer (the read succeeds but returns 0 bytes)
-	 */
-	std::atomic<nano::seconds_t> last_receive_time_or_init;
+	// Accessed on the strand after construction. Elapsed time uses a steady clock.
+	std::chrono::steady_clock::time_point last_completion_time_or_init;
+	std::chrono::steady_clock::time_point last_receive_time_or_init;
+	std::chrono::steady_clock::time_point last_send_time_or_init;
 
 	/** Flag that is set when cleanup decides to close the socket due to timeout.
 	 *  NOTE: Currently used by tcp_server::timeout() but I suspect that this and tcp_server::timeout() are not needed.
@@ -179,21 +173,23 @@ protected:
 	/** the timeout value to use when calling set_default_timeout() */
 	std::atomic<std::chrono::seconds> default_timeout;
 
-	/** used in real time server sockets, number of seconds of no receive traffic that will cause the socket to timeout */
+	/** used in real time server sockets, number of seconds of no send or receive traffic that will cause the socket to timeout */
 	std::chrono::seconds silent_connection_tolerance_time;
 
 	/** Set by close() - completion handlers must check this. This is more reliable than checking
 	 error codes as the OS may have already completed the async operation. */
 	std::atomic<bool> closed{ false };
 
-	/** Updated only from strand, but stored as atomic so it can be read from outside */
-	std::atomic<bool> write_in_progress{ false };
+	// Accessed only on the strand.
+	bool read_in_progress{ false };
+	bool write_in_progress{ false };
 
 	void close_internal ();
 	void write_queued_messages ();
 	void set_default_timeout ();
 	void set_last_completion ();
 	void set_last_receive_time ();
+	void set_last_send_time ();
 	void ongoing_checkup ();
 	void read_impl (std::shared_ptr<std::vector<uint8_t>> const & data_a, std::size_t size_a, std::function<void (boost::system::error_code const &, std::size_t)> callback_a);
 

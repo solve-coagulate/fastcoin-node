@@ -39,6 +39,17 @@ TEST (async, sleep)
 	ASSERT_EQ (fut.wait_for (1s), std::future_status::ready);
 }
 
+TEST (async, condition_wait_retains_state)
+{
+	test_context ctx;
+	auto condition = std::make_unique<nano::async::condition> (ctx.strand);
+	auto wait = condition->wait_for (1ms);
+	condition.reset ();
+	auto result = asio::co_spawn (ctx.strand, std::move (wait), asio::use_future);
+	ASSERT_EQ (result.wait_for (1s), std::future_status::ready);
+	ASSERT_NO_THROW (result.get ());
+}
+
 TEST (async, cancellation)
 {
 	test_context ctx;

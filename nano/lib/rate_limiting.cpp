@@ -22,7 +22,7 @@ bool nano::rate::token_bucket::try_consume (unsigned tokens_required_a)
 	{
 		current_size -= tokens_required_a;
 	}
-	else if (tokens_required_a == 1e9)
+	else if (unlimited && tokens_required_a == unlimited_rate_sentinel)
 	{
 		current_size = 0;
 	}
@@ -30,7 +30,20 @@ bool nano::rate::token_bucket::try_consume (unsigned tokens_required_a)
 	// Keep track of smallest observed bucket size so burst size can be computed (for tests and stats)
 	smallest_size = std::min (smallest_size, current_size);
 
-	return possible || refill_rate == unlimited_rate_sentinel;
+	return possible || unlimited;
+}
+
+std::size_t nano::rate::token_bucket::consume_up_to (std::size_t requested)
+{
+	refill ();
+	if (unlimited)
+	{
+		return requested;
+	}
+	auto const consumed = std::min (requested, current_size);
+	current_size -= consumed;
+	smallest_size = std::min (smallest_size, current_size);
+	return consumed;
 }
 
 void nano::rate::token_bucket::refill ()
@@ -49,7 +62,8 @@ void nano::rate::token_bucket::reset (std::size_t max_token_count_a, std::size_t
 {
 	// A token count of 0 indicates unlimited capacity. We use 1e9 as
 	// a sentinel, allowing largest burst to still be computed.
-	if (max_token_count_a == 0 || refill_rate_a == 0)
+	unlimited = max_token_count_a == 0 || refill_rate_a == 0;
+	if (unlimited)
 	{
 		refill_rate_a = max_token_count_a = unlimited_rate_sentinel;
 	}
@@ -81,6 +95,12 @@ bool nano::rate_limiter::should_pass (std::size_t message_size_a)
 {
 	nano::lock_guard<nano::mutex> guard{ mutex };
 	return bucket.try_consume (nano::narrow_cast<unsigned int> (message_size_a));
+}
+
+std::size_t nano::rate_limiter::consume_up_to (std::size_t requested)
+{
+	nano::lock_guard<nano::mutex> guard{ mutex };
+	return bucket.consume_up_to (requested);
 }
 
 void nano::rate_limiter::reset (std::size_t limit_a, double burst_ratio_a)

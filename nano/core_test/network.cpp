@@ -7,6 +7,7 @@
 #include <nano/node/transport/fake.hpp>
 #include <nano/node/transport/inproc.hpp>
 #include <nano/node/transport/tcp_listener.hpp>
+#include <nano/node/transport/tcp_channel.hpp>
 #include <nano/node/transport/tcp_socket.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
@@ -21,6 +22,71 @@
 #include <boost/thread.hpp>
 
 using namespace std::chrono_literals;
+
+TEST (network, channel_close_completes_pending_send)
+{
+	nano::test::system system;
+	auto & node0 = *system.add_node ();
+	auto & node1 = *system.add_node ();
+	auto channel = node0.network.tcp_channels.find_node_id (node1.get_node_id ());
+	ASSERT_NE (nullptr, channel);
+
+	// A one-byte bucket forces the message to wait for bandwidth.
+	node0.outbound_limiter.reset (1, 1, nano::transport::traffic_type::bootstrap_server);
+	node0.outbound_limiter.consume_up_to (1, nano::transport::traffic_type::bootstrap_server);
+	auto const waits = node0.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+	auto vote = nano::test::make_vote (nano::dev::genesis_key, { nano::dev::genesis->hash () });
+	nano::confirm_ack message{ nano::dev::network_params.network, vote };
+	auto result = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto future = result->get_future ();
+	ASSERT_TRUE (channel->send (message, nano::transport::traffic_type::bootstrap_server, [result] (auto const & ec, size_t) {
+		result->set_value (ec);
+	}));
+	ASSERT_TIMELY (5s, node0.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > waits);
+
+	// Generic traffic should still pass while the bootstrap message waits.
+	auto generic = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto generic_result = generic->get_future ();
+	ASSERT_TRUE (channel->send (message, nano::transport::traffic_type::test, [generic] (auto const & ec, size_t) {
+		generic->set_value (ec);
+	}));
+	ASSERT_TIMELY (5s, generic_result.wait_for (0s) == std::future_status::ready);
+	EXPECT_FALSE (generic_result.get ());
+	// Closing the socket independently must reject new sends and drain the
+	// channel's pending message on the next pump.
+	channel->socket->close ();
+	ASSERT_TIMELY (5s, channel->socket->is_closed ());
+	EXPECT_FALSE (channel->send (message, nano::transport::traffic_type::bootstrap_server));
+	ASSERT_TIMELY (5s, future.wait_for (0s) == std::future_status::ready);
+	EXPECT_EQ (future.get (), boost::asio::error::operation_aborted);
+	channel->close ();
+	EXPECT_FALSE (channel->send (message, nano::transport::traffic_type::bootstrap_server));
+}
+
+TEST (network, channel_send_larger_than_bucket)
+{
+	nano::test::system system;
+	auto & node0 = *system.add_node ();
+	auto & node1 = *system.add_node ();
+	auto channel = node0.network.tcp_channels.find_node_id (node1.get_node_id ());
+	ASSERT_NE (nullptr, channel);
+
+	auto vote = nano::test::make_vote (nano::dev::genesis_key, { nano::dev::genesis->hash () });
+	nano::confirm_ack message{ nano::dev::network_params.network, vote };
+	ASSERT_GT (message.to_shared_const_buffer ().size (), 128);
+	node0.outbound_limiter.reset (128, 1, nano::transport::traffic_type::bootstrap_server);
+	node0.outbound_limiter.consume_up_to (128, nano::transport::traffic_type::bootstrap_server);
+	auto const waits = node0.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+
+	auto result = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto completion = result->get_future ();
+	ASSERT_TRUE (channel->send (message, nano::transport::traffic_type::bootstrap_server, [result] (auto const & ec, size_t) {
+		result->set_value (ec);
+	}));
+	ASSERT_TIMELY (5s, node0.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > waits);
+	ASSERT_TIMELY (10s, completion.wait_for (0s) == std::future_status::ready);
+	EXPECT_FALSE (completion.get ());
+}
 
 TEST (network, tcp_connection)
 {

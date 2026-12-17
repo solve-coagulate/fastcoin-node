@@ -38,6 +38,9 @@ public:
 	 */
 	bool try_consume (unsigned tokens_required = 1);
 
+	/** Consume up to the available number of tokens. */
+	std::size_t consume_up_to (std::size_t requested);
+
 	/** Update the max_token_count and/or refill_rate_a parameters */
 	void reset (std::size_t max_token_count, std::size_t refill_rate);
 
@@ -51,6 +54,7 @@ private:
 private:
 	std::size_t max_token_count;
 	std::size_t refill_rate;
+	bool unlimited{ false };
 
 	std::size_t current_size{ 0 };
 	/** The minimum observed bucket size, from which the largest burst can be derived */
@@ -70,6 +74,7 @@ public:
 	rate_limiter (std::size_t limit, double burst_ratio = 1.0);
 
 	bool should_pass (std::size_t buffer_size);
+	std::size_t consume_up_to (std::size_t requested);
 	void reset (std::size_t limit, double burst_ratio = 1.0);
 
 	std::size_t size () const;

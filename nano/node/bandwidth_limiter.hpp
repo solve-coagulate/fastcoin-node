@@ -32,6 +32,7 @@ public:
 	 * @return true if OK, false if needs to be dropped
 	 */
 	bool should_pass (std::size_t buffer_size, nano::transport::traffic_type type);
+	std::size_t consume_up_to (std::size_t requested, nano::transport::traffic_type type);
 	/**
 	 * Reset limits of selected limiter type to values passed in arguments
 	 */

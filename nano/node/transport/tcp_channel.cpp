@@ -27,9 +27,42 @@ nano::transport::tcp_channel::~tcp_channel ()
 
 void nano::transport::tcp_channel::close ()
 {
-	if (!closed.exchange (true))
+	std::vector<tcp_channel_queue::callback_t> callbacks;
 	{
-		socket->close ();
+		nano::lock_guard<nano::mutex> lock{ mutex };
+		if (closed.exchange (true))
+		{
+			return;
+		}
+		for (auto & pending : pending_sends)
+		{
+			if (pending)
+			{
+				callbacks.push_back (std::move (pending->value.second.second));
+				pending.reset ();
+			}
+		}
+		while (!queue.empty ())
+		{
+			auto entry = queue.next ();
+			callbacks.push_back (std::move (entry.second.second));
+		}
+	}
+
+	socket->close ();
+	// Closing can be called while the channel registry is locked. Deliver
+	// callbacks later so they can safely acquire locks owned by their callers.
+	if (!callbacks.empty ())
+	{
+		asio::post (strand, [callbacks = std::move (callbacks)] () mutable {
+			for (auto & callback : callbacks)
+			{
+				if (callback)
+				{
+					callback (asio::error::operation_aborted, 0);
+				}
+			}
+		});
 	}
 }
 
@@ -44,22 +77,14 @@ bool nano::transport::tcp_channel::send_impl (nano::message const & message, nan
 	auto buffer = message.to_shared_const_buffer ();
 
 	nano::unique_lock<nano::mutex> lock{ mutex };
-	if (!queue.full (type))
+	if (alive () && !queue.full (type))
 	{
-		queue.push (type, { buffer, callback });
+		queue.push (type, { buffer, std::move (callback) });
+		schedule_pump_locked ();
 		lock.unlock ();
 
 		node.stats.inc (nano::stat::type::tcp_channel, nano::stat::detail::queued, nano::stat::dir::out);
 		node.stats.inc (nano::stat::type::tcp_channel_queued, to_stat_detail (type), nano::stat::dir::out);
-
-		// Only access sender state on the strand. The weak pointer lets a
-		// disconnected channel be destroyed while a retry is pending.
-		asio::post (strand, [weak = weak_from_this ()] () {
-			if (auto self = weak.lock ())
-			{
-				self->pump_sending ();
-			}
-		});
 
 		return true;
 	}
@@ -71,6 +96,26 @@ bool nano::transport::tcp_channel::send_impl (nano::message const & message, nan
 		node.stats.inc (nano::stat::type::tcp_channel_drop, to_stat_detail (type), nano::stat::dir::out);
 	}
 	return false;
+}
+
+// Called with mutex held.
+void nano::transport::tcp_channel::schedule_pump_locked ()
+{
+	if (closed || pump_scheduled)
+	{
+		return;
+	}
+	pump_scheduled = true;
+	asio::post (strand, [weak = weak_from_this ()] () {
+		if (auto self = weak.lock ())
+		{
+			{
+				nano::lock_guard<nano::mutex> lock{ self->mutex };
+				self->pump_scheduled = false;
+			}
+			self->pump_sending ();
+		}
+	});
 }
 
 void nano::transport::tcp_channel::retry_sending ()
@@ -97,24 +142,52 @@ void nano::transport::tcp_channel::retry_sending ()
 void nano::transport::tcp_channel::pump_sending ()
 {
 	debug_assert (strand.running_in_this_thread ());
-	if (closed || retry_pending)
+	if (closed)
 	{
 		return;
 	}
 
-	for (size_t count = 0; count < 8 && !closed; ++count)
+	// A throttled message must not block the other bandwidth bucket.
+	std::array<bool, 2> blocked{ false, false };
+	for (size_t sent = 0; sent < 8;)
 	{
-		if (!pending_send)
+		nano::unique_lock<nano::mutex> lock{ mutex };
+		if (closed)
 		{
-			nano::lock_guard<nano::mutex> lock{ mutex };
-			if (queue.empty ())
+			return;
+		}
+		if (!socket->alive ())
+		{
+			lock.unlock ();
+			close ();
+			return;
+		}
+
+		size_t index = 0;
+		while (index < pending_sends.size () && (blocked[index] || !pending_sends[index]))
+		{
+			++index;
+		}
+		if (index == pending_sends.size ())
+		{
+			auto next = queue.next_available (!blocked[0], !blocked[1]);
+			if (!next)
 			{
 				return;
 			}
-			pending_send = queue.next ();
+			index = next->first == traffic_type::bootstrap_server ? 1 : 0;
+			pending_sends[index] = pending_entry{ std::move (*next) };
 		}
 
-		auto const & [type, item] = *pending_send;
+		auto & pending = *pending_sends[index];
+		if (pending.retry_at != std::chrono::steady_clock::time_point{} &&
+		    std::chrono::steady_clock::now () < pending.retry_at)
+		{
+			blocked[index] = true;
+			retry_sending ();
+			continue;
+		}
+		auto const & [type, item] = pending.value;
 		if (socket->full ())
 		{
 			node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_socket, nano::stat::dir::out);
@@ -122,32 +195,31 @@ void nano::transport::tcp_channel::pump_sending ()
 			return;
 		}
 
-		constexpr size_t bandwidth_chunk = 128 * 1024;
 		auto const size = item.first.size ();
-		while (allocated_bandwidth < size)
+		while (pending.reserved < size)
 		{
-			if (!node.outbound_limiter.should_pass (bandwidth_chunk, type))
+			constexpr size_t bandwidth_chunk = 128 * 1024;
+			auto const granted = node.outbound_limiter.consume_up_to (std::min (bandwidth_chunk, size - pending.reserved), type);
+			if (granted == 0)
 			{
 				node.stats.inc (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+				blocked[index] = true;
+				pending.retry_at = std::chrono::steady_clock::now () + std::chrono::milliseconds{ 100 };
 				retry_sending ();
-				return;
+				break;
 			}
-			allocated_bandwidth += bandwidth_chunk;
+			pending.reserved += granted;
 		}
-		allocated_bandwidth -= size;
-		send_one (type, item);
-		pending_send.reset ();
+		if (!blocked[index])
+		{
+			send_one (type, item);
+			pending_sends[index].reset ();
+			++sent;
+		}
 	}
 
-	if (!closed)
-	{
-		asio::post (strand, [weak = weak_from_this ()] () {
-			if (auto self = weak.lock ())
-			{
-				self->pump_sending ();
-			}
-		});
-	}
+	nano::lock_guard<nano::mutex> lock{ mutex };
+	schedule_pump_locked ();
 }
 
 void nano::transport::tcp_channel::send_one (traffic_type type, tcp_channel_queue::entry_t const & item)
@@ -177,7 +249,7 @@ void nano::transport::tcp_channel::send_one (traffic_type type, tcp_channel_queu
 
 bool nano::transport::tcp_channel::alive () const
 {
-	return socket->alive ();
+	return !closed && socket->alive ();
 }
 
 nano::endpoint nano::transport::tcp_channel::get_remote_endpoint () const
@@ -252,53 +324,46 @@ void nano::transport::tcp_channel_queue::push (traffic_type type, entry_t entry)
 
 auto nano::transport::tcp_channel_queue::next () -> value_t
 {
-	debug_assert (!empty ()); // Should be checked before calling next
-
-	auto should_seek = [&, this] () {
-		if (current == queues.end ())
-		{
-			return true;
-		}
-		auto & queue = current->second;
-		if (queue.empty ())
-		{
-			return true;
-		}
-		// Allow up to `priority` requests to be processed before moving to the next queue
-		if (counter >= priority (current->first))
-		{
-			return true;
-		}
-		return false;
-	};
-
-	if (should_seek ())
-	{
-		seek_next ();
-	}
-
-	release_assert (current != queues.end ());
-
-	auto & source = current->first;
-	auto & queue = current->second;
-
-	++counter;
-
-	release_assert (!queue.empty ());
-	auto entry = queue.front ();
-	queue.pop_front ();
-	return { source, entry };
+	auto result = next_available (true, true);
+	release_assert (result);
+	return std::move (*result);
 }
 
-auto nano::transport::tcp_channel_queue::next_batch (size_t max_count) -> batch_t
+auto nano::transport::tcp_channel_queue::next_available (bool generic, bool bootstrap) -> std::optional<value_t>
 {
-	// TODO: Naive implementation, could be optimized
-	std::deque<value_t> result;
-	while (!empty () && result.size () < max_count)
+	if (current == queues.end ())
 	{
-		result.emplace_back (next ());
+		current = queues.begin ();
+		counter = 0;
 	}
-	return result;
+	else if (counter >= priority (current->first))
+	{
+		++current;
+		if (current == queues.end ())
+		{
+			current = queues.begin ();
+		}
+		counter = 0;
+	}
+
+	for (size_t checked = 0; checked < queues.size (); ++checked)
+	{
+		bool const allowed = current->first == traffic_type::bootstrap_server ? bootstrap : generic;
+		if (allowed && !current->second.empty () && counter < priority (current->first))
+		{
+			++counter;
+			auto entry = std::move (current->second.front ());
+			current->second.pop_front ();
+			return value_t{ current->first, std::move (entry) };
+		}
+		++current;
+		if (current == queues.end ())
+		{
+			current = queues.begin ();
+		}
+		counter = 0;
+	}
+	return std::nullopt;
 }
 
 size_t nano::transport::tcp_channel_queue::priority (traffic_type type) const
@@ -311,21 +376,4 @@ size_t nano::transport::tcp_channel_queue::priority (traffic_type type) const
 		default:
 			return 4;
 	}
-}
-
-void nano::transport::tcp_channel_queue::seek_next ()
-{
-	counter = 0;
-	do
-	{
-		if (current != queues.end ())
-		{
-			++current;
-		}
-		if (current == queues.end ())
-		{
-			current = queues.begin ();
-		}
-		release_assert (current != queues.end ());
-	} while (current->second.empty ());
 }

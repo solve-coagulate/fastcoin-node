@@ -6,6 +6,8 @@
 #include <nano/node/transport/fwd.hpp>
 #include <nano/node/transport/transport.hpp>
 
+#include <array>
+
 namespace nano::transport
 {
 class tcp_channel_queue final
@@ -16,14 +18,13 @@ public:
 	using callback_t = std::function<void (boost::system::error_code const &, std::size_t)>;
 	using entry_t = std::pair<nano::shared_const_buffer, callback_t>;
 	using value_t = std::pair<traffic_type, entry_t>;
-	using batch_t = std::deque<value_t>;
 
 	bool empty () const;
 	size_t size () const;
 	size_t size (traffic_type) const;
 	void push (traffic_type, entry_t);
 	value_t next ();
-	batch_t next_batch (size_t max_count);
+	std::optional<value_t> next_available (bool generic, bool bootstrap);
 
 	bool max (traffic_type) const;
 	bool full (traffic_type) const;
@@ -33,7 +34,6 @@ public:
 	constexpr static size_t full_size = 4 * max_size;
 
 private:
-	void seek_next ();
 	size_t priority (traffic_type) const;
 
 	using queue_t = std::pair<traffic_type, std::deque<entry_t>>;
@@ -70,6 +70,7 @@ protected:
 
 private:
 	void pump_sending ();
+	void schedule_pump_locked ();
 	void retry_sending ();
 	void send_one (traffic_type, tcp_channel_queue::entry_t const &);
 
@@ -82,12 +83,20 @@ private:
 
 	nano::async::strand strand;
 	asio::steady_timer send_timer;
-	std::optional<tcp_channel_queue::value_t> pending_send;
+	struct pending_entry
+	{
+		tcp_channel_queue::value_t value;
+		size_t reserved{ 0 };
+		std::chrono::steady_clock::time_point retry_at{};
+	};
+	// One pending message per limiter, protected by mutex.
+	std::array<std::optional<pending_entry>, 2> pending_sends;
 	bool retry_pending{ false };
 
 	mutable nano::mutex mutex;
 	tcp_channel_queue queue;
-	std::atomic<size_t> allocated_bandwidth{ 0 };
+	// Protected by mutex.
+	bool pump_scheduled{ false };
 
 	std::atomic<bool> closed{ false };
 

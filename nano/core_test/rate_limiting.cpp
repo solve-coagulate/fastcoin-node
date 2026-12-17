@@ -8,6 +8,23 @@
 
 using namespace std::chrono_literals;
 
+TEST (rate, consume_up_to)
+{
+	nano::rate::token_bucket bucket{ 10, 1 };
+	ASSERT_EQ (bucket.consume_up_to (100), 10);
+	ASSERT_EQ (bucket.consume_up_to (100), 0);
+
+	bucket.reset (0, 0);
+	ASSERT_EQ (bucket.consume_up_to (10000000000ULL), 10000000000ULL);
+}
+
+TEST (rate, finite_rate_at_unlimited_sentinel)
+{
+	nano::rate::token_bucket bucket{ 10, 1000000000 };
+	ASSERT_LE (bucket.consume_up_to (10000000000ULL), 10);
+	ASSERT_FALSE (bucket.try_consume (100));
+}
+
 TEST (rate, basic)
 {
 	nano::rate::token_bucket bucket (10, 10);

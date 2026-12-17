@@ -31,18 +31,15 @@ nano::transport::tcp_socket::tcp_socket (nano::node & node_a, boost::asio::ip::t
 	local{ local_endpoint_a },
 	endpoint_type_m{ endpoint_type_a },
 	timeout{ std::numeric_limits<uint64_t>::max () },
-	last_completion_time_or_init{ nano::seconds_since_epoch () },
-	last_receive_time_or_init{ nano::seconds_since_epoch () },
+	last_completion_time_or_init{ std::chrono::steady_clock::now () },
+	last_receive_time_or_init{ last_completion_time_or_init },
+	last_send_time_or_init{ last_completion_time_or_init },
 	default_timeout{ node_a.config.tcp_io_timeout },
 	silent_connection_tolerance_time{ node_a.network_params.network.silent_connection_tolerance_time }
 {
 }
 
-nano::transport::tcp_socket::~tcp_socket ()
-{
-	close_internal ();
-	closed = true;
-}
+nano::transport::tcp_socket::~tcp_socket () = default;
 
 void nano::transport::tcp_socket::start ()
 {
@@ -83,12 +80,13 @@ void nano::transport::tcp_socket::async_connect (nano::tcp_endpoint const & endp
 			if (ec)
 			{
 				node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_error, nano::stat::dir::in);
-				this_l->close ();
+				this_l->close_internal ();
 			}
 			else
 			{
 				this_l->set_last_completion ();
 				this_l->set_last_receive_time ();
+				this_l->set_last_send_time ();
 				{
 					// Best effort attempt to get endpoint address
 					boost::system::error_code ec;
@@ -118,18 +116,29 @@ void nano::transport::tcp_socket::async_read (std::shared_ptr<std::vector<uint8_
 			callback (boost::asio::error::operation_aborted, 0);
 			return;
 		}
+		if (this_l->read_in_progress)
+		{
+			callback (boost::system::errc::make_error_code (boost::system::errc::operation_in_progress), 0);
+			return;
+		}
+		this_l->read_in_progress = true;
 		this_l->set_default_timeout ();
 		boost::asio::async_read (this_l->raw_socket, boost::asio::buffer (buffer_a->data (), size_a),
 		boost::asio::bind_executor (this_l->strand,
 		[this_l, buffer_a, cbk = std::move (callback)] (boost::system::error_code const & ec, std::size_t size_a) {
 			debug_assert (this_l->strand.running_in_this_thread ());
+			this_l->read_in_progress = false;
 			auto node_l = this_l->node_w.lock ();
-			if (node_l)
+			if (!node_l)
+			{
+				this_l->close_internal ();
+				return;
+			}
 			{
 				if (ec)
 				{
 					node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_read_error, nano::stat::dir::in);
-					this_l->close ();
+					this_l->close_internal ();
 				}
 				else
 				{
@@ -202,21 +211,22 @@ void nano::transport::tcp_socket::write_queued_messages ()
 		debug_assert (this_l->strand.running_in_this_thread ());
 
 		auto node_l = this_l->node_w.lock ();
+		this_l->write_in_progress = false;
 		if (!node_l)
 		{
+			this_l->close_internal ();
 			return;
 		}
-
-		this_l->write_in_progress = false;
 		if (ec)
 		{
 			node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_write_error, nano::stat::dir::in);
-			this_l->close ();
+			this_l->close_internal ();
 		}
 		else
 		{
 			node_l->stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::out, size, /* aggregate all */ true);
 			this_l->set_last_completion ();
+			this_l->set_last_send_time ();
 		}
 
 		if (next.callback)
@@ -260,12 +270,17 @@ void nano::transport::tcp_socket::set_timeout (std::chrono::seconds timeout_a)
 
 void nano::transport::tcp_socket::set_last_completion ()
 {
-	last_completion_time_or_init = nano::seconds_since_epoch ();
+	last_completion_time_or_init = std::chrono::steady_clock::now ();
 }
 
 void nano::transport::tcp_socket::set_last_receive_time ()
 {
-	last_receive_time_or_init = nano::seconds_since_epoch ();
+	last_receive_time_or_init = std::chrono::steady_clock::now ();
+}
+
+void nano::transport::tcp_socket::set_last_send_time ()
+{
+	last_send_time_or_init = std::chrono::steady_clock::now ();
 }
 
 void nano::transport::tcp_socket::ongoing_checkup ()
@@ -277,57 +292,48 @@ void nano::transport::tcp_socket::ongoing_checkup ()
 	}
 
 	node_l->workers.post_delayed (std::chrono::seconds (node_l->network_params.network.is_dev_network () ? 1 : 5), [this_w = weak_from_this ()] () {
-		auto this_l = this_w.lock ();
-		if (!this_l)
+		if (auto self = this_w.lock ())
 		{
-			return;
-		}
+			boost::asio::post (self->strand, [self] () {
+				auto node_l = self->node_w.lock ();
+				if (!node_l || self->closed)
+				{
+					return;
+				}
+				if (!self->raw_socket.is_open ())
+				{
+					self->close_internal ();
+					return;
+				}
 
-		auto node_l = this_l->node_w.lock ();
-		if (!node_l)
-		{
-			return;
-		}
-
-		boost::asio::post (this_l->strand, [this_l] {
-			if (!this_l->raw_socket.is_open ())
-			{
-				this_l->close ();
-			}
-		});
-
-		nano::seconds_t now = nano::seconds_since_epoch ();
-		auto condition_to_disconnect{ false };
-
-		// Only server sockets require incoming traffic within the silence threshold.
-		auto const silence_threshold = this_l->silent_connection_tolerance_time.count ();
-		auto const last_receive = this_l->last_receive_time_or_init.load ();
-		if (this_l->endpoint_type () == socket_endpoint::server && silence_threshold > 0 &&
-		    last_receive > 0 && now >= last_receive && now - last_receive > static_cast<uint64_t> (silence_threshold))
-		{
-			node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_silent_connection_drop, nano::stat::dir::in);
-
-			condition_to_disconnect = true;
-		}
-
-		// if there is no activity for timeout seconds then disconnect
-		if ((now - this_l->last_completion_time_or_init) > this_l->timeout)
-		{
-			node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_io_timeout_drop, this_l->endpoint_type () == socket_endpoint::server ? nano::stat::dir::in : nano::stat::dir::out);
-
-			condition_to_disconnect = true;
-		}
-
-		if (condition_to_disconnect)
-		{
-			// TODO: Stats
-			node_l->logger.debug (nano::log::type::tcp_socket, "Socket timeout, closing: {}", this_l->remote);
-			this_l->timed_out = true;
-			this_l->close ();
-		}
-		else if (!this_l->closed)
-		{
-			this_l->ongoing_checkup ();
+				// Decide and close on the strand, together with I/O completions.
+				auto const now = std::chrono::steady_clock::now ();
+				bool timed_out = false;
+				auto const silence_threshold = self->silent_connection_tolerance_time;
+				auto const receive_age = std::chrono::duration_cast<std::chrono::seconds> (now - self->last_receive_time_or_init);
+				auto const send_age = std::chrono::duration_cast<std::chrono::seconds> (now - self->last_send_time_or_init);
+				if (silence_threshold.count () > 0 && (receive_age > silence_threshold || send_age > silence_threshold))
+				{
+					node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_silent_connection_drop, nano::stat::dir::in);
+					timed_out = true;
+				}
+				auto const elapsed = std::chrono::duration_cast<std::chrono::seconds> (now - self->last_completion_time_or_init).count ();
+				if (elapsed >= 0 && static_cast<uint64_t> (elapsed) > self->timeout.load ())
+				{
+					node_l->stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_io_timeout_drop, self->endpoint_type () == socket_endpoint::server ? nano::stat::dir::in : nano::stat::dir::out);
+					timed_out = true;
+				}
+				if (timed_out)
+				{
+					node_l->logger.debug (nano::log::type::tcp_socket, "Socket timeout, closing: {}", self->remote);
+					self->timed_out = true;
+					self->close_internal ();
+				}
+				else
+				{
+					self->ongoing_checkup ();
+				}
+			});
 		}
 	});
 }
@@ -366,19 +372,17 @@ std::chrono::seconds nano::transport::tcp_socket::get_default_timeout_value () c
 
 void nano::transport::tcp_socket::close ()
 {
-	boost::asio::dispatch (strand, [this_l = shared_from_this ()] {
+	// Closing may complete user callbacks, so never run it inline under
+	// a caller's locks.
+	boost::asio::post (strand, [this_l = shared_from_this ()] {
 		this_l->close_internal ();
 	});
 }
 
-// This must be called from a strand or the destructor
+// Must be called on the strand.
 void nano::transport::tcp_socket::close_internal ()
 {
 	auto node_l = node_w.lock ();
-	if (!node_l)
-	{
-		return;
-	}
 
 	{
 		nano::lock_guard<nano::mutex> guard{ write_admission_mutex };
@@ -395,23 +399,24 @@ void nano::transport::tcp_socket::close_internal ()
 	raw_socket.shutdown (boost::asio::ip::tcp::socket::shutdown_both, ec);
 	raw_socket.close (ec);
 
-	if (ec)
+	if (node_l && ec)
 	{
 		node_l->stats.inc (nano::stat::type::socket, nano::stat::detail::error_socket_close);
 		node_l->logger.error (nano::log::type::tcp_socket, "Failed to close socket gracefully: {} ({})",
 		remote,
 		ec.message ());
 	}
-	else
+	else if (node_l)
 	{
-		// TODO: Stats
 		node_l->logger.debug (nano::log::type::tcp_socket, "Closed socket: {}", remote);
 	}
 
 	// The in-flight write completes through its Asio handler.
 	while (auto next = send_queue.pop ())
 	{
-		if (next->first.callback)
+		// Callbacks may refer to node-owned services. Release them without
+		// invoking them after node teardown.
+		if (node_l && next->first.callback)
 		{
 			next->first.callback (boost::asio::error::operation_aborted, 0);
 		}
@@ -480,12 +485,6 @@ auto nano::transport::socket_queue::pop () -> std::optional<result_t>
 	}
 
 	return std::nullopt;
-}
-
-void nano::transport::socket_queue::clear ()
-{
-	nano::lock_guard<nano::mutex> guard{ mutex };
-	queues.clear ();
 }
 
 std::size_t nano::transport::socket_queue::size (nano::transport::traffic_type traffic_type) const

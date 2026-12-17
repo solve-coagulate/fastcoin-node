@@ -30,6 +30,11 @@ bool nano::bandwidth_limiter::should_pass (std::size_t buffer_size, nano::transp
 	return limiter.should_pass (buffer_size);
 }
 
+std::size_t nano::bandwidth_limiter::consume_up_to (std::size_t requested, nano::transport::traffic_type type)
+{
+	return select_limiter (type).consume_up_to (requested);
+}
+
 void nano::bandwidth_limiter::reset (std::size_t limit, double burst_ratio, nano::transport::traffic_type type)
 {
 	auto & limiter = select_limiter (type);
