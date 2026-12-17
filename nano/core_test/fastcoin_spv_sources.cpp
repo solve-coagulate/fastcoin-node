@@ -1441,4 +1441,8 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 		EXPECT_TRUE (target->store.fastcoin_bitcoin_evidence.get (store_transaction, genesis, txid));
 		EXPECT_FALSE (target->store.fastcoin_pending_bitcoin_evidence.get (store_transaction, genesis, txid));
 	}
+	// Stop the receiving node while its peer and the test's network parameters
+	// are still alive. The system's destructor also stops nodes, idempotently.
+	target->stop ();
+	source->stop ();
 }
