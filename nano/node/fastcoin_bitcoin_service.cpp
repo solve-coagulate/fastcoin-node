@@ -415,6 +415,29 @@ private:
 	std::mutex mutex;
 };
 
+using electrum_client_cache = std::map<std::string, std::unique_ptr<electrum_client>>;
+thread_local electrum_client_cache * active_electrum_cache = nullptr;
+
+// Destroy Asio contexts on the calling thread before it exits. Windows TLS
+// destructors run under the loader lock, which Asio's worker threads need to exit.
+class scoped_electrum_cache
+{
+public:
+	scoped_electrum_cache () : previous{ active_electrum_cache }
+	{
+		if (!previous)
+			active_electrum_cache = &clients;
+	}
+	~scoped_electrum_cache ()
+	{
+		active_electrum_cache = previous;
+	}
+
+private:
+	electrum_client_cache clients;
+	electrum_client_cache * previous;
+};
+
 json_tree electrum_call (std::string const & endpoint, std::string const & method, std::string const & params_json, uint32_t timeout_ms,
 std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt)
 {
@@ -425,7 +448,8 @@ std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt)
 			throw std::runtime_error{ "Fastcoin deposit SPV lookup deadline exceeded" };
 		timeout_ms = std::min<uint32_t> (timeout_ms, static_cast<uint32_t> (std::min<int64_t> (remaining, std::numeric_limits<uint32_t>::max ())));
 	}
-	thread_local std::map<std::string, std::unique_ptr<electrum_client>> clients;
+	electrum_client_cache local_clients;
+	auto & clients = active_electrum_cache ? *active_electrum_cache : local_clients;
 	auto & client = clients[endpoint];
 	if (!client)
 		client = std::make_unique<electrum_client> (parse_electrum_endpoint (endpoint));
@@ -554,6 +578,7 @@ void nano::fastcoin::bitcoin_service::stop ()
 
 void nano::fastcoin::bitcoin_service::run ()
 {
+	scoped_electrum_cache clients;
 	auto next_sync = clock::time_point{};
 	while (!stop_requested.load ())
 	{
@@ -577,6 +602,7 @@ void nano::fastcoin::bitcoin_service::run ()
 
 void nano::fastcoin::bitcoin_service::claim_worker ()
 {
+	scoped_electrum_cache clients;
 	while (!stop_requested.load ())
 	{
 		try
@@ -599,6 +625,7 @@ void nano::fastcoin::bitcoin_service::claim_worker ()
 
 void nano::fastcoin::bitcoin_service::synchronize_once ()
 {
+	scoped_electrum_cache clients;
 	std::lock_guard refresh_guard{ refresh_mutex };
 	if (config.fastcoin_bitcoin_spv_servers.empty ())
 	{
@@ -1110,6 +1137,7 @@ nano::fastcoin::state_claim_verification_result nano::fastcoin::bitcoin_service:
 nano::account const & account, nano::link const & link, std::string const & revision,
 std::optional<std::chrono::steady_clock::time_point> deadline, bool persist_evidence, bool require_stored_account)
 {
+	scoped_electrum_cache clients;
 	state_claim_verification_result result{ claim_verification_status::not_yet_synced };
 	(void)revision;
 	if (config.fastcoin_bitcoin_spv_servers.empty ())
@@ -1622,6 +1650,7 @@ std::optional<uint32_t> nano::fastcoin::bitcoin_service::bitcoin_header_height (
 nano::fastcoin::wallet_deposit_page nano::fastcoin::bitcoin_service::wallet_deposits (nano::account const & account, bool query_spv, std::size_t max_results,
 bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_point> deadline)
 {
+	scoped_electrum_cache clients;
 	constexpr std::size_t max_history_entries{ 100'000 };
 	if (query_spv && !deadline)
 		deadline = std::chrono::steady_clock::now () + std::chrono::milliseconds{ config.fastcoin_bitcoin_spv_timeout_ms };

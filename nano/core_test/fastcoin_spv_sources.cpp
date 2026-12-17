@@ -469,6 +469,23 @@ private:
 			error = std::move (value);
 	}
 
+	void write_response (boost::asio::ip::tcp::socket & socket, std::string const & response)
+	{
+		auto const deadline = std::chrono::steady_clock::now () + 2s;
+		std::size_t sent = 0;
+		while (!stopping && sent < response.size () && std::chrono::steady_clock::now () < deadline)
+		{
+			boost::system::error_code ec;
+			sent += socket.write_some (boost::asio::buffer (response.data () + sent, response.size () - sent), ec);
+			if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again)
+				std::this_thread::sleep_for (1ms);
+			else if (ec)
+				throw boost::system::system_error{ ec };
+		}
+		if (sent != response.size ())
+			throw std::runtime_error{ "timed out writing Electrum fixture response" };
+	}
+
 	void serve ()
 	{
 		try
@@ -489,6 +506,7 @@ private:
 						break;
 					throw boost::system::system_error{ ec };
 				}
+				socket.non_blocking (true);
 				clients.emplace_back ([this, socket = std::move (socket)] () mutable { serve_client (socket); });
 			}
 		}
@@ -561,7 +579,7 @@ private:
 				else
 					throw std::runtime_error{ "unexpected Electrum method in verbose proof test: " + method };
 				auto const response = "{\"id\":" + id + ",\"result\":" + result + "}\n";
-				boost::asio::write (socket, boost::asio::buffer (response));
+				write_response (socket, response);
 			}
 		}
 		catch (std::exception const & exception)

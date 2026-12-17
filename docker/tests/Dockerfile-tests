@@ -5,10 +5,7 @@ ENV COMPILER=${COMPILER}
 
 # Install build dependencies (same as node Dockerfile)
 COPY ./ci/prepare/linux /tmp/prepare
-RUN /tmp/prepare/prepare.sh
-
-# Install test-specific dependencies
-RUN apt-get install -yqq sudo jq netcat-openbsd gdb
+RUN /tmp/prepare/prepare.sh sudo jq netcat-openbsd gdb
 
 # Copy source code
 COPY ./ /workspace
