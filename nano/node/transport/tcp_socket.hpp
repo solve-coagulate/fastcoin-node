@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <future>
+#include <vector>
 
 namespace nano::transport
 {
@@ -24,6 +26,8 @@ public:
 
 	~tcp_socket ();
 
+	// Call after constructing the socket in a shared_ptr.
+	void start ();
 	void close ();
 	void close_async (); // Safe to call from io context
 
@@ -43,10 +47,8 @@ public:
 	std::chrono::steady_clock::time_point get_time_connected () const;
 
 public:
-	// Reads `size` bytes into the buffer, failing unless all of them arrive; runs on the socket's strand
-	asio::awaitable<nano::io_result<void>> co_read (nano::shared_buffer, size_t size);
-	// Writes `size` bytes from the buffer, failing unless all of them are sent; runs on the socket's strand
-	asio::awaitable<nano::io_result<void>> co_write (nano::shared_buffer, size_t size);
+	// Strand-bound callback write; the buffer is retained until completion.
+	void async_write (nano::shared_const_buffer, std::function<void (boost::system::error_code const &, size_t)>);
 
 	// Adapters for callback style code, an empty error code reports success
 	void async_connect (nano::endpoint endpoint, std::function<void (boost::system::error_code const &)> callback);
@@ -57,12 +59,6 @@ public:
 	boost::system::error_code blocking_connect (nano::endpoint endpoint);
 	boost::system::error_code blocking_read (nano::shared_buffer, size_t size);
 	boost::system::error_code blocking_write (nano::shared_buffer, size_t size);
-
-private:
-	asio::awaitable<nano::io_result<void>> co_connect_impl (nano::endpoint endpoint);
-
-	// Runs an operation for the callback adapters, closing the socket if it throws
-	void spawn_for_callback (asio::awaitable<nano::io_result<void>>, std::function<void (boost::system::error_code const &)> callback);
 
 public: // TODO: Remove these
 	nano::transport::socket_type type () const
@@ -75,20 +71,19 @@ public: // TODO: Remove these
 	}
 
 private:
-	void start ();
-	void stop ();
+	void schedule_checkup ();
 
 	void close_impl ();
+	void finish_close ();
 
-	asio::awaitable<void> ongoing_checkup ();
-	asio::awaitable<void> run_checkup ();
 	bool checkup ();
 
 private:
 	nano::node & node;
 
 	nano::async::strand strand;
-	nano::async::task task;
+	asio::steady_timer checkup_timer{ strand };
+	std::vector<std::shared_ptr<std::promise<void>>> close_waiters; // Strand only
 	asio::ip::tcp::socket raw_socket;
 
 	nano::endpoint remote_endpoint;

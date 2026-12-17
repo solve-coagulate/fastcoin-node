@@ -178,6 +178,30 @@ TEST (enum_fair_queue, fill_order)
 /*
  * A batch takes up to the requested count in round robin order and stops early when the queue runs dry, also when more is asked for than the batch holds inline
  */
+TEST (enum_fair_queue, next_ready_preserves_shares)
+{
+	queue_type queue{
+		[] (source) { return size_t{ 32 }; },
+		[] (source) { return size_t{ 2 }; }
+	};
+	for (auto key : { source::live, source::bootstrap, source::unchecked })
+	{
+		for (int i = 0; i < 8; ++i)
+		{
+			ASSERT_TRUE (queue.push (i, key));
+		}
+	}
+	auto all = [] (source) { return true; };
+	ASSERT_EQ (queue.next_ready (all)->second, source::live);
+	ASSERT_EQ (queue.next_ready (all)->second, source::live);
+	ASSERT_EQ (queue.next_ready (all)->second, source::bootstrap);
+	ASSERT_EQ (queue.next_ready (all)->second, source::bootstrap);
+	auto no_bootstrap = [] (source key) { return key != source::bootstrap; };
+	ASSERT_EQ (queue.next_ready (no_bootstrap)->second, source::unchecked);
+	ASSERT_EQ (queue.next_ready (no_bootstrap)->second, source::unchecked);
+	ASSERT_FALSE (queue.next_ready ([] (source) { return false; }));
+}
+
 TEST (enum_fair_queue, next_batch)
 {
 	queue_type queue{

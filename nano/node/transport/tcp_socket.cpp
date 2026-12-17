@@ -16,20 +16,37 @@
 #include <memory>
 #include <utility>
 
+namespace
+{
+template <typename Callback, typename... Args>
+bool complete_safely (Callback const & callback, Args const &... args)
+{
+	try
+	{
+		if (callback)
+		{
+			callback (args...);
+		}
+		return true;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+}
+
 nano::transport::tcp_socket::tcp_socket (nano::node & node_a, nano::transport::socket_endpoint endpoint_type_a) :
 	node{ node_a },
 	strand{ node_a.io_ctx.get_executor () },
-	task{ strand },
 	raw_socket{ node_a.io_ctx },
 	endpoint_type{ endpoint_type_a }
 {
-	start ();
 }
 
 nano::transport::tcp_socket::tcp_socket (nano::node & node_a, asio::ip::tcp::socket raw_socket_a, nano::endpoint const & remote_endpoint_a, nano::transport::socket_endpoint endpoint_type_a) :
 	node{ node_a },
 	strand{ node_a.io_ctx.get_executor () },
-	task{ strand },
 	raw_socket{ std::move (raw_socket_a) },
 	remote_endpoint{ remote_endpoint_a },
 	endpoint_type{ endpoint_type_a },
@@ -40,43 +57,53 @@ nano::transport::tcp_socket::tcp_socket (nano::node & node_a, asio::ip::tcp::soc
 	boost::system::error_code ec_ignored;
 	local_endpoint = raw_socket.local_endpoint (ec_ignored);
 
-	start ();
 }
 
-nano::transport::tcp_socket::~tcp_socket ()
-{
-	close ();
-}
+nano::transport::tcp_socket::~tcp_socket () = default;
 
 void nano::transport::tcp_socket::close ()
 {
-	stop ();
-
-	if (closed) // Avoid closing the socket multiple times
+	if (node.io_ctx.get_executor ().running_in_this_thread () || node.io_ctx.stopped ())
 	{
+		close_async ();
 		return;
 	}
+	if (auto self = weak_from_this ().lock ())
+	{
+		auto done = std::make_shared<std::promise<void>> ();
+		auto future = done->get_future ();
+		asio::dispatch (strand, [self, done] {
+			self->close_waiters.push_back (done);
+			self->close_impl ();
+			self->finish_close ();
+		});
+		future.wait ();
+	}
+}
 
-	// Node context must be running to gracefully stop async tasks
-	debug_assert (!node.io_ctx.stopped ());
-	// Ensure that we are not trying to await the task while running on the same thread / io_context
-	debug_assert (!node.io_ctx.get_executor ().running_in_this_thread ());
-
-	// Dispatch close raw socket to the strand, wait synchronously for the operation to complete
-	auto fut = asio::dispatch (strand, asio::use_future ([this] () {
-		close_impl ();
-	}));
-	fut.wait (); // Blocking call
+void nano::transport::tcp_socket::finish_close ()
+{
+	debug_assert (strand.running_in_this_thread ());
+	if (closed && !connect_in_progress && !read_in_progress && !write_in_progress)
+	{
+		auto waiters = std::move (close_waiters);
+		close_waiters.clear ();
+		for (auto const & waiter : waiters)
+		{
+			waiter->set_value ();
+		}
+	}
 }
 
 void nano::transport::tcp_socket::close_async ()
 {
-	// Node context must be running to gracefully stop async tasks
-	debug_assert (!node.io_ctx.stopped ());
-
-	asio::dispatch (strand, [this, /* lifetime guard */ this_s = shared_from_this ()] () {
-		close_impl ();
-	});
+	if (!node.io_ctx.stopped ())
+	{
+		if (auto self = weak_from_this ().lock ())
+		{
+			asio::dispatch (strand, [self] { self->close_impl (); });
+		}
+	}
 }
 
 void nano::transport::tcp_socket::close_impl ()
@@ -88,6 +115,7 @@ void nano::transport::tcp_socket::close_impl ()
 		return;
 	}
 
+	checkup_timer.cancel ();
 	boost::system::error_code ec;
 	raw_socket.shutdown (asio::ip::tcp::socket::shutdown_both, ec); // Best effort, ignore errors
 	raw_socket.close (ec); // Best effort, ignore errors
@@ -105,64 +133,32 @@ void nano::transport::tcp_socket::close_impl ()
 
 void nano::transport::tcp_socket::start ()
 {
-	release_assert (!task.joinable ());
-	task = nano::async::task (strand, ongoing_checkup ());
+	asio::dispatch (strand, [self = shared_from_this ()] { self->schedule_checkup (); });
 }
 
-void nano::transport::tcp_socket::stop ()
-{
-	if (task.running ())
-	{
-		task.cancel ();
-		task.join ();
-	}
-}
-
-auto nano::transport::tcp_socket::ongoing_checkup () -> asio::awaitable<void>
+void nano::transport::tcp_socket::schedule_checkup ()
 {
 	debug_assert (strand.running_in_this_thread ());
-
-	auto const ended = co_await nano::async::settle (run_checkup ());
-	debug_assert (strand.running_in_this_thread ());
-
-	// A bug in one connection must not take the node down, so it only closes that connection
-	if (ended.unexpected)
+	if (closed)
 	{
-		node.logger.error (nano::log::type::tcp_socket, "Checkup stopped by an unexpected exception: {} ({})", *ended.unexpected, remote_endpoint);
-		debug_assert (false, "unexpected exception");
+		return;
 	}
-
-	// Close the socket if checkup task is canceled for any reason
-	close_impl ();
-}
-
-auto nano::transport::tcp_socket::run_checkup () -> asio::awaitable<void>
-{
-	while (!co_await nano::async::cancelled () && alive ())
+	if (!checkup ())
 	{
-		bool healthy = checkup ();
-		if (!healthy)
+		node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::unhealthy);
+		close_impl ();
+		return;
+	}
+	checkup_timer.expires_after (node.config.tcp->checkup_interval);
+	checkup_timer.async_wait ([weak = weak_from_this ()] (boost::system::error_code const & ec) {
+		if (!ec)
 		{
-			node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::unhealthy);
-			node.logger.debug (nano::log::type::tcp_socket, "Unhealthy socket detected: {} (timed out: {})",
-			remote_endpoint,
-			timed_out.load ());
-
-			close_impl ();
-
-			break; // Stop the checkup task
-		}
-		else
-		{
-			std::chrono::seconds sleep_duration = node.config.tcp->checkup_interval;
-			auto const slept = co_await nano::async::sleep_for (sleep_duration);
-			if (!slept)
+			if (auto self = weak.lock ())
 			{
-				break; // Cancelled, the socket is closing
+				self->schedule_checkup ();
 			}
-
 		}
-	}
+	});
 }
 
 bool nano::transport::tcp_socket::checkup ()
@@ -181,7 +177,7 @@ bool nano::transport::tcp_socket::checkup ()
 		auto const io_threshold = node.config.tcp->io_timeout;
 		auto const silence_threshold = node.config.tcp->silent_timeout;
 		auto age = [now] (clock::time_point since) {
-			return std::chrono::duration_cast<std::chrono::seconds> (now - since);
+			return std::chrono::ceil<std::chrono::seconds> (now - since);
 		};
 
 		if (io_threshold.count () > 0)
@@ -215,7 +211,7 @@ bool nano::transport::tcp_socket::checkup ()
 	else // Not connected yet
 	{
 		auto const now = std::chrono::steady_clock::now ();
-		auto const elapsed = std::chrono::duration_cast<std::chrono::seconds> (now - time_created);
+		auto const elapsed = std::chrono::ceil<std::chrono::seconds> (now - time_created);
 
 		if (elapsed > node.config.tcp->connect_timeout)
 		{
@@ -231,191 +227,206 @@ bool nano::transport::tcp_socket::checkup ()
 }
 
 // TODO: This is only used in tests, remove it, this creates untracked socket
-auto nano::transport::tcp_socket::co_connect_impl (nano::endpoint endpoint) -> asio::awaitable<nano::io_result<void>>
-{
-	debug_assert (strand.running_in_this_thread ());
-	debug_assert (endpoint_type == socket_endpoint::client);
-	if (closed)
-	{
-		co_return asio::error::operation_aborted;
-	}
-	if (connect_in_progress.exchange (true))
-	{
-		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
-	}
-	if (raw_socket.is_open ())
-	{
-		connect_in_progress = false;
-		co_return asio::error::already_connected;
-	}
-
-	auto const result = co_await raw_socket.async_connect (endpoint, nano::async::use_result);
-	connect_in_progress = false;
-	if (closed)
-	{
-		co_return asio::error::operation_aborted;
-	}
-
-	if (!result)
-	{
-		node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_error);
-		node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::connect_error);
-		node.stats.inc (nano::stat::type::tcp_socket_connect_ec, nano::to_stat_detail (result.error ()));
-		node.logger.debug (nano::log::type::tcp_socket, "Failed to connect to: {} ({})", endpoint, result.error ());
-
-		error = true;
-		close_impl ();
-
-		co_return result;
-	}
-
-	// Best effort to get the endpoints
-	boost::system::error_code ec_ignored;
-	local_endpoint = raw_socket.local_endpoint (ec_ignored);
-	remote_endpoint = raw_socket.remote_endpoint (ec_ignored);
-
-	connected = true; // Mark as connected
-	time_connected = clock::now ();
-	last_send = last_receive = time_connected.load ();
-
-	node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_success);
-	node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::connect_success);
-	node.logger.debug (nano::log::type::tcp_socket, "Successfully connected to: {} from local: {}",
-	remote_endpoint, local_endpoint);
-
-	co_return result;
-}
-
 void nano::transport::tcp_socket::async_connect (nano::endpoint endpoint, std::function<void (boost::system::error_code const &)> callback)
 {
-	spawn_for_callback (co_connect_impl (endpoint), std::move (callback));
-}
-
-void nano::transport::tcp_socket::spawn_for_callback (asio::awaitable<nano::io_result<void>> operation, std::function<void (boost::system::error_code const &)> callback)
-{
-	debug_assert (callback);
-	// The callback runs on the strand, and settle lets no exception reach it
-	asio::co_spawn (strand, nano::async::settle (std::move (operation)), [callback, /* lifetime guard */ this_s = shared_from_this ()] (std::exception_ptr const &, nano::async::settled const & ended) {
-		// A bug in one connection must not take the node down, so it only closes that connection
-		if (ended.unexpected)
+	asio::dispatch (strand, [self = shared_from_this (), endpoint, callback = std::move (callback)] () mutable {
+		if (self->closed || self->connect_in_progress.exchange (true))
 		{
-			this_s->node.logger.error (nano::log::type::tcp_socket, "Operation stopped by an unexpected exception: {} ({})", *ended.unexpected, this_s->remote_endpoint);
-			debug_assert (false, "unexpected exception");
-			this_s->close_impl ();
+			auto const ec = self->closed ? boost::system::error_code{ asio::error::operation_aborted } : boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+			if (!complete_safely (callback, ec))
+			{
+				self->close_impl ();
+			}
+			return;
 		}
-		callback (ended.ec); // Empty on success
+		if (self->raw_socket.is_open ())
+		{
+			self->connect_in_progress = false;
+			if (!complete_safely (callback, boost::system::error_code{ asio::error::already_connected }))
+			{
+				self->close_impl ();
+			}
+			self->finish_close ();
+			return;
+		}
+		self->raw_socket.async_connect (endpoint, asio::bind_executor (self->strand, [self, endpoint, callback = std::move (callback)] (boost::system::error_code ec) {
+			self->connect_in_progress = false;
+			if (self->closed && !ec)
+			{
+				ec = asio::error::operation_aborted;
+			}
+			if (ec)
+			{
+				self->node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_error);
+				self->node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::connect_error);
+				self->node.stats.inc (nano::stat::type::tcp_socket_connect_ec, nano::to_stat_detail (ec));
+				self->error = true;
+				self->close_impl ();
+			}
+			else
+			{
+				boost::system::error_code ignored;
+				self->local_endpoint = self->raw_socket.local_endpoint (ignored);
+				self->remote_endpoint = self->raw_socket.remote_endpoint (ignored);
+				self->connected = true;
+				self->time_connected = clock::now ();
+				self->last_send = self->last_receive = self->time_connected.load ();
+				self->node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_connect_success);
+				self->node.stats.inc (nano::stat::type::tcp_socket, nano::stat::detail::connect_success);
+			}
+			if (!complete_safely (callback, ec))
+			{
+				self->node.logger.error (nano::log::type::tcp_socket, "Connect completion threw ({})", endpoint);
+				self->close_impl ();
+			}
+			self->finish_close ();
+		}));
 	});
 }
 
 boost::system::error_code nano::transport::tcp_socket::blocking_connect (nano::endpoint endpoint)
 {
-	auto fut = asio::co_spawn (strand, co_connect_impl (endpoint), asio::use_future);
-	fut.wait (); // Blocking call
-	auto const result = fut.get ();
-	return result.error (); // Empty on success
-}
-
-auto nano::transport::tcp_socket::co_read (nano::shared_buffer buffer, size_t target_size) -> asio::awaitable<nano::io_result<void>>
-{
-	debug_assert (strand.running_in_this_thread ());
-	if (closed)
-	{
-		co_return asio::error::operation_aborted;
-	}
-	if (read_in_progress.exchange (true))
-	{
-		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
-	}
-	release_assert (target_size <= buffer->size (), "read buffer size mismatch");
-
-	read_started = clock::now ();
-	auto const size_read = co_await asio::async_read (raw_socket, asio::buffer (buffer->data (), target_size), nano::async::use_result);
-	read_started = {};
-	read_in_progress = false;
-
-	if (!size_read)
-	{
-		node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_read_error);
-		node.stats.inc (nano::stat::type::tcp_socket_read_ec, nano::to_stat_detail (size_read.error ()));
-		node.logger.debug (nano::log::type::tcp_socket, "Error reading from: {} ({})", remote_endpoint, size_read.error ());
-
-		error = true;
-		close_impl ();
-
-		co_return size_read.error ();
-	}
-
-	// Callers take the whole buffer as read, so a completed read must have filled it
-	release_assert (*size_read == target_size, "read completed without filling the buffer");
-
-	last_receive = clock::now ();
-	node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::in, *size_read);
-
-	co_return nano::io_success ();
+	auto done = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto future = done->get_future ();
+	async_connect (endpoint, [done] (auto const & ec) { done->set_value (ec); });
+	return future.get ();
 }
 
 void nano::transport::tcp_socket::async_read (nano::shared_buffer buffer, size_t size, std::function<void (boost::system::error_code const &)> callback)
 {
-	spawn_for_callback (co_read (buffer, size), std::move (callback));
+	asio::dispatch (strand, [self = shared_from_this (), buffer = std::move (buffer), size, callback = std::move (callback)] () mutable {
+		if (self->closed || self->read_in_progress.exchange (true))
+		{
+			auto const ec = self->closed ? boost::system::error_code{ asio::error::operation_aborted } : boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+			if (!complete_safely (callback, ec))
+			{
+				self->node.logger.error (nano::log::type::tcp_socket, "Read completion threw ({})", self->remote_endpoint);
+				self->close_impl ();
+			}
+			return;
+		}
+		release_assert (size <= buffer->size (), "read buffer size mismatch");
+		self->read_started = clock::now ();
+		asio::async_read (self->raw_socket, asio::buffer (buffer->data (), size), asio::bind_executor (self->strand,
+		[self, buffer, size, callback = std::move (callback)] (boost::system::error_code ec, size_t transferred) mutable {
+			self->read_started = {};
+			self->read_in_progress = false;
+			if (self->closed && !ec)
+			{
+				ec = asio::error::operation_aborted;
+			}
+			if (ec)
+			{
+				self->node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_read_error);
+				self->node.stats.inc (nano::stat::type::tcp_socket_read_ec, nano::to_stat_detail (ec));
+				self->error = true;
+				self->close_impl ();
+			}
+			else
+			{
+				debug_assert (transferred == size);
+				self->last_receive = clock::now ();
+				self->node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::in, transferred);
+			}
+			if (callback)
+			{
+				try
+				{
+					callback (ec);
+				}
+				catch (...)
+				{
+					self->node.logger.error (nano::log::type::tcp_socket, "Read completion threw ({})", self->remote_endpoint);
+					self->close_impl ();
+				}
+			}
+			self->finish_close ();
+		}));
+	});
 }
 
 boost::system::error_code nano::transport::tcp_socket::blocking_read (nano::shared_buffer buffer, size_t size)
 {
-	auto fut = asio::co_spawn (strand, co_read (buffer, size), asio::use_future);
-	fut.wait (); // Blocking call
-	auto const result = fut.get ();
-	return result.error (); // Empty on success
+	auto done = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto future = done->get_future ();
+	async_read (std::move (buffer), size, [done] (auto const & ec) { done->set_value (ec); });
+	return future.get ();
 }
 
-auto nano::transport::tcp_socket::co_write (nano::shared_buffer buffer, size_t target_size) -> asio::awaitable<nano::io_result<void>>
+void nano::transport::tcp_socket::async_write (nano::shared_const_buffer buffer, std::function<void (boost::system::error_code const &, size_t)> callback)
 {
-	debug_assert (strand.running_in_this_thread ());
-	if (closed)
-	{
-		co_return asio::error::operation_aborted;
-	}
-	if (write_in_progress.exchange (true))
-	{
-		co_return boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
-	}
-	release_assert (target_size <= buffer->size (), "write buffer size mismatch");
-
-	write_started = clock::now ();
-	auto const size_written = co_await asio::async_write (raw_socket, asio::buffer (buffer->data (), target_size), nano::async::use_result);
-	write_started = {};
-	write_in_progress = false;
-
-	if (!size_written)
-	{
-		node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_write_error);
-		node.stats.inc (nano::stat::type::tcp_socket_write_ec, nano::to_stat_detail (size_written.error ()));
-		node.logger.debug (nano::log::type::tcp_socket, "Error writing to: {} ({})", remote_endpoint, size_written.error ());
-
-		error = true;
-		close_impl ();
-
-		co_return size_written.error ();
-	}
-
-	debug_assert (*size_written == target_size);
-
-	last_send = clock::now ();
-	node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::out, *size_written);
-
-	co_return nano::io_success ();
+	asio::dispatch (strand, [self = shared_from_this (), buffer = std::move (buffer), callback = std::move (callback)] () mutable {
+		if (self->closed || self->write_in_progress.exchange (true))
+		{
+			auto const ec = self->closed ? boost::system::error_code{ asio::error::operation_aborted } :
+				boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+			if (!complete_safely (callback, ec, size_t{ 0 }))
+			{
+				self->node.logger.error (nano::log::type::tcp_socket, "Write completion threw ({})", self->remote_endpoint);
+				self->close_impl ();
+			}
+			return;
+		}
+		self->write_started = clock::now ();
+		// The handler owns the buffer until the composed write completes.
+		nano::async_write (self->raw_socket, buffer, asio::bind_executor (self->strand,
+		[self, buffer, callback = std::move (callback)] (boost::system::error_code ec, size_t size) mutable {
+			self->write_started = {};
+			self->write_in_progress = false;
+			if (self->closed && !ec)
+			{
+				ec = asio::error::operation_aborted;
+			}
+			if (ec)
+			{
+				self->node.stats.inc (nano::stat::type::tcp, nano::stat::detail::tcp_write_error);
+				self->node.stats.inc (nano::stat::type::tcp_socket_write_ec, nano::to_stat_detail (ec));
+				self->error = true;
+				self->close_impl ();
+			}
+			else
+			{
+				self->last_send = clock::now ();
+				self->node.stats.add (nano::stat::type::traffic_tcp, nano::stat::detail::all, nano::stat::dir::out, size);
+			}
+			if (callback)
+			{
+				try
+				{
+					callback (ec, size);
+				}
+				catch (...)
+				{
+					self->node.logger.error (nano::log::type::tcp_socket, "Write completion threw ({})", self->remote_endpoint);
+					self->close_impl ();
+				}
+			}
+			self->finish_close ();
+		}));
+	});
 }
 
 void nano::transport::tcp_socket::async_write (nano::shared_buffer buffer, std::function<void (boost::system::error_code const &)> callback)
 {
-	spawn_for_callback (co_write (buffer, buffer->size ()), std::move (callback));
+	async_write (nano::shared_const_buffer{ buffer }, [callback = std::move (callback)] (auto const & ec, size_t) {
+		if (callback)
+		{
+			callback (ec);
+		}
+	});
 }
 
 boost::system::error_code nano::transport::tcp_socket::blocking_write (nano::shared_buffer buffer, size_t size)
 {
-	auto fut = asio::co_spawn (strand, co_write (buffer, size), asio::use_future);
-	fut.wait (); // Blocking call
-	auto const result = fut.get ();
-	return result.error (); // Empty on success
+	release_assert (size <= buffer->size (), "write buffer size mismatch");
+	if (size != buffer->size ())
+	{
+		buffer = std::make_shared<std::vector<uint8_t>> (buffer->begin (), buffer->begin () + size);
+	}
+	auto done = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto future = done->get_future ();
+	async_write (std::move (buffer), [done] (auto const & ec) { done->set_value (ec); });
+	return future.get ();
 }
 
 nano::endpoint nano::transport::tcp_socket::get_remote_endpoint () const

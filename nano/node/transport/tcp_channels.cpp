@@ -55,8 +55,6 @@ void nano::transport::tcp_channels::close ()
 
 	for (auto const & entry : channels_l)
 	{
-		entry.socket->close ();
-		entry.server->close ();
 		entry.channel->close ();
 	}
 }
@@ -192,8 +190,6 @@ void nano::transport::tcp_channels::erase (nano::tcp_endpoint const & endpoint_a
 	{
 		node.logger.debug (nano::log::type::tcp_channels, "Removing channel: {}", entry->channel);
 
-		entry->socket->close ();
-		entry->server->close ();
 		entry->channel->close ();
 	}
 }

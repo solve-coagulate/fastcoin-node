@@ -58,10 +58,17 @@ std::size_t nano::rate::token_bucket::consume_up_to (std::size_t tokens, clock::
 	{
 		return tokens;
 	}
-	auto const granted = std::min (tokens, available (now));
+	auto const current = projected (now);
+	if (current <= 0)
+	{
+		return 0;
+	}
+	// Bound the floating-point balance before converting it to an integer.
+	auto const granted = current >= static_cast<double> (tokens) ? tokens : static_cast<std::size_t> (current);
 	if (granted > 0)
 	{
-		consume (granted, now);
+		balance = current - static_cast<double> (granted);
+		last_refill = std::max (last_refill, now);
 	}
 	return granted;
 }

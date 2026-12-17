@@ -84,6 +84,13 @@ TEST (token_bucket, consume_up_to)
 	ASSERT_EQ (unlimited.consume_up_to (20, now), 20);
 }
 
+TEST (token_bucket, consume_up_to_large_capacity)
+{
+	auto const now = test_clock::now ();
+	nano::rate::token_bucket bucket{ std::numeric_limits<std::size_t>::max (), 2.0, now };
+	ASSERT_EQ (bucket.consume_up_to (7, now), 7);
+}
+
 TEST (token_bucket, burst_capacity)
 {
 	auto const now = test_clock::now ();

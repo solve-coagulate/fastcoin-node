@@ -39,6 +39,13 @@ public:
 
 	// Pops the next request in round robin order, something must be queued
 	value_type next ();
+	// Pops the next request whose key is ready, preserving the ring's turn.
+	template <typename Predicate>
+	std::optional<value_type> next_ready (Predicate && ready)
+	{
+		return ring.next_ready (std::forward<Predicate> (ready));
+	}
+
 	// Pops up to max_count requests in round robin order
 	batch next_batch (size_t max_count);
 

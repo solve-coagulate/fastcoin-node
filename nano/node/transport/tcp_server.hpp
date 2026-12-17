@@ -40,35 +40,13 @@ public:
 	}
 
 private:
-	enum class handshake_status
-	{
-		abort,
-		handshake,
-		realtime,
-	};
-
-	void stop ();
-
-	asio::awaitable<void> start_impl ();
-	// Serves the connection: the handshake, then realtime messages until one is invalid
-	asio::awaitable<nano::io_result<void>> run ();
-	// Exchanges handshake messages until the connection switches to realtime mode or the handshake is aborted
-	asio::awaitable<nano::io_result<handshake_status>> perform_handshake ();
-	// Receives realtime messages until one is invalid
-	asio::awaitable<nano::io_result<void>> run_realtime ();
-
-	// Reads the next message, refusing one of any other type than `expected_type` as an invalid type before its payload is read
-	asio::awaitable<nano::io_result<nano::deserialize_message_result>> receive_message (std::optional<nano::messages::message_type> expected_type = std::nullopt);
-	asio::awaitable<nano::io_result<nano::deserialize_message_result>> receive_message_impl (std::optional<nano::messages::message_type> expected_type);
-	// Reads `size` bytes into the buffer and returns a view of them
-	asio::awaitable<nano::io_result<nano::buffer_view>> read_socket (size_t size) const;
-
-	// Handles a handshake message from the peer, answering the query it carries
-	asio::awaitable<nano::io_result<handshake_status>> process_handshake (nano::messages::node_id_handshake const & message);
-	// Sends a handshake response together with this node's own query
-	asio::awaitable<nano::io_result<void>> send_handshake_response (nano::messages::node_id_handshake::response_payload const & response);
-	// Sends the query that opens a handshake
-	asio::awaitable<nano::io_result<void>> send_handshake_request ();
+	void receive_message ();
+	void receive_payload (nano::messages::message_header header);
+	void process_message (nano::deserialize_message_result);
+	void process_handshake (nano::messages::node_id_handshake const &);
+	void finish_handshake (std::optional<nano::messages::node_id_handshake::response_payload>, uint8_t version);
+	void send_handshake_request ();
+	void send_handshake_response (nano::messages::node_id_handshake::response_payload const &, std::function<void (boost::system::error_code const &)>);
 
 private:
 	nano::node & node;
@@ -77,13 +55,14 @@ private:
 	std::shared_ptr<nano::transport::tcp_channel> channel; // Every realtime connection must have an associated channel
 
 	nano::async::strand & strand; // The socket's, whose operations run only on it
-	nano::async::task task;
+
 
 	nano::shared_buffer buffer;
 	// Larger than any payload a header length field can request, so a read can never exceed it.
 	static size_t constexpr max_buffer_size = 65 * 1024;
 
 	std::atomic<bool> handshake_received{ false };
+	size_t handshake_messages{ 0 }; // Strand only
 
 	// Cookie of the handshake query sent on this connection, which the peer's response has to sign, empty before the query and once a response used it
 	std::optional<nano::uint256_union> handshake_cookie;

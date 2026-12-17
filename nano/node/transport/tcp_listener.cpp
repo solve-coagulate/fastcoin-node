@@ -178,7 +178,6 @@ void nano::transport::tcp_listener::stop ()
 	for (auto const & connection : contents_l.connections)
 	{
 		connection.socket->close ();
-		connection.server->close ();
 	}
 
 	logger.debug (nano::log::type::tcp_listener, "Stopped");
@@ -228,7 +227,6 @@ void nano::transport::tcp_listener::purge (nano::unique_lock<nano::mutex> & lock
 		logger.debug (nano::log::type::tcp_listener, "Evicting dead connection: {}", connection.endpoint);
 
 		connection.socket->close ();
-		connection.server->close ();
 	}
 }
 
@@ -560,6 +558,7 @@ auto nano::transport::tcp_listener::admit (asio::ip::tcp::socket raw_socket, nan
 	logger.debug (nano::log::type::tcp_listener, "Accepted connection: {} ({})", remote_endpoint, type);
 
 	auto socket = std::make_shared<nano::transport::tcp_socket> (node, std::move (raw_socket), remote_endpoint, to_socket_endpoint (type));
+	socket->start ();
 	auto server = std::make_shared<nano::transport::tcp_server> (node, socket);
 	server->start ();
 

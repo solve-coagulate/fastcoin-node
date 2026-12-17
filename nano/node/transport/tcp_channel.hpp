@@ -15,7 +15,7 @@ namespace nano::transport
 {
 // A message waiting in a channel to be sent, with the callback to run once it is written or has failed
 using traffic_entry = std::pair<nano::shared_const_buffer, nano::transport::send_callback>;
-// The messages a channel waits to send, served round robin by traffic type and popped by the sender a batch at a time
+// Messages are served round robin by traffic type.
 using traffic_queue = nano::enum_fair_queue<nano::transport::traffic_entry, nano::transport::traffic_type, /* batch capacity */ 8>;
 
 class tcp_channel final : public nano::transport::channel, public std::enable_shared_from_this<tcp_channel>
@@ -50,16 +50,11 @@ protected:
 	bool max_impl (nano::transport::traffic_type) override;
 
 private:
-	void start ();
-	void stop ();
-
-	asio::awaitable<void> start_sending (nano::async::condition &);
-	// Writes queued sends, reporting each to its callback, until cancelled or one fails, returning that error
-	asio::awaitable<nano::io_result<void>> run_sending (nano::async::condition &);
-	// Writes one buffer once its bandwidth is allocated, returning the first failure; the caller reports it to the send's callback
-	asio::awaitable<nano::io_result<void>> send_one (nano::transport::traffic_type, nano::shared_const_buffer const &);
+	void schedule_pump ();
+	void pump_sending ();
+	void retry_sending ();
 	void finish_pending ();
-	traffic_queue & queue_for (nano::transport::traffic_type);
+	void send_one (nano::transport::traffic_type, nano::shared_const_buffer const &, send_callback);
 
 public:
 	std::shared_ptr<nano::transport::tcp_socket> socket;
@@ -69,22 +64,24 @@ private:
 	nano::endpoint local_endpoint;
 
 	nano::async::strand & strand; // The socket's, whose operations run only on it
-	nano::async::task sending_task;
+	asio::steady_timer send_timer{ strand };
+	bool retry_pending{ false }; // Strand only
+	bool writing{ false }; // Strand only
+	bool pump_scheduled{ false }; // Protected by mutex
 
 	mutable nano::mutex mutex;
-	// Each limiter has its own fair queue so a throttled send cannot block the other.
-	traffic_queue generic_queue;
-	traffic_queue bootstrap_queue;
+	traffic_queue queue;
 	std::atomic<bool> closing{ false };
 
 	struct pending_send
 	{
 		traffic_queue::value_type value;
 		size_t reserved{ 0 };
+		std::chrono::steady_clock::time_point retry_at{};
 	};
 	// Accessed only on the strand.
 	std::array<std::optional<pending_send>, 2> pending;
-	size_t next_bucket{ 0 };
+	std::array<size_t, 2> allocated{};
 
 public: // Logging
 	void operator() (nano::object_stream &) const override;

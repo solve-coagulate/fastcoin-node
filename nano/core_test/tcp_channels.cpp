@@ -265,6 +265,7 @@ TEST (tcp_channels, create_endpoint_in_use)
 	auto const remote = acceptor.local_endpoint ();
 	auto const connect = [&node, &remote] () {
 		auto socket = std::make_shared<nano::transport::tcp_socket> (node);
+		socket->start ();
 		EXPECT_FALSE (socket->blocking_connect (remote));
 		nano::transport::peer_info const peer{ .node_id = nano::keypair{}.pub, .protocol_version = node.network_params.network.protocol_version };
 		return node.network.tcp_channels.create (socket, std::make_shared<nano::transport::tcp_server> (node, socket), peer);

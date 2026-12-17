@@ -47,5 +47,6 @@ TEST (tcp_socket, remote_endpoint_after_reset)
 
 	// The socket reports the endpoint it was given
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node, std::move (accepted), remote_endpoint);
+	socket->start ();
 	ASSERT_EQ (remote_endpoint, socket->get_remote_endpoint ());
 }

@@ -23,19 +23,22 @@ TEST (socket, overlapping_reads_are_rejected)
 	auto & node = *system.add_node ();
 	nano::test::peer_listener listener{ node };
 	auto socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
 
 	auto buffer = std::make_shared<std::vector<uint8_t>> (1);
-	auto first = asio::co_spawn (socket->get_strand (), socket->co_read (buffer, 1), asio::use_future);
-	auto second = asio::co_spawn (socket->get_strand (), socket->co_read (buffer, 1), asio::use_future);
-	ASSERT_EQ (second.wait_for (5s), std::future_status::ready);
-	auto const rejected = second.get ();
-	ASSERT_FALSE (rejected);
-	EXPECT_EQ (rejected.error (), boost::system::errc::make_error_code (boost::system::errc::operation_in_progress));
+	auto first = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto second = std::make_shared<std::promise<boost::system::error_code>> ();
+	auto first_result = first->get_future ();
+	auto second_result = second->get_future ();
+	socket->async_read (buffer, 1, [first] (auto const & ec) { first->set_value (ec); });
+	socket->async_read (buffer, 1, [second] (auto const & ec) { second->set_value (ec); });
+	ASSERT_EQ (second_result.wait_for (5s), std::future_status::ready);
+	EXPECT_EQ (second_result.get (), boost::system::errc::make_error_code (boost::system::errc::operation_in_progress));
 
 	socket->close ();
-	ASSERT_EQ (first.wait_for (5s), std::future_status::ready);
-	EXPECT_FALSE (first.get ());
+	ASSERT_EQ (first_result.wait_for (5s), std::future_status::ready);
+	EXPECT_TRUE (first_result.get ());
 }
 
 /*
@@ -84,6 +87,7 @@ TEST (socket_timeout, connect)
 
 	// A client socket that never connects
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 
 	// The checkup closes it once the connect timeout has passed
 	ASSERT_TIMELY (5s, !socket->alive ());
@@ -103,6 +107,7 @@ TEST (socket_timeout, read)
 	// A listener that holds the connection and never sends
 	nano::test::peer_listener listener{ node };
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
 
 	// The read waits until the timeout closes the socket
@@ -126,6 +131,7 @@ TEST (socket_timeout, write)
 	// A listener that holds the connection and never reads from it
 	nano::test::peer_listener listener{ node };
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
 
 	// Writes succeed until the buffers fill, then one stalls until the timeout closes the socket
@@ -155,6 +161,7 @@ TEST (socket_timeout, read_after_receive)
 	// A peer that sends one byte and then nothing
 	nano::test::peer_listener listener{ node };
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
 	auto const peer = listener.accept ();
 	ASSERT_NE (nullptr, peer);
@@ -181,6 +188,7 @@ TEST (socket_timeout, write_after_send)
 	// A listener that holds the connection and never reads from it
 	nano::test::peer_listener listener{ node };
 	auto const socket = std::make_shared<nano::transport::tcp_socket> (node);
+	socket->start ();
 	ASSERT_FALSE (socket->blocking_connect (listener.endpoint ()));
 
 	// The first write goes through, later ones fill the buffers until one stalls and the timeout closes the socket

@@ -17,6 +17,7 @@
 #include <boost/asio/post.hpp>
 
 #include <memory>
+#include <stdexcept>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -43,6 +44,7 @@ unregistered_channel::unregistered_channel (nano::node & node) :
 	auto accepted = acceptor.accept ();
 	auto const remote_endpoint = accepted.remote_endpoint ();
 	socket = std::make_shared<nano::transport::tcp_socket> (node, std::move (accepted), remote_endpoint);
+	socket->start ();
 
 	nano::transport::peer_info const peer{ .node_id = nano::keypair{}.pub, .protocol_version = node.network_params.network.protocol_version };
 	channel = std::make_shared<nano::transport::tcp_channel> (node, socket, peer);
@@ -217,4 +219,210 @@ TEST (tcp_channel, bandwidth_kept_per_limiter)
 	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) >= 1);
 	ASSERT_FALSE (bootstrap.is_set ());
 	ASSERT_EQ (1, node.stats.count (nano::stat::type::tcp_channel, nano::stat::detail::send, nano::stat::dir::out));
+}
+
+
+TEST (tcp_channel, throttled_bucket_has_bounded_retries_and_drains)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	unregistered_channel connection{ node };
+	auto const bootstrap = nano::transport::traffic_type::bootstrap_server;
+	starve_bandwidth (node, bootstrap);
+	nano::messages::keepalive const keepalive{ nano::dev::network_params.network };
+	std::array<nano::test::shared_result<boost::system::error_code>, 3> results;
+	std::array<nano::test::shared_counter, 3> calls;
+	for (size_t i = 0; i < results.size (); ++i)
+	{
+		ASSERT_TRUE (connection.channel->send (keepalive, bootstrap, [result = results[i], count = calls[i]] (auto const & ec) {
+			result.set (ec);
+			count.inc ();
+		}));
+	}
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) >= 1);
+	auto const waits = node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+	auto const start = std::chrono::steady_clock::now ();
+
+	// Generic sends wake the sender repeatedly while bootstrap remains starved.
+	nano::test::shared_counter generic_calls;
+	for (size_t i = 0; i < 40; ++i)
+	{
+		ASSERT_TRUE (connection.channel->send (keepalive, nano::transport::traffic_type::test, [generic_calls] (auto const & ec) {
+			if (!ec)
+			{
+				generic_calls.inc ();
+			}
+		}));
+	}
+	ASSERT_TIMELY (5s, generic_calls.value () == 40);
+	for (auto const & result : results)
+	{
+		ASSERT_FALSE (result.is_set ());
+	}
+	auto const elapsed = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::steady_clock::now () - start).count ();
+	auto const after = node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+	EXPECT_LE (after - waits, elapsed / 100 + 2);
+
+	connection.channel->close ();
+	for (size_t i = 0; i < results.size (); ++i)
+	{
+		ASSERT_TRUE (results[i].is_set ());
+		auto const [ec] = results[i].get ();
+		EXPECT_EQ (ec, boost::asio::error::operation_aborted);
+		EXPECT_EQ (calls[i].value (), 1);
+	}
+}
+
+TEST (tcp_channel, configured_bandwidth_allocation)
+{
+	nano::test::system system;
+	nano::messages::keepalive const keepalive{ nano::dev::network_params.network };
+	auto config = system.default_config ();
+	config.tcp->bandwidth_allocation = 2 * keepalive.to_shared_const_buffer ().size ();
+	auto & node = *system.add_node (config);
+	unregistered_channel connection{ node };
+	auto const type = nano::transport::traffic_type::test;
+	nano::test::shared_result<boost::system::error_code> first;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [first] (auto const & ec) { first.set (ec); }));
+	ASSERT_TIMELY (5s, first.is_set ());
+	ASSERT_FALSE (std::get<0> (first.get ()));
+
+	// Exactly one more message fits in the cached allocation.
+	starve_bandwidth (node, type);
+	nano::test::shared_result<boost::system::error_code> second;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [second] (auto const & ec) { second.set (ec); }));
+	ASSERT_TIMELY (5s, second.is_set ());
+	ASSERT_FALSE (std::get<0> (second.get ()));
+
+	auto const waits = node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out);
+	nano::test::shared_result<boost::system::error_code> third;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [third] (auto const & ec) { third.set (ec); }));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > waits);
+	ASSERT_FALSE (third.is_set ());
+	connection.channel->close ();
+	ASSERT_TRUE (third.is_set ());
+	EXPECT_EQ (std::get<0> (third.get ()), boost::asio::error::operation_aborted);
+}
+
+TEST (tcp_channel, throwing_abort_callback_does_not_interrupt_drain)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	unregistered_channel connection{ node };
+	auto const type = nano::transport::traffic_type::bootstrap_server;
+	starve_bandwidth (node, type);
+	nano::messages::keepalive const keepalive{ nano::dev::network_params.network };
+	nano::test::shared_counter throws;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [throws] (auto const &) {
+		throws.inc ();
+		throw std::runtime_error{ "test callback" };
+	}));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > 0);
+	nano::test::shared_result<boost::system::error_code> result;
+	nano::test::shared_counter calls;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [result, calls] (auto const & ec) {
+		result.set (ec);
+		calls.inc ();
+	}));
+	connection.channel->close ();
+	EXPECT_EQ (throws.value (), 1);
+	ASSERT_TRUE (result.is_set ());
+	EXPECT_EQ (std::get<0> (result.get ()), boost::asio::error::operation_aborted);
+	EXPECT_EQ (calls.value (), 1);
+}
+
+TEST (tcp_channel, message_larger_than_bucket)
+{
+	nano::test::system system;
+	auto config = system.default_config ();
+	config.tcp->bandwidth_allocation = 0;
+	auto & node = *system.add_node (config);
+	unregistered_channel connection{ node };
+	auto const type = nano::transport::traffic_type::bootstrap_server;
+	node.outbound_limiter.reset (nano::rate_limit{ 64, 1.0 }, type);
+	node.outbound_limiter.consume_up_to (64, type);
+	nano::messages::keepalive const keepalive{ nano::dev::network_params.network };
+	ASSERT_GT (keepalive.to_shared_const_buffer ().size (), 64);
+	nano::test::shared_result<boost::system::error_code> result;
+	ASSERT_TRUE (connection.channel->send (keepalive, type, [result] (auto const & ec) { result.set (ec); }));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel_wait, nano::stat::detail::wait_bandwidth, nano::stat::dir::out) > 0);
+	ASSERT_TIMELY (10s, result.is_set ());
+	EXPECT_FALSE (std::get<0> (result.get ()));
+}
+
+TEST (tcp_channel, last_owner_released_on_strand)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	unregistered_channel connection{ node };
+	auto released = std::make_shared<std::promise<void>> ();
+	auto done = released->get_future ();
+	boost::asio::post (connection.socket->get_strand (), [channel = std::move (connection.channel), released] () mutable {
+		channel.reset ();
+		released->set_value ();
+	});
+	ASSERT_EQ (done.wait_for (5s), std::future_status::ready);
+	ASSERT_TIMELY (5s, !connection.socket->alive ());
+}
+
+TEST (tcp_channel, throwing_completion_does_not_stop_sending)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	unregistered_channel connection{ node };
+	nano::messages::keepalive const keepalive{ nano::dev::network_params.network };
+	nano::test::shared_result<boost::system::error_code> result;
+	ASSERT_TRUE (connection.channel->send (keepalive, nano::transport::traffic_type::test, [] (auto const &) {
+		throw std::runtime_error{ "test callback" };
+	}));
+	ASSERT_TRUE (connection.channel->send (keepalive, nano::transport::traffic_type::test, [result] (auto const & ec) {
+		result.set (ec);
+	}));
+	ASSERT_TIMELY (5s, result.is_set ());
+	auto const [ec] = result.get ();
+	EXPECT_FALSE (ec);
+}
+
+TEST (tcp_channel, close_completes_active_and_queued_sends_once)
+{
+	nano::test::system system;
+	auto & node = *system.add_node ();
+	unregistered_channel connection{ node };
+	node.outbound_limiter.reset (nano::rate_limit{ 0, 1.0 }, nano::transport::traffic_type::test);
+
+	// The peer never reads, so this write remains in flight.
+	nano::shared_const_buffer large{ std::vector<uint8_t> (16 * 1024 * 1024) };
+	nano::shared_const_buffer small{ std::vector<uint8_t> (1) };
+	std::array<nano::test::shared_counter, 5> calls;
+	std::array<nano::test::shared_counter, 5> failures;
+	std::array<nano::test::shared_counter, 5> aborted;
+	auto callback = [&] (size_t index) {
+		return [count = calls[index], failed = failures[index], cancelled = aborted[index]] (boost::system::error_code const & ec) {
+			count.inc ();
+			if (ec)
+			{
+				failed.inc ();
+			}
+			if (ec == boost::asio::error::operation_aborted)
+			{
+				cancelled.inc ();
+			}
+		};
+	};
+	ASSERT_TRUE (connection.channel->send_buffer (large, nano::messages::message_type::keepalive, nano::transport::traffic_type::test, callback (0)));
+	ASSERT_TIMELY (5s, node.stats.count (nano::stat::type::tcp_channel, nano::stat::detail::send, nano::stat::dir::out) == 1);
+	for (size_t i = 1; i < calls.size (); ++i)
+	{
+		ASSERT_TRUE (connection.channel->send_buffer (small, nano::messages::message_type::keepalive, nano::transport::traffic_type::test, callback (i)));
+	}
+	connection.channel->close ();
+	for (size_t i = 0; i < calls.size (); ++i)
+	{
+		EXPECT_EQ (calls[i].value (), 1);
+		EXPECT_EQ (failures[i].value (), 1);
+		if (i != 0)
+		{
+			EXPECT_EQ (aborted[i].value (), 1);
+		}
+	}
 }

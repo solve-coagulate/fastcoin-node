@@ -97,6 +97,7 @@ public:
 			auto raw_socket = connections->connect ();
 			auto const remote_endpoint = raw_socket.remote_endpoint ();
 			auto socket = std::make_shared<nano::transport::tcp_socket> (*node, std::move (raw_socket), remote_endpoint, nano::transport::socket_endpoint::server);
+			socket->start ();
 			auto server = std::make_shared<nano::transport::tcp_server> (*node, socket);
 			server->start ();
 			// Every channel claims its own node id, a shared one would make it a duplicate of the first
