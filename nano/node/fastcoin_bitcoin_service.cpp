@@ -423,7 +423,8 @@ thread_local electrum_client_cache * active_electrum_cache = nullptr;
 class scoped_electrum_cache
 {
 public:
-	scoped_electrum_cache () : previous{ active_electrum_cache }
+	scoped_electrum_cache () :
+		previous{ active_electrum_cache }
 	{
 		if (!previous)
 			active_electrum_cache = &clients;
