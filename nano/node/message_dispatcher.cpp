@@ -146,7 +146,10 @@ void dispatch_visitor::asc_pull_req (nano::messages::asc_pull_req const & messag
 
 void dispatch_visitor::asc_pull_ack (nano::messages::asc_pull_ack const & message)
 {
-	node.bootstrap.process (message, channel);
+	if (!node.bootstrap.process (message, channel))
+	{
+		node.stats.inc (nano::stat::type::message_drop, nano::stat::detail::asc_pull_ack, nano::stat::dir::in);
+	}
 }
 
 void dispatch_visitor::default_handler (nano::messages::message const & message)

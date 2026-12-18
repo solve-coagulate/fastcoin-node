@@ -134,6 +134,7 @@ TEST (message_dispatcher, asc_pull_ack_unanswered)
 	node.inbound (response, nano::test::fake_channel (node));
 
 	ASSERT_EQ (1, node.stats.count (nano::stat::type::bootstrap, nano::stat::detail::missing_tag));
+	ASSERT_EQ (1, node.stats.count (nano::stat::type::message_drop, nano::stat::detail::asc_pull_ack, nano::stat::dir::in));
 }
 
 /*

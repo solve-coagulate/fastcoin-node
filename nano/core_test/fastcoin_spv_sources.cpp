@@ -793,8 +793,9 @@ TEST (fastcoin_bitcoin_gossip, stores_and_reassembles_candidates_only_for_signed
 		nano::messages::asc_pull_ack message{ target->network_params.network };
 		message.type = nano::messages::asc_pull_type::bitcoin_gossip;
 		message.payload = std::move (payload);
-		target->bootstrap.process (message, channel);
+		target->inbound (message, channel);
 	}
+	EXPECT_EQ (0, target->stats.count (nano::stat::type::message_drop, nano::stat::detail::asc_pull_ack, nano::stat::dir::in));
 	{
 		auto transaction = target->store.tx_begin_read ();
 		auto const candidate = target->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid);

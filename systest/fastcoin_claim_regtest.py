@@ -156,8 +156,6 @@ def start_node(stack, run_dir, binary, name, provider_endpoint, network_id):
     )
     runtime = data_dir / "runtime.json"
     env = os.environ.copy()
-    if sys.platform == "darwin":
-        env["NANO_IO_THREADS"] = "1"
     process = start(stack, run_dir / f"{name}.log", [
         binary, "--daemon", "--network", "fastcoin-dev", "--data_path", data_dir,
         "--runtime_info_file", runtime, "--enable_rpc",

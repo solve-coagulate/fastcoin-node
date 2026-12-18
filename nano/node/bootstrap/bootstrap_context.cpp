@@ -744,13 +744,13 @@ void bootstrap_context::run_maintenance ()
 	}
 }
 
-void bootstrap_context::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
+bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
 {
 	if (message.type == nano::messages::asc_pull_type::bitcoin_gossip)
 	{
 		if (auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload))
-			topo_strat.process_gossip (*payload, channel);
-		return;
+			return topo_strat.process_gossip (*payload, channel);
+		return false;
 	}
 
 	nano::unique_lock<nano::mutex> lock{ mutex };
@@ -760,7 +760,7 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	if (it == tags.get<tag_id> ().end ())
 	{
 		stats.inc (nano::stat::type::bootstrap, nano::stat::detail::missing_tag);
-		return;
+		return false;
 	}
 
 	stats.inc (nano::stat::type::bootstrap, nano::stat::detail::reply);
@@ -811,7 +811,7 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		conclude (tag, conclusion::failure);
 		lock.unlock ();
 		condition.notify_all ();
-		return;
+		return false;
 	}
 
 	// Track bootstrap request response time
@@ -832,6 +832,7 @@ void bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	lock.unlock ();
 
 	condition.notify_all ();
+	return ok;
 }
 
 void bootstrap_context::gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const & candidate)

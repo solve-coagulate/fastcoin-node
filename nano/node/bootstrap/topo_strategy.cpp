@@ -537,6 +537,8 @@ bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_
 {
 	if (!source || !payload.blocks.empty () || payload.evidence_records.empty () || payload.evidence_records.size () > nano::messages::asc_pull_ack::blocks_random_evidence_payload::max_evidence_records)
 		return false;
+	std::set<gossip_transfer_key> buffered_keys;
+	bool buffered{};
 	std::string const peer = source->to_string ();
 	std::vector<std::tuple<uint8_t, nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes, std::vector<uint8_t>>> completed;
 	{
@@ -583,7 +585,7 @@ bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_
 				transfer.total_size = chunk->total_size;
 				transfer.bytes.resize (chunk->total_size);
 				transfer.expires = now + gossip_transfer_lifetime;
-				it = gossip_transfers.emplace (std::move (key), std::move (transfer)).first;
+				it = gossip_transfers.emplace (key, std::move (transfer)).first;
 			}
 			auto & transfer = it->second;
 			if (transfer.total_size != chunk->total_size)
@@ -602,7 +604,10 @@ bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_
 			{
 				if (next->first == chunk->offset && next->second == chunk->data.size ()
 				&& std::equal (chunk->data.begin (), chunk->data.end (), transfer.bytes.begin () + chunk->offset))
-					continue; // Idempotent duplicate chunk
+				{
+					buffered_keys.insert (key); // Idempotent duplicate chunk
+					continue;
+				}
 				gossip_transfers.erase (it);
 				continue;
 			}
@@ -634,7 +639,14 @@ bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_
 					completed.emplace_back (chunk->kind, chunk->genesis, chunk->txid, chunk->block_hash, chunk->inclusion_hash, std::move (transfer.bytes));
 				gossip_transfers.erase (it);
 			}
+			else
+			{
+				buffered_keys.insert (key);
+			}
 		}
+		buffered = std::any_of (buffered_keys.begin (), buffered_keys.end (), [this] (auto const & key) {
+			return gossip_transfers.find (key) != gossip_transfers.end ();
+		});
 	}
 	bool accepted{};
 	for (auto & [kind, genesis, txid, block_hash, inclusion_hash, body] : completed)
@@ -650,7 +662,7 @@ bool topo_strategy::process_gossip (nano::messages::asc_pull_ack::blocks_random_
 		}
 		accepted = process_gossip_complete (kind, genesis, txid, block_hash, body, source) || accepted;
 	}
-	return accepted;
+	return accepted || buffered;
 }
 
 bool topo_strategy::process_gossip_complete (uint8_t kind, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,

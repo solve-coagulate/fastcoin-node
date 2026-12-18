@@ -63,11 +63,6 @@ curl --noproxy '*' -fsS 'http://[::1]:28076/' \
 
 `version` reports the selected Fastcoin network and Bitcoin claim settings. New claims wait until validated Bitcoin evidence arrives from a provider or a peer.
 
-### macOS TCP coroutine workaround
-
-
-On this machine, build node binaries with the workaround enabled and run them with the normal runtime I/O-thread defaults: leave `NANO_IO_THREADS` unset and do not set `io_threads` in `config-node.toml`. Other machines should leave the workaround off unless they independently reproduce a similar crash.
-
 ## Choose a network
 
 For wallet use, choose `fastcoin-test` for the public testnet or `fastcoin` for mainnet. `fastcoin-dev` is for development and automated tests.
