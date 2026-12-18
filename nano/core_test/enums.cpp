@@ -288,13 +288,26 @@ TEST (enum_flags, to_string_list_multiple)
 	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "alpha", "gamma" }));
 }
 
+TEST (enum_flags, node_capability_wire_values)
+{
+	static_assert (static_cast<uint64_t> (nano::node_capabilities::no_ledger) == (1ULL << 1));
+	static_assert (static_cast<uint64_t> (nano::node_capabilities::topo_index) == (1ULL << 2));
+	static_assert (static_cast<uint64_t> (nano::node_capabilities::vote_relay) == (1ULL << 3));
+	static_assert (static_cast<uint64_t> (nano::node_capabilities::bitcoin_evidence) == (1ULL << 16));
+	static_assert (static_cast<uint64_t> (nano::node_capabilities::bitcoin_account_inventory) == (1ULL << 21));
+	auto flags = nano::node_capabilities_flags::from_underlying ((1ULL << 2) | (1ULL << 16));
+	ASSERT_TRUE (flags.test (nano::node_capabilities::topo_index));
+	ASSERT_TRUE (flags.test (nano::node_capabilities::bitcoin_evidence));
+	ASSERT_FALSE (flags.test (nano::node_capabilities::no_ledger));
+}
+
 TEST (enum_flags, to_string_list_unknown)
 {
 	// Bits not covered by known enum values are reported as unknown(0x..)
 	nano::node_capabilities_flags flags{ nano::node_capabilities::topo_index };
-	flags.underlying () |= (1ULL << 8); // account inventory is a named capability above the old enum range
-	flags.underlying () |= (1ULL << 9); // simulate an unknown capability advertised by a newer peer
-	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "topo_index", "bitcoin_account_inventory", "unknown(0x200)" }));
+	flags.underlying () |= (1ULL << 21); // account inventory is a named capability above the old enum range
+	flags.underlying () |= (1ULL << 22); // simulate an unknown capability advertised by a newer peer
+	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "topo_index", "bitcoin_account_inventory", "unknown(0x400000)" }));
 }
 
 TEST (enum_flags, to_string_unknown_narrow_underlying)
