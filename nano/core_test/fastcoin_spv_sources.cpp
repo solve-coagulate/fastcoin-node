@@ -653,7 +653,7 @@ TEST (fastcoin_spv_sources, electrum_header_data_is_validated_and_stored)
 	provider.rethrow ();
 	auto const capabilities = node->get_capabilities ();
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_headers));
-	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_evidence));
+	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_evidence_pages));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_candidate_gossip));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_discovery));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_search));
@@ -945,7 +945,7 @@ TEST (fastcoin_bitcoin_gossip, p2p_can_be_disabled_without_disabling_local_claim
 	ASSERT_TRUE (target->fastcoin_bitcoin_service_impl);
 	auto const capabilities = target->get_capabilities ();
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_headers));
-	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_evidence));
+	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_evidence_pages));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_candidate_gossip));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_discovery));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_search));
@@ -987,7 +987,7 @@ TEST (fastcoin_bitcoin_gossip, can_be_disabled_while_headers_and_evidence_remain
 	ASSERT_TRUE (target->fastcoin_bitcoin_service_impl);
 	auto const capabilities = target->get_capabilities ();
 	EXPECT_TRUE (capabilities.test (nano::node_capabilities::bitcoin_headers));
-	EXPECT_TRUE (capabilities.test (nano::node_capabilities::bitcoin_evidence));
+	EXPECT_TRUE (capabilities.test (nano::node_capabilities::bitcoin_evidence_pages));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_candidate_gossip));
 	EXPECT_TRUE (capabilities.test (nano::node_capabilities::bitcoin_account_discovery));
 	EXPECT_FALSE (capabilities.test (nano::node_capabilities::bitcoin_account_search));

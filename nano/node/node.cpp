@@ -1146,7 +1146,6 @@ nano::node_capabilities_flags nano::node::get_capabilities () const
 	}
 	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_evidence_enabled)
 	{
-		caps.set (nano::node_capabilities::bitcoin_evidence);
 		caps.set (nano::node_capabilities::bitcoin_evidence_pages);
 	}
 	if (config.fastcoin_bitcoin_enabled && config.fastcoin_bitcoin_p2p_enabled && config.fastcoin_bitcoin_gossip_enabled)

@@ -2225,29 +2225,32 @@ void topo_strategy::fetch_one ()
 	std::shared_ptr<nano::transport::channel> evidence_channel;
 	std::optional<bitcoin_evidence_query> continuation;
 	ctx.wait ([this, &req, &evidence_txid, &evidence_channel, &continuation] () {
-		req = blocks.next (ctx.config.topo_scan.fetch_batch);
-		if (req)
-			return true;
-		while (!evidence_continuations.empty ())
+		for (auto it = evidence_continuations.begin (); it != evidence_continuations.end ();)
 		{
-			auto const & [query, channel] = evidence_continuations.front ();
-			auto it = evidence_pages.find (query.txid);
-			if (it == evidence_pages.end () || it->second.deadline <= std::chrono::steady_clock::now () || !channel->alive ())
+			auto const & [query, channel] = *it;
+			auto transfer = evidence_pages.find (query.txid);
+			if (transfer == evidence_pages.end () || transfer->second.deadline <= std::chrono::steady_clock::now () || !channel->alive ())
 			{
 				ctx.peers.release (channel);
 				evidence_pages.erase (query.txid);
 				evidence_retry_exclude.erase (query.txid);
 				peer_evidence_requested.erase (query.txid);
-				evidence_continuations.pop_front ();
+				it = evidence_continuations.erase (it);
 				continue;
 			}
-			if (ctx.tags.size () >= ctx.config.max_requests || !ctx.topo_limiter.try_consume (1))
-				return false;
-			continuation = query;
-			evidence_channel = channel;
-			evidence_continuations.pop_front ();
-			return true;
+			if (!channel->max (nano::transport::traffic_type::bootstrap)
+			&& ctx.tags.size () < ctx.config.max_requests && ctx.topo_limiter.try_consume (1))
+			{
+				continuation = query;
+				evidence_channel = channel;
+				evidence_continuations.erase (it);
+				return true;
+			}
+			++it;
 		}
+		req = blocks.next (ctx.config.topo_scan.fetch_batch);
+		if (req)
+			return true;
 		if (peer_evidence_requests.empty ())
 			return false;
 		if (ctx.peers.probe ({ nano::node_capabilities::bitcoin_evidence_pages }) == peer_probe_status::none)
@@ -2305,32 +2308,38 @@ void topo_strategy::fetch_one ()
 		return;
 	}
 
-	// Random block pulls are supported from protocol version 0x16 onward
-	auto acquired = ctx.wait_channels (strategy::topology, { .minimum_protocol_version = ctx.network_constants.topo_bootstrap_protocol_version_min }, req->exclude, 1);
-
+	// Never wait here while holding work selected by the sole fetch worker.
+	// A continuation may need that same peer slot to make progress.
 	std::vector<std::pair<std::shared_ptr<nano::transport::channel>, id_t>> sends;
 	{
 		nano::lock_guard<nano::mutex> lock{ ctx.mutex };
-
-		for (auto const & lease : acquired.leases)
-		{
-			auto const id = nano::bootstrap::generate_id ();
-
-			if (blocks.dispatch (*req, id, lease.node_id))
-			{
-				sends.emplace_back (lease.channel, id);
-			}
-			else
-			{
-				ctx.stats.inc (nano::stat::type::bootstrap_topo, nano::stat::detail::stale);
-			}
-		}
-
-		if (acquired.exhausted)
+		auto acquired = ctx.peers.acquire ({ .minimum_protocol_version = ctx.network_constants.topo_bootstrap_protocol_version_min }, req->exclude);
+		if (acquired.status == peer_acquire_status::exhausted)
 		{
 			blocks.exhausted (*req);
 			ctx.stats.inc (nano::stat::type::bootstrap_topo, nano::stat::detail::exhausted);
 		}
+		else if (acquired.channel)
+		{
+			if (ctx.tags.size () < ctx.config.max_requests && ctx.topo_limiter.try_consume (1))
+			{
+				auto const id = nano::bootstrap::generate_id ();
+				if (blocks.dispatch (*req, id, acquired.node_id))
+					sends.emplace_back (acquired.channel, id);
+				else
+					ctx.peers.release (acquired.channel);
+			}
+			else
+				ctx.peers.release (acquired.channel);
+		}
+	}
+
+	if (sends.empty ())
+	{
+		// Back off when peers or rate capacity are unavailable.
+		nano::unique_lock<nano::mutex> lock{ ctx.mutex };
+		ctx.condition.wait_for (lock, std::chrono::milliseconds{ 25 });
+		return;
 	}
 
 	blocks_random_query query{};

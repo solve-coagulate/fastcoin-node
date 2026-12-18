@@ -866,15 +866,15 @@ TEST (bootstrap_server, serve_blocks_random_limit)
 		ASSERT_EQ (response_payload.blocks[n]->hash (), blocks[n]->hash ());
 	}
 
-	// Evidence-capable peers use a different response payload with the same block limit.
+	// Paging capability leaves ordinary random-block responses unchanged.
 	nano::transport::peer_info peer;
-	peer.capabilities.set (nano::node_capabilities::bitcoin_evidence);
+	peer.capabilities.set (nano::node_capabilities::bitcoin_evidence_pages);
 	auto channel = std::make_shared<nano::transport::fake::channel> (node, peer);
 	node.inbound (request, channel);
 	ASSERT_TIMELY_EQ (5s, responses.size (), 2);
 	auto const typed = responses.get ().back ();
-	ASSERT_TRUE (std::holds_alternative<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (typed.payload));
-	auto const & typed_payload = std::get<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (typed.payload);
+	ASSERT_TRUE (std::holds_alternative<nano::messages::asc_pull_ack::blocks_payload> (typed.payload));
+	auto const & typed_payload = std::get<nano::messages::asc_pull_ack::blocks_payload> (typed.payload);
 	ASSERT_EQ (typed_payload.blocks.size (), nano::bootstrap_server::max_random_blocks);
 	for (std::size_t n = 0; n < typed_payload.blocks.size (); ++n)
 		EXPECT_EQ (typed_payload.blocks[n]->hash (), blocks[n]->hash ());

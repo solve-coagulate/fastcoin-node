@@ -93,7 +93,6 @@ private:
 	 * Blocks random request
 	 */
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::blocks_random_payload const & request) const;
-	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::blocks_random_payload const & request, bool peer_supports_evidence) const;
 
 	/*
 	 * Topo index request

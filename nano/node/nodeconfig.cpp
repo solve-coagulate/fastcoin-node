@@ -182,7 +182,7 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims and local SPV integration. SPV providers are optional.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_p2p_enabled", fastcoin_bitcoin_p2p_enabled, "Master switch for Bitcoin peer-to-peer features. Disabling this does not affect local SPV discovery or claims.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_headers_enabled", fastcoin_bitcoin_headers_enabled, "Enable Bitcoin header synchronization over Fastcoin P2P. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
-	toml.put ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled, "Enable Bitcoin proof exchange in random block responses. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled, "Enable paged Bitcoin proof exchange. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled, "Enable unsolicited Bitcoin candidate, proof, and spend-alert gossip (0x08). Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled, "Enable signed wallet account discovery over Bitcoin P2P. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
 	toml.put ("fastcoin_bitcoin_account_inventory_enabled", fastcoin_bitcoin_account_inventory_enabled, "Enable peer-to-peer synchronization of retained Bitcoin transactions for known accounts. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");

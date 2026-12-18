@@ -17,7 +17,7 @@ enum class node_capabilities : uint64_t
 	topo_index = 1ULL << 2,
 	vote_relay = 1ULL << 3,
 	// Bits 16 onward are reserved for Fastcoin Bitcoin capabilities.
-	bitcoin_evidence = 1ULL << 16, // Supports typed Bitcoin proof items in blocks_random replies
+	bitcoin_evidence = 1ULL << 16, // Reserved for the retired inline proof format
 	bitcoin_headers = 1ULL << 17, // Supports bounded Bitcoin header synchronization messages
 	bitcoin_candidate_gossip = 1ULL << 18, // Supports unsolicited Bitcoin candidate and proof gossip
 	bitcoin_account_discovery = 1ULL << 19, // Understands and relays signed Bitcoin account discovery
