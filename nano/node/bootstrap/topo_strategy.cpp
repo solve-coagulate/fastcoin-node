@@ -2285,8 +2285,7 @@ void topo_strategy::fetch_one ()
 		}
 		evidence_channel = acquired.channel;
 		evidence_txid = peer_evidence_requests.front ();
-		evidence_pages.emplace (*evidence_txid, evidence_page_transfer{
-			{}, {}, 0, std::chrono::steady_clock::now () + std::chrono::seconds (60) });
+		evidence_pages.emplace (*evidence_txid, evidence_page_transfer{ {}, {}, 0, std::chrono::steady_clock::now () + std::chrono::seconds (60) });
 		peer_evidence_requests.pop_front ();
 		return true;
 	});
