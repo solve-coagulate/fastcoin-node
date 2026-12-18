@@ -56,7 +56,6 @@ private:
 
 	nano::async::strand & strand; // The socket's, whose operations run only on it
 
-
 	nano::shared_buffer buffer;
 	// Larger than any payload a header length field can request, so a read can never exceed it.
 	static size_t constexpr max_buffer_size = 65 * 1024;

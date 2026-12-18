@@ -221,7 +221,6 @@ TEST (tcp_channel, bandwidth_kept_per_limiter)
 	ASSERT_EQ (1, node.stats.count (nano::stat::type::tcp_channel, nano::stat::detail::send, nano::stat::dir::out));
 }
 
-
 TEST (tcp_channel, throttled_bucket_has_bounded_retries_and_drains)
 {
 	nano::test::system system;

@@ -1,4 +1,5 @@
 #include <nano/crypto_lib/random_pool.hpp>
+#include <nano/lib/asio.hpp>
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/utility.hpp>
 #include <nano/messages/deserialize_message.hpp>
@@ -348,7 +349,7 @@ auto nano::test::peer::write (nano::buffer_view bytes) -> boost::asio::awaitable
 		}
 	});
 
-	auto const [ec, size] = co_await boost::asio::async_write (socket, boost::asio::buffer (bytes.data (), bytes.size ()), boost::asio::as_tuple (boost::asio::use_awaitable));
+	auto const [ec, size] = co_await nano::unsafe_async_write (socket, boost::asio::buffer (bytes.data (), bytes.size ()), boost::asio::as_tuple (boost::asio::use_awaitable));
 	deadline.cancel ();
 
 	co_return ec;

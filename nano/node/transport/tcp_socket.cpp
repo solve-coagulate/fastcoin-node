@@ -56,7 +56,6 @@ nano::transport::tcp_socket::tcp_socket (nano::node & node_a, asio::ip::tcp::soc
 	// Best effort, this side's endpoint does not depend on the peer still being there
 	boost::system::error_code ec_ignored;
 	local_endpoint = raw_socket.local_endpoint (ec_ignored);
-
 }
 
 nano::transport::tcp_socket::~tcp_socket () = default;
@@ -307,8 +306,7 @@ void nano::transport::tcp_socket::async_read (nano::shared_buffer buffer, size_t
 		}
 		release_assert (size <= buffer->size (), "read buffer size mismatch");
 		self->read_started = clock::now ();
-		asio::async_read (self->raw_socket, asio::buffer (buffer->data (), size), asio::bind_executor (self->strand,
-		[self, buffer, size, callback = std::move (callback)] (boost::system::error_code ec, size_t transferred) mutable {
+		asio::async_read (self->raw_socket, asio::buffer (buffer->data (), size), asio::bind_executor (self->strand, [self, buffer, size, callback = std::move (callback)] (boost::system::error_code ec, size_t transferred) mutable {
 			self->read_started = {};
 			self->read_in_progress = false;
 			if (self->closed && !ec)
@@ -358,8 +356,7 @@ void nano::transport::tcp_socket::async_write (nano::shared_const_buffer buffer,
 	asio::dispatch (strand, [self = shared_from_this (), buffer = std::move (buffer), callback = std::move (callback)] () mutable {
 		if (self->closed || self->write_in_progress.exchange (true))
 		{
-			auto const ec = self->closed ? boost::system::error_code{ asio::error::operation_aborted } :
-				boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
+			auto const ec = self->closed ? boost::system::error_code{ asio::error::operation_aborted } : boost::system::errc::make_error_code (boost::system::errc::operation_in_progress);
 			if (!complete_safely (callback, ec, size_t{ 0 }))
 			{
 				self->node.logger.error (nano::log::type::tcp_socket, "Write completion threw ({})", self->remote_endpoint);
@@ -369,8 +366,7 @@ void nano::transport::tcp_socket::async_write (nano::shared_const_buffer buffer,
 		}
 		self->write_started = clock::now ();
 		// The handler owns the buffer until the composed write completes.
-		nano::async_write (self->raw_socket, buffer, asio::bind_executor (self->strand,
-		[self, buffer, callback = std::move (callback)] (boost::system::error_code ec, size_t size) mutable {
+		nano::async_write (self->raw_socket, buffer, asio::bind_executor (self->strand, [self, buffer, callback = std::move (callback)] (boost::system::error_code ec, size_t size) mutable {
 			self->write_started = {};
 			self->write_in_progress = false;
 			if (self->closed && !ec)

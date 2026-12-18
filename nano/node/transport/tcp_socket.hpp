@@ -9,8 +9,8 @@
 
 #include <atomic>
 #include <chrono>
-#include <memory>
 #include <future>
+#include <memory>
 #include <vector>
 
 namespace nano::transport

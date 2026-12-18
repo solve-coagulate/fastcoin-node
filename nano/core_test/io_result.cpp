@@ -1,3 +1,4 @@
+#include <nano/lib/asio.hpp>
 #include <nano/lib/async.hpp>
 #include <nano/lib/io_result.hpp>
 #include <nano/lib/logging.hpp>
@@ -52,7 +53,7 @@ TEST (io_result, use_result_value)
 			asio::ip::tcp::socket client{ co_await asio::this_coro::executor };
 			nano::io_result<void> const connected = co_await client.async_connect (endpoint, nano::async::use_result);
 			EXPECT_TRUE (connected);
-			nano::io_result<size_t> const written = co_await asio::async_write (client, asio::buffer ("abc", 3), nano::async::use_result);
+			nano::io_result<size_t> const written = co_await nano::unsafe_async_write (client, asio::buffer ("abc", 3), nano::async::use_result);
 			EXPECT_TRUE (written);
 		},
 		asio::detached);

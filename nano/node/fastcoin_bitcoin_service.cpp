@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Fastcoin contributors
 // Distributed under the BSD 3-Clause License. See the LICENSE file.
 #include <nano/boost/beast/core.hpp>
+#include <nano/lib/asio.hpp>
 #include <nano/lib/assert.hpp>
 #include <nano/lib/logging.hpp>
 #include <nano/node/fastcoin_bitcoin_service.hpp>
@@ -312,7 +313,7 @@ private:
 			stage = "method write";
 			auto const request_id = next_id++;
 			auto request = std::make_shared<std::string> (electrum_request (request_id, method, params_json));
-			asio::async_write (stream.socket (), asio::buffer (*request), [&, request, request_id] (boost::system::error_code const & ec, std::size_t) {
+			nano::unsafe_async_write (stream.socket (), asio::buffer (*request), [&, request, request_id] (boost::system::error_code const & ec, std::size_t) {
 				if (ec)
 				{
 					finish (ec);
@@ -349,7 +350,7 @@ private:
 					stage = "server.version write";
 					auto const version_id = next_id++;
 					auto version_request = std::make_shared<std::string> (electrum_request (version_id, "server.version", "[\"Fastcoin-Nano\",\"1.4\"]"));
-					asio::async_write (stream.socket (), asio::buffer (*version_request), [&, version_request, version_id] (boost::system::error_code const & write_ec, std::size_t) {
+					nano::unsafe_async_write (stream.socket (), asio::buffer (*version_request), [&, version_request, version_id] (boost::system::error_code const & write_ec, std::size_t) {
 						if (write_ec)
 						{
 							finish (write_ec);
