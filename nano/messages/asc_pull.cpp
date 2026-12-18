@@ -103,6 +103,13 @@ void asc_pull_req::deserialize_payload (nano::stream & stream)
 			payload = pld;
 			break;
 		}
+		case asc_pull_type::bitcoin_evidence_page:
+		{
+			bitcoin_evidence_page_payload pld{};
+			pld.deserialize (stream);
+			payload = pld;
+			break;
+		}
 		case asc_pull_type::bitcoin_headers:
 		{
 			bitcoin_headers_payload pld{};
@@ -163,6 +170,10 @@ bool asc_pull_req::verify_consistency () const
 		void operator() (topo_index_payload) const
 		{
 			debug_assert (type == asc_pull_type::topo_index);
+		}
+		void operator() (bitcoin_evidence_page_payload) const
+		{
+			debug_assert (type == asc_pull_type::bitcoin_evidence_page);
 		}
 		void operator() (bitcoin_headers_payload) const
 		{
@@ -310,6 +321,27 @@ void asc_pull_req::topo_index_payload::operator() (nano::object_stream & obs) co
 	obs.write ("count", count);
 }
 
+void asc_pull_req::bitcoin_evidence_page_payload::serialize (nano::stream & stream) const
+{
+	nano::write (stream, genesis);
+	nano::write (stream, txid);
+	nano::write (stream, inclusion);
+	nano::write_big_endian (stream, offset);
+}
+
+void asc_pull_req::bitcoin_evidence_page_payload::deserialize (nano::stream & stream)
+{
+	nano::read (stream, genesis);
+	nano::read (stream, txid);
+	nano::read (stream, inclusion);
+	nano::read_big_endian (stream, offset);
+}
+
+void asc_pull_req::bitcoin_evidence_page_payload::operator() (nano::object_stream & obs) const
+{
+	obs.write ("offset", offset);
+}
+
 void asc_pull_req::bitcoin_headers_payload::serialize (nano::stream & stream) const
 {
 	if (locator.size () > max_locators || count == 0 || count > max_headers)
@@ -446,6 +478,7 @@ void asc_pull_ack::deserialize_payload (nano::stream & stream)
 			payload = pld;
 			break;
 		}
+		case asc_pull_type::bitcoin_evidence_page_ack:
 		case asc_pull_type::blocks_random_evidence:
 		{
 			blocks_random_evidence_payload pld{};
@@ -514,7 +547,7 @@ bool asc_pull_ack::verify_consistency () const
 		}
 		void operator() (blocks_random_evidence_payload) const
 		{
-			debug_assert (type == asc_pull_type::blocks_random_evidence || type == asc_pull_type::bitcoin_gossip);
+			debug_assert (type == asc_pull_type::blocks_random_evidence || type == asc_pull_type::bitcoin_gossip || type == asc_pull_type::bitcoin_evidence_page_ack);
 		}
 		void operator() (account_info_payload) const
 		{

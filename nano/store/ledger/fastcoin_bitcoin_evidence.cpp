@@ -138,6 +138,40 @@ nano::bitcoin::hash_bytes const & txid) const
 	return records.empty () ? std::nullopt : std::optional<fastcoin_bitcoin_evidence>{ std::move (records.front ()) };
 }
 
+std::optional<fastcoin_bitcoin_evidence> fastcoin_bitcoin_evidence_view::select (
+nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid,
+std::function<bool (uint32_t, nano::bitcoin::hash_bytes const &)> const & preferred) const
+{
+	auto prefix = serialize_key_prefix (genesis, txid);
+	std::optional<fastcoin_bitcoin_evidence> fallback;
+	for (auto it = backend.begin (txn, table, nano::store::db_val{ prefix.size (), prefix.data () }), end = backend.end (txn, table); it != end; ++it)
+	{
+		auto const entry = *it;
+		if (entry.first.size () < legacy_key_size || !std::equal (prefix.begin (), prefix.end (), static_cast<uint8_t const *> (entry.first.data ())))
+			break;
+		auto const value = nano::store::db_val{ entry.second };
+		auto const * data = static_cast<uint8_t const *> (value.data ());
+		if (value.size () < 5 || (data[0] != value_version && data[0] != legacy_value_version)
+		|| (entry.first.size () != legacy_key_size && entry.first.size () != inclusion_key_size))
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin evidence record" };
+		uint32_t raw_size = (uint32_t{ data[1] } << 24) | (uint32_t{ data[2] } << 16) | (uint32_t{ data[3] } << 8) | data[4];
+		if (raw_size == 0 || raw_size > max_raw_transaction_size || value.size () < 5 + raw_size + 4 + 32)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin evidence record" };
+		auto const * metadata = data + 5 + raw_size;
+		uint32_t height = (uint32_t{ metadata[0] } << 24) | (uint32_t{ metadata[1] } << 16) | (uint32_t{ metadata[2] } << 8) | metadata[3];
+		nano::bitcoin::hash_bytes hash{};
+		std::copy_n (metadata + 4, hash.size (), hash.begin ());
+		if (entry.first.size () == inclusion_key_size
+		&& !std::equal (hash.begin (), hash.end (), static_cast<uint8_t const *> (entry.first.data ()) + legacy_key_size))
+			throw std::runtime_error{ "Fastcoin Bitcoin evidence key does not match its inclusion block" };
+		if (preferred (height, hash))
+			return deserialize_value (value, genesis, txid);
+		if (!fallback)
+			fallback = deserialize_value (value, genesis, txid);
+	}
+	return fallback;
+}
+
 std::optional<fastcoin_bitcoin_evidence> fastcoin_bitcoin_evidence_view::get_for_inclusion (
 nano::store::transaction const & txn, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, nano::bitcoin::hash_bytes const & block_hash) const
 {

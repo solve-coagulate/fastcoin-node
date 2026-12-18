@@ -207,6 +207,7 @@ bool bootstrap_context::send (std::shared_ptr<nano::transport::channel> const & 
 	tag.query = std::move (query);
 	tag.id = id;
 	tag.node_id = channel->get_node_id ();
+	tag.channel = channel;
 
 	// Derive the index keys from the query descriptor
 	auto keys = index_keys (tag.query);
@@ -748,6 +749,8 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 {
 	if (message.type == nano::messages::asc_pull_type::bitcoin_gossip)
 	{
+		if (message.id != 0)
+			return false;
 		if (auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload))
 			return topo_strat.process_gossip (*payload, channel);
 		return false;
@@ -763,10 +766,39 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		return false;
 	}
 
+	auto const * page_query = std::get_if<bitcoin_evidence_query> (&it->query);
+	bool const expects_page = page_query != nullptr;
+	bool const is_page = message.type == nano::messages::asc_pull_type::bitcoin_evidence_page_ack;
+	if (expects_page != is_page || (expects_page && it->channel != channel))
+		return false;
+
 	stats.inc (nano::stat::type::bootstrap, nano::stat::detail::reply);
 
 	auto tag = *it;
 	tags.get<tag_id> ().erase (it); // Iterator is invalid after this point
+
+	if (message.type == nano::messages::asc_pull_type::bitcoin_evidence_page_ack)
+	{
+		auto const * query = std::get_if<bitcoin_evidence_query> (&tag.query);
+		auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload);
+		bool const ok = query && payload && topo_strat.process_evidence_page (*payload, tag);
+		if (!ok)
+		{
+			stats.inc (nano::stat::type::bootstrap, nano::stat::detail::invalid_response);
+			conclude (tag, conclusion::failure);
+		}
+		else
+		{
+			stats.inc (nano::stat::type::bootstrap_reply, to_stat_detail (tag.type ()));
+			stats.sample (nano::stat::sample::bootstrap_tag_duration, nano::log::milliseconds_delta (tag.timestamp), { 0, config.request_timeout.count () });
+			// The topology worker retains the reservation for queued continuations.
+			if (!topo_strat.has_evidence_continuation (tag))
+				peers.release (channel);
+		}
+		lock.unlock ();
+		condition.notify_all ();
+		return ok;
+	}
 
 	// Verifies that response type corresponds to our query
 	struct payload_verifier

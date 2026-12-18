@@ -84,9 +84,9 @@ nano::messages::asc_pull_req build_message (query_descriptor const & query, nano
 		{
 			nano::messages::asc_pull_req message{ network_constants };
 			message.id = id;
-			message.type = nano::messages::asc_pull_type::blocks_random;
-			nano::messages::asc_pull_req::blocks_random_payload payload;
-			payload.hashes.push_back (query.txid);
+			message.type = nano::messages::asc_pull_type::bitcoin_evidence_page;
+			nano::messages::asc_pull_req::bitcoin_evidence_page_payload payload{ query.genesis, {}, query.inclusion, query.offset };
+			std::reverse_copy (query.txid.bytes.begin (), query.txid.bytes.end (), payload.txid.begin ());
 			message.payload = payload;
 			message.update_header ();
 			return message;

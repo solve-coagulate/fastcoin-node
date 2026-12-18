@@ -60,6 +60,8 @@ public:
 	void gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
 	void gossip_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
 	bool announce_bitcoin_account (nano::state_block const &);
+	bool has_evidence_continuation (async_tag const &) const;
+	bool process_evidence_page (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, async_tag const &);
 	bool process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, std::shared_ptr<nano::transport::channel> const &);
 	bool has_bitcoin_account_discovery_route (nano::account const &);
 	void timeout (async_tag const & tag);
@@ -137,7 +139,18 @@ private:
 
 	// Claim-link hashes that should be looked up as Bitcoin evidence rather than Nano blocks
 	std::deque<nano::block_hash> peer_evidence_requests;
+	struct evidence_page_transfer
+	{
+		std::vector<uint8_t> bytes;
+		nano::bitcoin::hash_bytes inclusion{};
+		uint32_t total{};
+		std::chrono::steady_clock::time_point deadline;
+	};
+	// Protected by ctx.mutex, with at most one transfer per requested txid.
+	std::map<nano::block_hash, evidence_page_transfer> evidence_pages;
+	std::deque<std::pair<bitcoin_evidence_query, std::shared_ptr<nano::transport::channel>>> evidence_continuations;
 	std::unordered_set<nano::block_hash> peer_evidence_requested;
+	std::map<nano::block_hash, nano::account> evidence_retry_exclude;
 	std::atomic<bool> bitcoin_header_sync_requested{ false };
 	std::atomic<bool> bitcoin_evidence_promotion_requested{ false };
 	struct gossip_transfer_key

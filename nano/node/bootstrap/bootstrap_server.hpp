@@ -7,8 +7,13 @@
 #include <nano/node/fair_queue_traits.hpp>
 #include <nano/node/fwd.hpp>
 #include <nano/secure/fastcoin_bitcoin_types.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <atomic>
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -94,6 +99,7 @@ private:
 	 * Topo index request
 	 */
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::topo_index_payload const & request) const;
+	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t, nano::messages::asc_pull_req::bitcoin_evidence_page_payload const &) const;
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_headers_payload const & request) const;
 
 	/*
@@ -113,6 +119,16 @@ private: // Dependencies
 	nano::stats & stats;
 
 private:
+	// Bounded short-lived cache avoids copying a multi-megabyte stored proof
+	// for each continuation page. Entries are immutable after insertion.
+	using evidence_cache_key = std::pair<nano::bitcoin::hash_bytes, nano::bitcoin::hash_bytes>;
+	struct cached_evidence
+	{
+		std::shared_ptr<nano::store::ledger::fastcoin_bitcoin_evidence const> proof;
+		std::chrono::steady_clock::time_point expires;
+	};
+	mutable std::mutex evidence_cache_mutex;
+	mutable std::map<evidence_cache_key, cached_evidence> evidence_cache;
 	queue_type queue{ nano::dead_origin_policy::discard };
 	nano::rate_limiter limiter;
 

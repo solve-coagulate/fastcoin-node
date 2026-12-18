@@ -54,6 +54,7 @@ struct async_tag
 
 	// Identity of the peer this request was sent to, for per-peer fetch tracking
 	nano::account node_id{ 0 };
+	std::shared_ptr<nano::transport::channel> channel;
 
 	std::chrono::steady_clock::time_point cutoff{};
 	std::chrono::steady_clock::time_point timestamp{ std::chrono::steady_clock::now () };

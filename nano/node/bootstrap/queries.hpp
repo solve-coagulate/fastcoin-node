@@ -52,6 +52,9 @@ struct blocks_random_query
 struct bitcoin_evidence_query
 {
 	nano::block_hash txid{};
+	nano::bitcoin::hash_bytes genesis{};
+	nano::bitcoin::hash_bytes inclusion{};
+	uint32_t offset{};
 };
 
 struct bitcoin_header_point

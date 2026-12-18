@@ -45,6 +45,8 @@ public:
 		node{ server_a.node },
 		session_id{ server_a.id_dispenser.fetch_add (1) },
 		strand{ io_ctx.get_executor () },
+		read_timer{ strand },
+		write_timer{ strand },
 		socket{ io_ctx },
 		config_transport{ config_transport_a }
 	{
@@ -197,23 +199,47 @@ public:
 	{
 		std::weak_ptr<session> this_w (this->shared_from_this ());
 		auto msg (send_queue.front ());
-		timer_start (std::chrono::seconds (config_transport.io_timeout));
+		timer_start (write_timer, write_generation, std::chrono::seconds (config_transport.io_timeout));
 		nano::unsafe_async_write (socket, msg.buffer,
 		boost::asio::bind_executor (strand,
 		[msg, this_w] (boost::system::error_code ec, std::size_t size_a) {
 			if (auto this_l = this_w.lock ())
 			{
-				this_l->timer_cancel ();
-
-				if (msg.callback)
-				{
-					msg.callback (ec, size_a);
-				}
+				this_l->timer_cancel (this_l->write_timer, this_l->write_generation);
 
 				this_l->send_queue.pop_front ();
-				if (!ec && !this_l->send_queue.empty ())
+				auto complete = [&] (auto const & callback, std::size_t size) {
+					if (!callback)
+						return;
+					try
+					{
+						callback (ec, size);
+					}
+					catch (std::exception const & ex)
+					{
+						this_l->node.logger.error (nano::log::type::ipc, "IPC write callback error: {}", ex.what ());
+					}
+					catch (...)
+					{
+						this_l->node.logger.error (nano::log::type::ipc, "IPC write callback error");
+					}
+				};
+
+				if (ec)
 				{
-					this_l->write_queued_messages ();
+					// Release queued response owners even when the socket has failed.
+					auto pending = std::move (this_l->send_queue);
+					this_l->send_queue.clear ();
+					this_l->close ();
+					complete (msg.callback, size_a);
+					for (auto const & item : pending)
+						complete (item.callback, 0);
+				}
+				else
+				{
+					complete (msg.callback, size_a);
+					if (!this_l->send_queue.empty ())
+						this_l->write_queued_messages ();
 				}
 			}
 		}));
@@ -235,19 +261,19 @@ public:
 	 */
 	void async_read_exactly (void * buff_a, std::size_t size_a, std::chrono::seconds timeout_a, std::function<void ()> const & callback_a)
 	{
-		timer_start (timeout_a);
+		timer_start (read_timer, read_generation, timeout_a);
 		auto this_l (this->shared_from_this ());
 		boost::asio::async_read (socket,
 		boost::asio::buffer (buff_a, size_a),
 		boost::asio::transfer_exactly (size_a),
 		boost::asio::bind_executor (strand,
-		[this_l, callback_a] (boost::system::error_code const & ec, std::size_t bytes_transferred_a) {
-			this_l->timer_cancel ();
+		[this_l, callback_a, size_a] (boost::system::error_code const & ec, std::size_t bytes_transferred_a) {
+			this_l->timer_cancel (this_l->read_timer, this_l->read_generation);
 			if (ec == boost::asio::error::broken_pipe || ec == boost::asio::error::connection_aborted || ec == boost::asio::error::connection_reset || ec == boost::asio::error::connection_refused)
 			{
 				this_l->node.logger.error (nano::log::type::ipc, "Error reading: {}", ec.message ());
 			}
-			else if (bytes_transferred_a > 0)
+			else if (!ec && size_a != 0 && bytes_transferred_a == size_a)
 			{
 				callback_a ();
 			}
@@ -274,9 +300,7 @@ public:
 			this_l->session_timer.stop ().count (),
 			this_l->session_timer.unit ());
 
-			this_l->timer_start (std::chrono::seconds (this_l->config_transport.io_timeout));
 			this_l->queued_write (boost::asio::buffer (buffer->data (), buffer->size ()), [this_l, buffer] (boost::system::error_code const & error_a, std::size_t size_a) {
-				this_l->timer_cancel ();
 				if (!error_a)
 				{
 					this_l->read_next_request ();
@@ -426,6 +450,33 @@ public:
 	}
 
 private:
+	// Session operations and timer completions share the strand. A queued expiry
+	// must not keep a raw pointer to a session that has already been destroyed.
+	void timer_start (boost::asio::steady_timer & timer, std::size_t & generation, std::chrono::seconds timeout)
+	{
+		debug_assert (strand.running_in_this_thread ());
+		if (timeout == std::chrono::seconds::max ())
+			return;
+		timer.expires_after (timeout);
+		std::weak_ptr<session> weak = this->shared_from_this ();
+		auto const current = ++generation;
+		auto * generation_ptr = &generation;
+		timer.async_wait ([weak, current, generation_ptr] (boost::system::error_code const & ec) {
+			if (!ec)
+			{
+				if (auto self = weak.lock (); self && *generation_ptr == current)
+					self->timer_expired ();
+			}
+		});
+	}
+
+	void timer_cancel (boost::asio::steady_timer & timer, std::size_t & generation)
+	{
+		debug_assert (strand.running_in_this_thread ());
+		++generation;
+		timer.cancel ();
+	}
+
 	/** Holds the buffer and callback for queued writes */
 	class queue_item
 	{
@@ -455,6 +506,10 @@ private:
 
 	/** IO strand for synchronizing */
 	boost::asio::strand<boost::asio::io_context::executor_type> strand;
+	boost::asio::steady_timer read_timer;
+	boost::asio::steady_timer write_timer;
+	std::size_t read_generation{};
+	std::size_t write_generation{};
 
 	/** The send queue is protected by always being accessed through the strand */
 	std::deque<queue_item> send_queue;
@@ -489,10 +544,12 @@ public:
 		io_ctx (std::make_shared<boost::asio::io_context> ()),
 		acceptor_strand (boost::asio::make_strand (*io_ctx))
 	{
-		boost::asio::socket_base::reuse_address option (true);
+		// Avoid port sharing on Windows and preserve ephemeral-port isolation on BSD.
+		bool reuse_address = false;
+		if constexpr (std::is_same_v<ENDPOINT_TYPE, boost::asio::ip::tcp::endpoint>)
+			reuse_address = !nano::is_windows_build () && endpoint_a.port () != 0;
 		boost::asio::socket_base::keep_alive option_keepalive (true);
-		acceptor = std::make_unique<ACCEPTOR_TYPE> (context (), endpoint_a);
-		acceptor->set_option (option);
+		acceptor = std::make_unique<ACCEPTOR_TYPE> (context (), endpoint_a, reuse_address);
 		acceptor->set_option (option_keepalive);
 		if constexpr (std::is_same_v<ACCEPTOR_TYPE, boost::asio::ip::tcp::acceptor>)
 			listening_port_value = acceptor->local_endpoint ().port ();
@@ -560,28 +617,71 @@ public:
 		std::promise<void> stopped_promise;
 		auto stopped_future = stopped_promise.get_future ();
 		boost::asio::post (acceptor_strand, [this, &stopped_promise] {
-			boost::system::error_code ignored;
-			acceptor->close (ignored);
-
-			// Close all active sessions to cancel pending async operations
+			try
 			{
-				auto sessions_locked = sessions.lock ();
-				for (auto & session_weak : sessions_locked.get ())
+				boost::system::error_code ignored;
+				acceptor->close (ignored);
+
+				// Close all active sessions to cancel pending async operations
 				{
-					if (auto session = session_weak.lock ())
+					auto sessions_locked = sessions.lock ();
+					for (auto & session_weak : sessions_locked.get ())
 					{
-						session->close ();
+						if (auto session = session_weak.lock ())
+						{
+							session->close ();
+						}
 					}
+					sessions_locked->clear ();
 				}
-				sessions_locked->clear ();
+				stopped_promise.set_value ();
 			}
-			stopped_promise.set_value ();
+			catch (...)
+			{
+				stopped_promise.set_exception (std::current_exception ());
+			}
 		});
-		stopped_future.wait ();
+		// A handler exception can terminate the only IPC runner. Service the
+		// strand here as well so shutdown cannot wait forever for that runner.
+		while (stopped_future.wait_for (std::chrono::milliseconds (1)) != std::future_status::ready)
+		{
+			try
+			{
+				io_ctx->poll_one ();
+			}
+			catch (std::exception const & ex)
+			{
+				server.logger.error (nano::log::type::ipc, "IPC shutdown handler error: {}", ex.what ());
+			}
+		}
+
+		try
+		{
+			stopped_future.get ();
+		}
+		catch (std::exception const & ex)
+		{
+			server.logger.error (nano::log::type::ipc, "IPC shutdown error: {}", ex.what ());
+		}
 
 		// Let io_context drain naturally - don't call io_ctx->stop()
 		// The cancelled handlers need to run to release their captured shared_ptrs
 		runner->join ();
+		// If all runners exited early, drain cancellation handlers here to
+		// release their sessions and the context references they hold.
+		io_ctx->restart ();
+		while (true)
+		{
+			try
+			{
+				io_ctx->run ();
+				break;
+			}
+			catch (std::exception const & ex)
+			{
+				server.logger.error (nano::log::type::ipc, "IPC drain handler error: {}", ex.what ());
+			}
+		}
 	}
 
 	std::optional<std::uint16_t> listening_port () const;

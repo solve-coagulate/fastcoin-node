@@ -323,7 +323,11 @@ nano::bitcoin::hash_bytes const & block_hash, std::span<uint8_t const> body, std
 		payload.evidence_records.push_back (std::move (record));
 		message.payload = std::move (payload);
 		message.update_header ();
-		if (ctx.network.send_to (message, nano::transport::traffic_type::bootstrap, channels) != channels.size ())
+		auto const buffer = message.to_shared_const_buffer ();
+		std::erase_if (channels, [&] (auto const & channel) {
+			return !channel->send_buffer (buffer, nano::messages::message_type::asc_pull_ack, nano::transport::traffic_type::bootstrap);
+		});
+		if (channels.empty ())
 			return false;
 	}
 	return true;
@@ -2218,43 +2222,84 @@ void topo_strategy::fetch_one ()
 {
 	std::optional<topo_blocks::request> req;
 	std::optional<nano::block_hash> evidence_txid;
-	ctx.wait ([this, &req, &evidence_txid] () {
+	std::shared_ptr<nano::transport::channel> evidence_channel;
+	std::optional<bitcoin_evidence_query> continuation;
+	ctx.wait ([this, &req, &evidence_txid, &evidence_channel, &continuation] () {
 		req = blocks.next (ctx.config.topo_scan.fetch_batch);
-		if (!req && !peer_evidence_requests.empty ())
+		if (req)
+			return true;
+		while (!evidence_continuations.empty ())
 		{
-			evidence_txid = peer_evidence_requests.front ();
-			peer_evidence_requests.pop_front ();
+			auto const & [query, channel] = evidence_continuations.front ();
+			auto it = evidence_pages.find (query.txid);
+			if (it == evidence_pages.end () || it->second.deadline <= std::chrono::steady_clock::now () || !channel->alive ())
+			{
+				ctx.peers.release (channel);
+				evidence_pages.erase (query.txid);
+				evidence_retry_exclude.erase (query.txid);
+				peer_evidence_requested.erase (query.txid);
+				evidence_continuations.pop_front ();
+				continue;
+			}
+			if (ctx.tags.size () >= ctx.config.max_requests || !ctx.topo_limiter.try_consume (1))
+				return false;
+			continuation = query;
+			evidence_channel = channel;
+			evidence_continuations.pop_front ();
 			return true;
 		}
-		return req.has_value () || evidence_txid.has_value ();
+		if (peer_evidence_requests.empty ())
+			return false;
+		if (ctx.peers.probe ({ nano::node_capabilities::bitcoin_evidence_pages }) == peer_probe_status::none)
+		{
+			evidence_retry_exclude.erase (peer_evidence_requests.front ());
+			peer_evidence_requested.erase (peer_evidence_requests.front ());
+			peer_evidence_requests.pop_front ();
+			return false;
+		}
+		// Reserve assembly capacity before asking for the first page.
+		if (evidence_pages.size () >= 8 || ctx.tags.size () >= ctx.config.max_requests)
+			return false;
+		auto const txid = peer_evidence_requests.front ();
+		auto retry = evidence_retry_exclude.find (txid);
+		std::span<nano::account const> exclude;
+		if (retry != evidence_retry_exclude.end ())
+			exclude = { &retry->second, 1 };
+		auto acquired = ctx.peers.acquire ({ nano::node_capabilities::bitcoin_evidence_pages }, exclude);
+		if (acquired.status == peer_acquire_status::exhausted || (retry != evidence_retry_exclude.end () && acquired.status == peer_acquire_status::no_peers))
+		{
+			evidence_retry_exclude.erase (txid);
+			peer_evidence_requested.erase (txid);
+			peer_evidence_requests.pop_front ();
+			return false;
+		}
+		if (!acquired.channel)
+			return false;
+		if (!ctx.topo_limiter.try_consume (1))
+		{
+			ctx.peers.release (acquired.channel);
+			return false;
+		}
+		evidence_channel = acquired.channel;
+		evidence_txid = peer_evidence_requests.front ();
+		evidence_pages.emplace (*evidence_txid, evidence_page_transfer{
+			{}, {}, 0, std::chrono::steady_clock::now () + std::chrono::seconds (60) });
+		peer_evidence_requests.pop_front ();
+		return true;
 	});
-	if (evidence_txid)
+	if (continuation && evidence_channel)
 	{
-		// Bitcoin evidence is optional for bootstrap progress. Do not park the topology
-		// fetch thread indefinitely when the connected peer set has no evidence providers.
-		nano::bootstrap::peer_probe_status const peer_status = [&] {
-			nano::lock_guard<nano::mutex> lock{ ctx.mutex };
-			return ctx.peers.probe ({ nano::node_capabilities::bitcoin_evidence });
-		}();
-		if (peer_status == nano::bootstrap::peer_probe_status::none)
-		{
-			nano::lock_guard<nano::mutex> lock{ ctx.mutex };
-			peer_evidence_requested.erase (*evidence_txid);
-			return;
-		}
-
-		auto acquired = ctx.wait_channels (strategy::topology, { nano::node_capabilities::bitcoin_evidence }, {}, 1);
-		if (!acquired.leases.empty ())
-		{
-			bitcoin_evidence_query query{ *evidence_txid };
-			ctx.send (acquired.leases.front ().channel, query, strategy::topology);
-		}
-		else
-		{
-			peer_evidence_requested.erase (*evidence_txid);
-		}
+		ctx.send (evidence_channel, *continuation, strategy::topology);
 		return;
 	}
+	if (evidence_txid && evidence_channel)
+	{
+		bitcoin_evidence_query query{ *evidence_txid };
+		query.genesis = ctx.bitcoin_genesis;
+		ctx.send (evidence_channel, query, strategy::topology);
+		return;
+	}
+
 	if (!req)
 	{
 		return;
@@ -2400,6 +2445,86 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_payload const 
 	}
 
 	return result != verify_result::invalid;
+}
+
+bool topo_strategy::has_evidence_continuation (async_tag const & tag) const
+{
+	auto const & query = std::get<bitcoin_evidence_query> (tag.query);
+	return std::any_of (evidence_continuations.begin (), evidence_continuations.end (), [&] (auto const & item) { return item.first.txid == query.txid; });
+}
+
+bool topo_strategy::process_evidence_page (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & payload, async_tag const & tag)
+{
+	debug_assert (!ctx.mutex.try_lock ());
+	auto const & query = std::get<bitcoin_evidence_query> (tag.query);
+	if (payload.blocks.empty () && payload.evidence_records.empty () && query.offset == 0)
+	{
+		evidence_pages.erase (query.txid);
+		if (!evidence_retry_exclude.contains (query.txid) && !tag.node_id.is_zero ())
+		{
+			std::array<nano::account, 1> excluded{ tag.node_id };
+			if (ctx.peers.probe ({ nano::node_capabilities::bitcoin_evidence_pages }, excluded) != peer_probe_status::none)
+			{
+				evidence_retry_exclude[query.txid] = tag.node_id;
+				peer_evidence_requests.push_back (query.txid);
+				ctx.condition.notify_all ();
+				return true;
+			}
+		}
+		evidence_retry_exclude.erase (query.txid);
+		peer_evidence_requested.erase (query.txid);
+		return true;
+	}
+	if (!payload.blocks.empty () || payload.evidence_records.size () != 1)
+		return false;
+	auto chunk = decode_gossip_chunk (payload.evidence_records.front ());
+	nano::bitcoin::hash_bytes txid{};
+	std::reverse_copy (query.txid.bytes.begin (), query.txid.bytes.end (), txid.begin ());
+	if (!chunk || chunk->version != bitcoin_gossip_legacy_version || chunk->kind != bitcoin_gossip_proof
+	|| chunk->genesis != ctx.bitcoin_genesis || chunk->txid != txid || chunk->offset != query.offset
+	|| chunk->offset % nano::messages::asc_pull_ack::blocks_random_evidence_payload::evidence_page_size != 0
+	|| chunk->block_hash == nano::bitcoin::hash_bytes{}
+	|| (query.inclusion != nano::bitcoin::hash_bytes{} && chunk->block_hash != query.inclusion)
+	|| chunk->total_size > nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size + 2048
+	|| chunk->data.size () != std::min<std::size_t> (nano::messages::asc_pull_ack::blocks_random_evidence_payload::max_evidence_record_size - bitcoin_gossip_legacy_header_size, chunk->total_size - chunk->offset)
+	|| !peer_evidence_requested.contains (query.txid))
+		return false;
+	auto const now = std::chrono::steady_clock::now ();
+
+	auto it = evidence_pages.find (query.txid);
+	if (it == evidence_pages.end ())
+		return false;
+	auto & transfer = it->second;
+	if (query.offset == 0 && transfer.total == 0)
+	{
+		transfer.inclusion = chunk->block_hash;
+		transfer.total = chunk->total_size;
+	}
+	if (transfer.deadline <= now || transfer.inclusion != chunk->block_hash || transfer.total != chunk->total_size || transfer.bytes.size () != query.offset)
+	{
+		evidence_pages.erase (it);
+		return false;
+	}
+	transfer.bytes.insert (transfer.bytes.end (), chunk->data.begin (), chunk->data.end ());
+	if (transfer.bytes.size () < transfer.total)
+	{
+		auto next = query;
+		next.inclusion = transfer.inclusion;
+		next.offset = static_cast<uint32_t> (transfer.bytes.size ());
+		evidence_continuations.emplace_back (next, tag.channel);
+		ctx.condition.notify_all ();
+		return true;
+	}
+	auto bytes = std::move (transfer.bytes);
+	evidence_pages.erase (it);
+	evidence_retry_exclude.erase (query.txid);
+	auto evidence = decode_peer_evidence (bytes);
+	if (!evidence || evidence->txid != txid || evidence->bitcoin_genesis != ctx.bitcoin_genesis || evidence->inclusion_block_hash != chunk->block_hash)
+		return false;
+	// Reuse the existing claim association and pending-proof validation path.
+	nano::messages::asc_pull_ack::blocks_random_evidence_payload complete;
+	complete.evidence_records.push_back (std::move (bytes));
+	return process (complete, tag);
 }
 
 bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag)
@@ -2719,7 +2844,11 @@ void topo_strategy::timeout (async_tag const & tag)
 		case query_type::bitcoin_evidence:
 		{
 			if (auto const * query = std::get_if<bitcoin_evidence_query> (&tag.query))
+			{
 				peer_evidence_requested.erase (query->txid);
+				evidence_pages.erase (query->txid);
+				evidence_retry_exclude.erase (query->txid);
+			}
 		}
 		break;
 		default:

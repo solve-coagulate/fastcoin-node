@@ -186,19 +186,23 @@ nano::messages::asc_pull_ack::blocks_random_evidence_payload evidence_gossip_mes
 	nano::write_big_endian (body_stream, evidence.transaction_position);
 	release_assert (body_stream.pubsync () == 0);
 
-	std::vector<uint8_t> record;
-	nano::vectorstream record_stream{ record };
-	nano::write (record_stream, uint8_t{ 1 });
-	nano::write (record_stream, uint8_t{ 2 });
-	nano::write (record_stream, evidence.bitcoin_genesis);
-	nano::write (record_stream, evidence.txid);
-	nano::write (record_stream, evidence.inclusion_block_hash);
-	nano::write_big_endian (record_stream, static_cast<uint32_t> (body.size ()));
-	nano::write_big_endian (record_stream, uint32_t{ 0 });
-	nano::write (record_stream, body);
-	release_assert (record_stream.pubsync () == 0);
 	nano::messages::asc_pull_ack::blocks_random_evidence_payload result;
-	result.evidence_records.push_back (std::move (record));
+	constexpr auto page_size = nano::messages::asc_pull_ack::blocks_random_evidence_payload::evidence_page_size;
+	for (std::size_t offset = 0; offset < body.size (); offset += page_size)
+	{
+		std::vector<uint8_t> record;
+		nano::vectorstream record_stream{ record };
+		nano::write (record_stream, uint8_t{ 1 });
+		nano::write (record_stream, uint8_t{ 2 });
+		nano::write (record_stream, evidence.bitcoin_genesis);
+		nano::write (record_stream, evidence.txid);
+		nano::write (record_stream, evidence.inclusion_block_hash);
+		nano::write_big_endian (record_stream, static_cast<uint32_t> (body.size ()));
+		nano::write_big_endian (record_stream, static_cast<uint32_t> (offset));
+		record_stream.sputn (body.data () + offset, std::min (page_size, body.size () - offset));
+		release_assert (record_stream.pubsync () == 0);
+		result.evidence_records.push_back (std::move (record));
+	}
 	return result;
 }
 
@@ -1285,7 +1289,13 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 	};
 	const auto genesis = nano::fastcoin::bitcoin_genesis ("regtest");
 	nano::keypair owner;
-	auto const raw_transaction = make_burn_transaction (owner.pub, 42);
+	auto raw_transaction = make_burn_transaction (owner.pub, 42);
+	// Cross the evidence page boundary while preserving a parseable transaction.
+	// The fixture's input script is opaque to the transaction parser.
+	raw_transaction.erase (raw_transaction.begin () + 41);
+	raw_transaction.insert (raw_transaction.begin () + 41, { 0xfd, 0x00, 0xf0 });
+	raw_transaction.insert (raw_transaction.begin () + 44, 0xf000, 0x00);
+	ASSERT_GT (raw_transaction.size (), nano::messages::asc_pull_ack::blocks_random_evidence_payload::evidence_page_size);
 	nano::bitcoin::hash_bytes txid{};
 	std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
 	ASSERT_TRUE (nano::fastcoin::parse_bitcoin_transaction (raw_transaction, txid, outputs));

@@ -40,6 +40,9 @@ public:
 	void put (nano::store::write_transaction const &, fastcoin_bitcoin_evidence const &);
 	/** Return every retained inclusion proof for a transaction, including legacy single-proof records. */
 	std::vector<fastcoin_bitcoin_evidence> get_all (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid) const;
+	/** Select a proof by header metadata without copying every raw transaction. */
+	std::optional<fastcoin_bitcoin_evidence> select (nano::store::transaction const &, nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &,
+	std::function<bool (uint32_t, nano::bitcoin::hash_bytes const &)> const &) const;
 	std::optional<fastcoin_bitcoin_evidence> get_for_inclusion (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid, nano::bitcoin::hash_bytes const & block_hash) const;
 	std::optional<fastcoin_bitcoin_evidence> get (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid) const;
 	bool del (nano::store::write_transaction const &, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & txid);

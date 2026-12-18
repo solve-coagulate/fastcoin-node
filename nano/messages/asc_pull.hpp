@@ -28,6 +28,8 @@ enum class asc_pull_type : uint8_t
 	topo_index = 0x5,
 	blocks_random_evidence = 0x6, // Response only; requires the bitcoin_evidence node capability
 	bitcoin_headers = 0x7, // Requires the bitcoin_headers node capability
+	bitcoin_evidence_page = 0x9,
+	bitcoin_evidence_page_ack = 0xA, // Correlated evidence page request
 	bitcoin_gossip = 0x8, // Generic Bitcoin record envelope; each inner record kind has its own capability gate
 };
 
@@ -157,7 +159,18 @@ public: // Payload definitions
 		uint16_t count{ max_headers };
 	};
 
-	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload, bitcoin_headers_payload>;
+	struct bitcoin_evidence_page_payload
+	{
+		void serialize (nano::stream &) const;
+		void deserialize (nano::stream &);
+		void operator() (nano::object_stream &) const;
+		nano::bitcoin::hash_bytes genesis{};
+		nano::bitcoin::hash_bytes txid{};
+		nano::bitcoin::hash_bytes inclusion{};
+		uint32_t offset{};
+	};
+
+	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload, bitcoin_headers_payload, bitcoin_evidence_page_payload>;
 
 public: // Payload
 	asc_pull_type type{ asc_pull_type::invalid };
@@ -227,6 +240,8 @@ public: // Payload definitions
 		constexpr static uint8_t evidence_tag = 0x08;
 		constexpr static std::size_t max_evidence_records = 128;
 		constexpr static std::size_t max_evidence_record_size = 60 * 1024;
+		// Version-one proof envelope used by correlated evidence pages.
+		constexpr static std::size_t evidence_page_size = max_evidence_record_size - (1 + 1 + 32 + 32 + 32 + 4 + 4);
 
 		void serialize (nano::stream &) const;
 		void deserialize (nano::stream &);

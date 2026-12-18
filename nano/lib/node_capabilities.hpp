@@ -22,6 +22,7 @@ enum class node_capabilities : uint64_t
 	bitcoin_candidate_gossip = 1ULL << 18, // Supports unsolicited Bitcoin candidate and proof gossip
 	bitcoin_account_discovery = 1ULL << 19, // Understands and relays signed Bitcoin account discovery
 	bitcoin_account_search = 1ULL << 20, // Has a configured SPV-backed Bitcoin address search
+	bitcoin_evidence_pages = 1ULL << 22, // Supports correlated, bounded Bitcoin evidence pages
 	bitcoin_account_inventory = 1ULL << 21, // Supports Bitcoin account inventory anti-entropy
 };
 
