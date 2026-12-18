@@ -1,6 +1,7 @@
 #include <nano/lib/block_type.hpp>
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/logging.hpp>
+#include <nano/lib/node_capabilities.hpp>
 #include <nano/lib/stats_enums.hpp>
 #include <nano/lib/thread_roles.hpp>
 #include <nano/messages/asc_pull.hpp>
@@ -14,6 +15,7 @@
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/topo_strategy.hpp>
 #include <nano/node/bootstrap/verify.hpp>
+#include <nano/node/fastcoin_bitcoin_service.hpp>
 #include <nano/node/ledger_notifications.hpp>
 #include <nano/node/network.hpp>
 #include <nano/node/node.hpp>
@@ -37,12 +39,23 @@ bootstrap_context::bootstrap_context (nano::node_config const & node_config_a, n
 nano::ledger_notifications & ledger_notifications_a, nano::block_processor & block_processor_a, nano::network & network_a, nano::stats & stat_a, nano::logger & logger_a) :
 	config{ *node_config_a.bootstrap },
 	network_constants{ node_config_a.network_params.network },
+	node{ node_a },
 	ledger{ ledger_a },
+	unchecked{ node_a.unchecked },
 	ledger_notifications{ ledger_notifications_a },
 	block_processor{ block_processor_a },
 	network{ network_a },
 	stats{ stat_a },
 	logger{ logger_a },
+	bitcoin_genesis{ nano::fastcoin::bitcoin_genesis (node_config_a.fastcoin_bitcoin_network) },
+	bitcoin_network{ node_config_a.fastcoin_bitcoin_network },
+	bitcoin_required_confirmations{ node_config_a.fastcoin_bitcoin_required_confirmations },
+	fastcoin_bitcoin_enabled{ node_config_a.fastcoin_bitcoin_enabled },
+	fastcoin_bitcoin_headers_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_headers_enabled },
+	fastcoin_bitcoin_evidence_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_evidence_enabled },
+	fastcoin_bitcoin_gossip_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_gossip_enabled },
+	fastcoin_bitcoin_account_discovery_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_account_discovery_enabled },
+	fastcoin_bitcoin_account_inventory_enabled{ node_config_a.fastcoin_bitcoin_enabled && node_config_a.fastcoin_bitcoin_p2p_enabled && node_config_a.fastcoin_bitcoin_account_inventory_enabled },
 	priority_strat_impl{ std::make_unique<priority_strategy> (*this) },
 	priority_strat{ *priority_strat_impl },
 	database_strat_impl{ std::make_unique<database_strategy> (*this) },
@@ -95,7 +108,10 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 		condition.notify_all ();
 	});
 
-	seed_accounts ();
+	if (node_config_a.network_params.ledger.has_ledger_genesis)
+	{
+		accounts.priority_set (node_config_a.network_params.ledger.genesis->account_field ().value ());
+	}
 }
 
 bootstrap_context::~bootstrap_context ()
@@ -179,9 +195,6 @@ void bootstrap_context::reset ()
 	peers.reset ();
 	throttle.reset ();
 	topo_strat.reset ();
-
-	// Start over from the same account as a new node does
-	seed_accounts ();
 }
 
 bool bootstrap_context::send (std::shared_ptr<nano::transport::channel> const & channel, query_descriptor query, strategy source)
@@ -231,6 +244,14 @@ bool bootstrap_context::send (std::shared_ptr<nano::transport::channel> const & 
 		void operator() (blocks_random_query const & query) const
 		{
 			logger.debug (nano::log::type::bootstrap, "Requesting {} random blocks from: {} ({})", query.hashes.size (), channel, source);
+		}
+		void operator() (bitcoin_evidence_query const & query) const
+		{
+			logger.debug (nano::log::type::bootstrap, "Requesting Bitcoin claim evidence for {} from: {} ({})", query.txid, channel, source);
+		}
+		void operator() (bitcoin_headers_query const & query) const
+		{
+			logger.debug (nano::log::type::bootstrap, "Requesting Bitcoin headers with {} locator points from: {} ({})", query.locator.size (), channel, source);
 		}
 	};
 	std::visit (log_visitor{ logger, channel, to_string (source) }, tag.query);
@@ -618,6 +639,12 @@ void bootstrap_context::inspect (secure::transaction const & tx, nano::block_sta
 			}
 		}
 		break;
+		case nano::block_status::gap_bitcoin:
+		{
+			// A previous ambiguous lookup may have queued a Fastcoin peer request.
+			accounts.unblock (block.account_field ().value (), block.link_field ().value ().as_block_hash ());
+		}
+		break;
 		case nano::block_status::gap_previous:
 		{
 			// Prevent live traffic from evicting accounts from the priority list
@@ -680,7 +707,7 @@ void bootstrap_context::maintenance (nano::unique_lock<nano::mutex> & lock)
 
 	accounts.decay_blocking ();
 
-	topo_strat.maintenance ();
+	topo_strat.maintenance (lock);
 
 	auto const now = std::chrono::steady_clock::now ();
 	auto should_timeout = [&] (async_tag const & tag) {
@@ -719,8 +746,15 @@ void bootstrap_context::run_maintenance ()
 	}
 }
 
-bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
+void bootstrap_context::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
 {
+	if (message.type == nano::messages::asc_pull_type::bitcoin_gossip)
+	{
+		if (auto const * payload = std::get_if<nano::messages::asc_pull_ack::blocks_random_evidence_payload> (&message.payload))
+			topo_strat.process_gossip (*payload, channel);
+		return;
+	}
+
 	nano::unique_lock<nano::mutex> lock{ mutex };
 
 	// Only process messages that have a known tag
@@ -728,7 +762,7 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	if (it == tags.get<tag_id> ().end ())
 	{
 		stats.inc (nano::stat::type::bootstrap, nano::stat::detail::missing_tag);
-		return false;
+		return;
 	}
 
 	stats.inc (nano::stat::type::bootstrap, nano::stat::detail::reply);
@@ -745,6 +779,14 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		{
 			// A blocks_random response reuses the blocks_payload format
 			return type == query_type::blocks_by_hash || type == query_type::blocks_by_account || type == query_type::blocks_random;
+		}
+		bool operator() (const nano::messages::asc_pull_ack::blocks_random_evidence_payload & response) const
+		{
+			return type == query_type::blocks_random || type == query_type::bitcoin_evidence;
+		}
+		bool operator() (const nano::messages::asc_pull_ack::bitcoin_headers_payload & response) const
+		{
+			return type == query_type::bitcoin_headers;
 		}
 		bool operator() (const nano::messages::asc_pull_ack::account_info_payload & response) const
 		{
@@ -771,7 +813,7 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		conclude (tag, conclusion::failure);
 		lock.unlock ();
 		condition.notify_all ();
-		return false;
+		return;
 	}
 
 	// Track bootstrap request response time
@@ -792,8 +834,38 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	lock.unlock ();
 
 	condition.notify_all ();
+}
 
-	return ok;
+void bootstrap_context::gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const & candidate)
+{
+	topo_strat.gossip_candidate (candidate);
+}
+
+void bootstrap_context::gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
+{
+	topo_strat.gossip_evidence (evidence);
+}
+
+void bootstrap_context::gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const & genesis,
+nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
+{
+	topo_strat.gossip_spend_alert (genesis, txid, raw_transaction);
+}
+
+bool bootstrap_context::announce_bitcoin_account (nano::state_block const & announcement)
+{
+	return fastcoin_bitcoin_account_discovery_enabled && topo_strat.announce_bitcoin_account (announcement);
+}
+
+bool bootstrap_context::bitcoin_account_discovery_available () const
+{
+	return fastcoin_bitcoin_account_discovery_enabled
+	&& !network.list (0, [] (auto const & channel) { return channel->get_flags ().test (nano::node_capabilities::bitcoin_account_discovery); }).empty ();
+}
+
+bool bootstrap_context::has_bitcoin_account_discovery_route (nano::account const & account)
+{
+	return topo_strat.has_bitcoin_account_discovery_route (account);
 }
 
 bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag)
@@ -801,7 +873,7 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload co
 	debug_assert (!mutex.try_lock ());
 
 	// A blocks_random response reuses the blocks_payload format but belongs to the topology strategy
-	if (tag.type () == query_type::blocks_random)
+	if (tag.type () == query_type::blocks_random || tag.type () == query_type::bitcoin_evidence)
 	{
 		return topo_strat.process (response, tag);
 	}
@@ -849,6 +921,18 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_payload co
 	}
 
 	return result != verify_result::invalid;
+}
+
+bool bootstrap_context::process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag)
+{
+	debug_assert (!mutex.try_lock ());
+	return topo_strat.process (response, tag);
+}
+
+bool bootstrap_context::process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag)
+{
+	debug_assert (!mutex.try_lock ());
+	return topo_strat.process (response, tag);
 }
 
 void bootstrap_context::submit_blocks (std::deque<std::shared_ptr<nano::block>> blocks, async_tag const & tag)
@@ -941,11 +1025,6 @@ bool bootstrap_context::process (nano::messages::empty_payload const & response,
 	stats.inc (nano::stat::type::bootstrap_process, nano::stat::detail::empty);
 	debug_assert (false, "empty payload"); // Should not happen
 	return false; // Invalid
-}
-
-void bootstrap_context::seed_accounts ()
-{
-	accounts.priority_set (ledger.constants.genesis->account_field ().value ());
 }
 
 std::size_t bootstrap_context::compute_throttle_size () const

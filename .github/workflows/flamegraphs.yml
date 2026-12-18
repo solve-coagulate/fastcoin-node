@@ -1,6 +1,9 @@
 name: Code Flamegraphs
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
 
 env:
   GIT_CONFIG_COUNT: 1

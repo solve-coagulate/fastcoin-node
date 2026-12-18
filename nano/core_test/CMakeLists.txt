@@ -10,8 +10,16 @@ add_executable(
   async.cpp
   backend.cpp
   backlog.cpp
-  bandwidth_limiter.cpp
   block.cpp
+  fastcoin_claim_ledger.cpp
+  fastcoin_node_lifecycle.cpp
+  fastcoin_network.cpp
+  fastcoin_profiles.cpp
+  fastcoin_spv_sources.cpp
+  fastcoin_amount.cpp
+  fastcoin_outpoint_store.cpp
+  fastcoin_bitcoin_evidence_store.cpp
+  fastcoin_bitcoin_validation.cpp
   block_store.cpp
   block_processor.cpp
   block_rebroadcaster.cpp
@@ -32,36 +40,25 @@ add_executable(
   deserialize_message.cpp
   difficulty.cpp
   distributed_work.cpp
-  duplicate_filter.cpp
-  ed25519.cpp
   election.cpp
   election_ballot.cpp
   election_pacing.cpp
   election_scheduler.cpp
   priority_scheduler.cpp
-  enum_fair_queue.cpp
   enums.cpp
   epochs.cpp
   fair_queue.cpp
-  fair_ring.cpp
   fork_cache.cpp
-  hashing.cpp
   inproc.cpp
-  io_result.cpp
   ipc.cpp
   ledger.cpp
   ledger_cement.cpp
   ledger_extended_index.cpp
-  ledger_notifications.cpp
   ledger_priority.cpp
-  ledger_upgrades.cpp
-  local_block_broadcaster.cpp
+  $<$<NOT:$<OR:$<STREQUAL:${ACTIVE_NETWORK},fastcoin_dev_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_main_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_test_network>>>:ledger_upgrades.cpp>
   locks.cpp
   logging.cpp
   message.cpp
-  message_dispatcher.cpp
-  message_filter.cpp
-  message_processor.cpp
   memory_pool.cpp
   migrations.cpp
   network.cpp
@@ -81,28 +78,25 @@ add_executable(
   rep_crawler.cpp
   receivable.cpp
   peer_blocklist.cpp
-  peer_exclusion.cpp
   peer_history.cpp
   priority_pool.cpp
   rep_tiers.cpp
   rep_weight_store.cpp
   rpc_host.cpp
-  saturate.cpp
   scheduler_buckets.cpp
-  secure_memory.cpp
   stats.cpp
   signal_manager.cpp
-  signature_verification.cpp
-  signature_verifier.cpp
   socket.cpp
   stacktrace.cpp
   system.cpp
+  bandwidth_limiter.cpp
+  enum_fair_queue.cpp
+  io_result.cpp
   tcp_channel.cpp
   tcp_channels.cpp
-  tcp_listener.cpp
-  tcp_listener_index.cpp
-  tcp_server.cpp
   tcp_socket.cpp
+  tcp_listener.cpp
+  tcp_server.cpp
   telemetry.cpp
   thread_pool.cpp
   throttle.cpp
@@ -111,15 +105,12 @@ add_executable(
   timer.cpp
   unchecked_map.cpp
   utility.cpp
-  vote.cpp
   vote_cache.cpp
   vote_generator.cpp
   voting_policy.cpp
   vote_processor.cpp
   vote_rebroadcaster.cpp
   vote_replier.cpp
-  vote_solicitor.cpp
-  vote_results.cpp
   vote_router.cpp
   voting.cpp
   wallet.cpp

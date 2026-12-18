@@ -125,6 +125,7 @@ set(NANO_FUZZER_TEST
 set(NANO_ASIO_HANDLER_TRACKING
     OFF
     CACHE BOOL "")
+
 set(NANO_ROCKSDB_TOOLS
     OFF
     CACHE BOOL "")
@@ -169,8 +170,15 @@ set(ACTIVE_NETWORK
     nano_live_network
     CACHE STRING "Selects which network parameters are used")
 set_property(
-  CACHE ACTIVE_NETWORK PROPERTY STRINGS nano_dev_network nano_beta_network
-                                nano_live_network nano_test_network)
+  CACHE ACTIVE_NETWORK
+  PROPERTY STRINGS
+           nano_dev_network
+           nano_beta_network
+           nano_live_network
+           nano_test_network
+           fastcoin_dev_network
+           fastcoin_main_network
+           fastcoin_test_network)
 set(CPACK_PACKAGE_NAME
     "nano-node"
     CACHE STRING "" FORCE)
@@ -210,7 +218,7 @@ elseif("${ACTIVE_NETWORK}" MATCHES "nano_test_network")
   set(NANO_PREFIX "Test")
 endif()
 set(NANO_OSX_PACKAGE_NAME
-    ${CPACK_NSIS_PACKAGE_NAME}
+    "Fastcoin Wallet"
     CACHE STRING "" FORCE)
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -875,8 +883,6 @@ if(NANO_GUI OR RAIBLOCKS_GUI)
             DESTINATION ${NANO_OSX_PACKAGE_NAME}.app/Contents/Frameworks)
     install(FILES "${Qt5_DIR}/../../../plugins/platforms/libqcocoa.dylib"
             DESTINATION ${NANO_OSX_PACKAGE_NAME}.app/Contents/PlugIns/platforms)
-    install(FILES Nano.icns
-            DESTINATION ${NANO_OSX_PACKAGE_NAME}.app/Contents/Resources)
   elseif(WIN32)
     set(CPACK_GENERATOR "NSIS;ZIP")
     if("${CMAKE_SIZEOF_VOID_P}" EQUAL "8")

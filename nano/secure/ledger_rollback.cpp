@@ -9,6 +9,7 @@
 #include <nano/secure/rep_weights.hpp>
 #include <nano/store/ledger/account.hpp>
 #include <nano/store/ledger/block.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/ledger/pending.hpp>
 #include <nano/store/ledger/successor.hpp>
 #include <nano/store/ledger/topology.hpp>
@@ -119,6 +120,8 @@ void nano::ledger_rollback::change_block (nano::change_block const & block_a)
 void nano::ledger_rollback::state_block (nano::state_block const & block_a)
 {
 	auto const hash = block_a.hash ();
+	auto const claim_outpoints = ledger.store.fastcoin_outpoint.for_claim_block (transaction, hash);
+	auto const is_fastcoin_claim = !claim_outpoints.empty ();
 	auto const previous_balance = ledger.any.block_balance (transaction, block_a.hashables.previous).value_or (0).number ();
 	bool const is_send = block_a.hashables.balance < previous_balance;
 
@@ -141,7 +144,7 @@ void nano::ledger_rollback::state_block (nano::state_block const & block_a)
 		ledger.del_pending (transaction, key, pending.value ());
 		ledger.stats.inc (nano::stat::type::rollback, nano::stat::detail::send);
 	}
-	else if (!block_a.hashables.link.is_zero () && !ledger.is_epoch_link (block_a.hashables.link))
+	else if (!is_fastcoin_claim && !block_a.hashables.link.is_zero () && !ledger.is_epoch_link (block_a.hashables.link))
 	{
 		// Pending account entry can be incorrect if source block was pruned. But it's not affecting correct ledger processing
 		auto source_account = ledger.any.block_account (transaction, block_a.hashables.link.as_block_hash ());
@@ -165,7 +168,13 @@ void nano::ledger_rollback::state_block (nano::state_block const & block_a)
 		auto rep_block (ledger.store.block.get (transaction, rep_block_hash));
 		release_assert (rep_block != nullptr);
 		previous_representative = rep_block->representative_field ().value ();
-		// ledger.rep_weights.representation_add_dual (transaction, representative, previous_balance, block_a.hashables.representative, 0 - block_a.hashables.balance.number ());
+	}
+	if (is_fastcoin_claim)
+	{
+		ledger.rep_weights.move_issued (transaction, block_a.hashables.representative, block_a.hashables.balance, previous_representative, previous_balance);
+	}
+	else if (!rep_block_hash.is_zero ())
+	{
 		ledger.rep_weights.move_add_sub (transaction, block_a.hashables.representative, block_a.hashables.balance, previous_representative, previous_balance);
 	}
 	else
@@ -189,6 +198,11 @@ void nano::ledger_rollback::state_block (nano::state_block const & block_a)
 	}
 
 	ledger.del_block (transaction, hash, block_a);
+	for (auto const & [outpoint, info] : claim_outpoints)
+	{
+		(void)info;
+		release_assert (ledger.store.fastcoin_outpoint.del (transaction, outpoint), "Fastcoin state claim outpoint disappeared during rollback");
+	}
 
 	if (block_a.sideband ().topo_height != 0)
 	{

@@ -493,6 +493,38 @@ TEST (wallets, signer_below_weight)
 	ASSERT_FALSE (accounts.count (below_minimum.pub));
 }
 
+// Fastcoin-dev uses a low raw-unit local vote threshold so a self-held
+// representative can participate while the isolated ledger is bootstrapping.
+TEST (wallets, signer_respects_fastcoin_raw_vote_minimum)
+{
+	nano::test::system system;
+	auto config = system.default_config ();
+	config.vote_minimum = 10;
+	config.receive_minimum = 1;
+	auto & node = *system.add_node (config);
+	auto & wallet = *system.wallet (0);
+	nano::keypair below_minimum, at_minimum;
+	wallet.insert_adhoc (nano::dev::genesis_key.prv);
+	wallet.insert_adhoc (below_minimum.prv);
+	wallet.insert_adhoc (at_minimum.prv);
+
+	wallet.send_sync (nano::dev::genesis_key.pub, below_minimum.pub, nano::uint128_t{ 9 });
+	wallet.send_sync (nano::dev::genesis_key.pub, at_minimum.pub, nano::uint128_t{ 10 });
+	ASSERT_TIMELY (5s, node.balance (below_minimum.pub) == nano::uint128_t{ 9 });
+	ASSERT_TIMELY (5s, node.balance (at_minimum.pub) == nano::uint128_t{ 10 });
+	wallet.change_sync (below_minimum.pub, below_minimum.pub);
+	wallet.change_sync (at_minimum.pub, at_minimum.pub);
+	node.wallets.refresh_reps ();
+
+	ASSERT_EQ (node.weight (below_minimum.pub), nano::uint128_t{ 9 });
+	ASSERT_EQ (node.weight (at_minimum.pub), nano::uint128_t{ 10 });
+	auto sign = node.wallets.signer ();
+	std::set<nano::account> signers;
+	sign ([&] (nano::public_key const & pub, nano::raw_key const &) { signers.insert (pub); });
+	EXPECT_FALSE (signers.contains (below_minimum.pub));
+	EXPECT_TRUE (signers.contains (at_minimum.pub));
+}
+
 /*
  * rep_keys_cache tests
  */

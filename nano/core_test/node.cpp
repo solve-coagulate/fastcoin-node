@@ -2,6 +2,7 @@
 #include <nano/lib/blocks.hpp>
 #include <nano/lib/config.hpp>
 #include <nano/lib/files.hpp>
+#include <nano/secure/vote.hpp>
 #include <nano/lib/work_version.hpp>
 #include <nano/messages/messages.hpp>
 #include <nano/node/active_elections.hpp>
@@ -41,11 +42,14 @@
 #include <nano/node/vote_replier.hpp>
 #include <nano/node/vote_router.hpp>
 #include <nano/node/wallet.hpp>
+#include <nano/secure/fastcoin_amount.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_set_any.hpp>
 #include <nano/secure/ledger_set_cemented.hpp>
-#include <nano/secure/vote.hpp>
+#include <nano/secure/network_params.hpp>
 #include <nano/store/ledger/account.hpp>
+#include <nano/store/ledger/final_vote.hpp>
 #include <nano/store/ledger/peer.hpp>
 #include <nano/store/ledger/pruned.hpp>
 #include <nano/test_common/chains.hpp>
@@ -56,9 +60,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <numeric>
+#include <thread>
 
 using namespace std::chrono_literals;
 
@@ -484,6 +491,22 @@ TEST (node_config, random_rep)
 	config1.peering_port = 100;
 	auto rep (config1.random_representative ());
 	ASSERT_NE (config1.preconfigured_representatives.end (), std::find (config1.preconfigured_representatives.begin (), config1.preconfigured_representatives.end (), rep));
+}
+
+TEST (node_config, fastcoin_network_identifier_is_configured_without_a_ledger_genesis)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::node_config config{ params };
+
+	nano::block_hash expected;
+	ASSERT_FALSE (expected.decode_hex (config.fastcoin_bitcoin_network_id));
+	EXPECT_EQ (expected, config.network_identifier ());
+
+	config.fastcoin_bitcoin_network_id = std::string (64, '0');
+	EXPECT_EQ (nano::block_hash{}, config.network_identifier ());
+
+	nano::node_config nano_config{ nano::dev::network_params };
+	EXPECT_EQ (nano_config.network_params.ledger.genesis->hash (), nano_config.network_identifier ());
 }
 
 TEST (node, expire)
@@ -2834,6 +2857,242 @@ TEST (node, bidirectional_tcp)
 		confirmed = node1->ledger.cemented.block_exists_or_pruned (transaction1, send2->hash ());
 		ASSERT_NO_ERROR (system.poll ());
 	}
+}
+
+namespace
+{
+class fastcoin_test_claim_verifier final : public nano::fastcoin::claim_verifier
+{
+public:
+	std::atomic<bool> valid{ true };
+	std::atomic<bool> mature{ true };
+
+	nano::fastcoin::state_claim_verification_result verify_state_claim (nano::account const &, nano::link const & link) const override
+	{
+		nano::fastcoin::state_claim_verification_result result;
+		result.status = !valid.load () ? nano::fastcoin::claim_verification_status::invalid : mature.load () ? nano::fastcoin::claim_verification_status::valid
+																											 : nano::fastcoin::claim_verification_status::valid_immature;
+		result.bitcoin_genesis[0] = 1;
+		std::copy (link.bytes.begin (), link.bytes.end (), result.txid.begin ());
+		if (result.status == nano::fastcoin::claim_verification_status::valid || result.status == nano::fastcoin::claim_verification_status::valid_immature)
+		{
+			result.outputs.push_back ({ 0, nano::fastcoin::amount_from_satoshis (1).value () });
+		}
+		return result;
+	}
+};
+}
+
+TEST (node, fastcoin_first_claim_local_representative_votes_and_cements)
+{
+	nano::network_params network_params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	nano::node_config config{ network_params };
+	config.peering_port = system.get_available_port ();
+	config.enable_voting = true;
+	config.vote_minimum = nano::amount{ 10 }; // Fastcoin-dev's minimum is low enough to qualify a first claim.
+	config.representative_vote_weight_minimum = nano::amount{ 1 };
+	config.online_weight_minimum = nano::amount{ 0 };
+	config.backlog_scan->enable = false;
+	config.priority_scheduler->enable = false;
+	config.hinted_scheduler->enable = false;
+	config.optimistic_scheduler->enable = false;
+	config.fastcoin_claim_verifier = std::make_shared<fastcoin_test_claim_verifier> ();
+	auto node = system.add_node (config);
+
+	nano::keypair owner;
+	auto wallet_insert = system.wallet (0)->insert_adhoc (owner.prv);
+	ASSERT_TRUE (wallet_insert);
+	ASSERT_EQ (owner.pub, wallet_insert.value ());
+	auto minted = nano::fastcoin::amount_from_satoshis (1);
+	ASSERT_TRUE (minted);
+	nano::block_hash txid{ 702 };
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, owner.pub, *minted,
+	nano::link{ txid }, owner.prv, owner.pub, 0);
+	ASSERT_TRUE (node->work_generate_blocking (*claim));
+
+	ASSERT_EQ (nano::block_type::state, claim->type ());
+	ASSERT_EQ (nano::block_status::progress, node->process_local (claim));
+	ASSERT_EQ (minted->number (), node->weight (owner.pub));
+	ASSERT_EQ (owner.pub, node->ledger.any.account_get (node->ledger.tx_begin_read (), owner.pub)->representative);
+	ASSERT_TIMELY (5s, node->wallets.have_voting_reps ()); // Wallet representative cache observes the new claim weight.
+	ASSERT_TRUE (node->is_voting ());
+
+	// Disable automatic schedulers above so this tests the real local election path explicitly.
+	auto election_future = node->scheduler.manual.push (claim);
+	ASSERT_EQ (std::future_status::ready, election_future.wait_for (5s));
+	auto election = election_future.get ();
+	ASSERT_NE (nullptr, election);
+	ASSERT_TIMELY (5s, election->votes ().contains (owner.pub));
+	auto local_votes = election->votes ();
+	EXPECT_EQ (claim->hash (), local_votes.at (owner.pub).hash);
+	ASSERT_TIMELY (5s, election->confirmed ());
+	ASSERT_TIMELY (5s, node->block_confirmed (claim->hash ())); // Confirmation queues independent asynchronous cementing.
+}
+
+TEST (node, fastcoin_peer_discovers_representative_from_shared_cemented_claim)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	auto make_config = [&] {
+		nano::node_config config{ params };
+		config.peering_port = system.get_available_port ();
+		config.enable_voting = true;
+		config.vote_minimum = nano::amount{ 10 };
+		config.representative_vote_weight_minimum = nano::amount{ 1 };
+		config.rep_crawler_weight_minimum = nano::amount{ 1 };
+		config.online_weight_minimum = nano::amount{ 0 };
+		config.backlog_scan->enable = false;
+		config.priority_scheduler->enable = false;
+		config.hinted_scheduler->enable = false;
+		config.optimistic_scheduler->enable = false;
+		config.fastcoin_claim_verifier = std::make_shared<fastcoin_test_claim_verifier> ();
+		return config;
+	};
+	auto node_a = system.add_node (make_config ());
+	auto node_b = system.add_node (make_config ());
+	ASSERT_TIMELY_EQ (5s, node_a->network.size (), 1);
+	ASSERT_TIMELY_EQ (5s, node_b->network.size (), 1);
+
+	nano::keypair owner;
+	nano::keypair representative;
+	ASSERT_TRUE (system.wallet (0)->insert_adhoc (representative.prv));
+	auto const minted = nano::fastcoin::amount_from_satoshis (1).value ();
+	auto claim = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative.pub, minted,
+	nano::link{ nano::block_hash{ 947 } }, owner.prv, owner.pub, 0);
+	ASSERT_TRUE (node_a->work_generate_blocking (*claim));
+	ASSERT_EQ (nano::block_status::progress, node_a->process_local (claim));
+
+	auto election_future = node_a->scheduler.manual.push (claim);
+	while (election_future.wait_for (0s) != std::future_status::ready)
+	{
+		ASSERT_NO_ERROR (system.poll ());
+	}
+	auto election = election_future.get ();
+	ASSERT_NE (nullptr, election);
+	ASSERT_TIMELY (5s, election->confirmed ());
+	ASSERT_TIMELY (5s, node_a->block_confirmed (claim->hash ()));
+
+	// The peer's empty Fastcoin ledger has no cemented block and no network
+	// genesis block to query. Its crawler falls back to this shared, already
+	// cemented claim. The seed answers only because it has cemented the claim;
+	// the ordinary final vote then confirms the peer's matching election.
+	node_a->network.flood_block (claim, nano::transport::traffic_type::test);
+	ASSERT_TIMELY (5s, node_b->block_or_pruned_exists (claim->hash ()));
+	ASSERT_TIMELY (5s, node_b->stats.count (nano::stat::type::rep_crawler, nano::stat::detail::query_sent) > 0);
+	ASSERT_TIMELY (5s, node_a->stats.count (nano::stat::type::vote_replier, nano::stat::detail::reply_final) > 0);
+	ASSERT_TIMELY (5s, node_b->stats.count (nano::stat::type::message, nano::stat::detail::confirm_ack, nano::stat::dir::in) > 0);
+	ASSERT_TIMELY (10s, node_b->rep_crawler.representative_count () == 1);
+	auto reps = node_b->rep_crawler.representatives (1);
+	ASSERT_EQ (representative.pub, reps.front ().account);
+	auto peer_election_future = node_b->scheduler.manual.push (claim);
+	while (peer_election_future.wait_for (0s) != std::future_status::ready)
+	{
+		ASSERT_NO_ERROR (system.poll ());
+	}
+	auto peer_election = peer_election_future.get ();
+	ASSERT_NE (nullptr, peer_election);
+	ASSERT_TIMELY (10s, node_b->block_confirmed (claim->hash ()));
+}
+
+TEST (node, fastcoin_disconnected_nodes_can_cement_conflicting_first_claims)
+{
+	nano::network_params network_params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	auto make_config = [&] {
+		nano::node_config config{ network_params };
+		config.peering_port = system.get_available_port ();
+		config.bootstrap->account_sets.cooldown = 50ms;
+		config.bootstrap->optimistic_request_percentage = 0; // Always request from the cemented frontier.
+		config.enable_voting = true;
+		config.vote_minimum = nano::amount{ 10 };
+		config.representative_vote_weight_minimum = nano::amount{ 1 };
+		config.online_weight_minimum = nano::amount{ 0 };
+		config.backlog_scan->enable = false;
+		config.priority_scheduler->enable = false;
+		config.hinted_scheduler->enable = false;
+		config.optimistic_scheduler->enable = false;
+		config.fastcoin_claim_verifier = std::make_shared<fastcoin_test_claim_verifier> ();
+		return config;
+	};
+	// These nodes deliberately start with identical empty ledger state but no
+	// peer connection or shared post-genesis history.
+	auto node_a = system.make_disconnected_node (make_config (), nano::node_flags{});
+	auto node_b = system.make_disconnected_node (make_config (), nano::node_flags{});
+	nano::keypair owner;
+	nano::keypair representative_a;
+	nano::keypair representative_b;
+	auto wallet_a = node_a->wallets.create (nano::random_wallet_id ());
+	auto wallet_b = node_b->wallets.create (nano::random_wallet_id ());
+	ASSERT_TRUE (wallet_a->insert_adhoc (representative_a.prv));
+	ASSERT_TRUE (wallet_b->insert_adhoc (representative_b.prv));
+	auto minted = nano::fastcoin::amount_from_satoshis (1);
+	ASSERT_TRUE (minted);
+	nano::block_hash txid{ 703 };
+	auto claim_a = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative_a.pub, *minted,
+	nano::link{ txid }, owner.prv, owner.pub, 0);
+	auto claim_b = std::make_shared<nano::state_block> (owner.pub, nano::block_hash{ 0 }, representative_b.pub, *minted,
+	nano::link{ txid }, owner.prv, owner.pub, 0);
+	ASSERT_NE (claim_a->hash (), claim_b->hash ());
+	ASSERT_TRUE (node_a->work_generate_blocking (*claim_a));
+	ASSERT_TRUE (node_b->work_generate_blocking (*claim_b));
+	ASSERT_EQ (nano::block_status::progress, node_a->process_local (claim_a));
+	ASSERT_EQ (nano::block_status::progress, node_b->process_local (claim_b));
+	ASSERT_EQ (*minted, node_a->weight (representative_a.pub));
+	ASSERT_EQ (*minted, node_b->weight (representative_b.pub));
+	ASSERT_TIMELY (5s, node_a->wallets.have_voting_reps ());
+	ASSERT_TIMELY (5s, node_b->wallets.have_voting_reps ());
+
+	auto start_local_election = [&system] (nano::node & node, std::shared_ptr<nano::state_block> const & claim) {
+		auto future = node.scheduler.manual.push (claim);
+		while (future.wait_for (0s) != std::future_status::ready)
+		{
+			EXPECT_NO_ERROR (system.poll ());
+		}
+		return future.get ();
+	};
+	auto election_a = start_local_election (*node_a, claim_a);
+	auto election_b = start_local_election (*node_b, claim_b);
+	ASSERT_NE (nullptr, election_a);
+	ASSERT_NE (nullptr, election_b);
+	ASSERT_TIMELY (5s, election_a->confirmed ());
+	ASSERT_TIMELY (5s, election_b->confirmed ());
+	ASSERT_TIMELY (5s, node_a->block_confirmed (claim_a->hash ()));
+	ASSERT_TIMELY (5s, node_b->block_confirmed (claim_b->hash ()));
+	EXPECT_TRUE (node_a->ledger.cemented.block_exists_or_pruned (node_a->ledger.tx_begin_read (), claim_a->hash ()));
+	EXPECT_TRUE (node_b->ledger.cemented.block_exists_or_pruned (node_b->ledger.tx_begin_read (), claim_b->hash ()));
+	EXPECT_FALSE (node_a->network.size ());
+	EXPECT_FALSE (node_b->network.size ());
+
+	// Clear the constructor's default genesis-priority entry so the following
+	// ordinary priority pulls are guaranteed to target the disputed account.
+	node_a->bootstrap.reset ();
+	node_b->bootstrap.reset ();
+
+	// Reconnection happens only after both nodes have irrevocably cemented
+	// different first-open blocks for the same account root.
+	ASSERT_TRUE (node_a->network.merge_peer (node_b->network.endpoint ()));
+	ASSERT_TIMELY (5s, node_a->network.find_node_id (node_b->get_node_id ()) != nullptr);
+	ASSERT_TIMELY (5s, node_b->network.find_node_id (node_a->get_node_id ()) != nullptr);
+
+	// Force the ordinary account-priority bootstrap path on both nodes. Safe
+	// requests start from each node's own cemented frontier, which differs
+	// between these incompatible ledgers.
+	node_a->bootstrap.prioritize (owner.pub);
+	node_b->bootstrap.prioritize (owner.pub);
+	ASSERT_TIMELY (10s, node_a->stats.count (nano::stat::type::bootstrap_priority, nano::stat::detail::from_confirmed) > 0);
+	ASSERT_TIMELY (10s, node_b->stats.count (nano::stat::type::bootstrap_priority, nano::stat::detail::from_confirmed) > 0);
+	ASSERT_TIMELY (10s, node_a->stats.count (nano::stat::type::bootstrap_frontiers, nano::stat::detail::prioritized) > 0);
+	ASSERT_TIMELY (10s, node_b->stats.count (nano::stat::type::bootstrap_frontiers, nano::stat::detail::prioritized) > 0);
+	ASSERT_TIMELY (10s, node_a->stats.count (nano::stat::type::bootstrap_verify_blocks, nano::stat::detail::nothing_new) > 0);
+	ASSERT_TIMELY (10s, node_b->stats.count (nano::stat::type::bootstrap_verify_blocks, nano::stat::detail::nothing_new) > 0);
+
+	// After bootstrap responses, neither node imports the competing cemented
+	// claim or rolls back its own history.
+	EXPECT_TRUE (node_a->ledger.cemented.block_exists_or_pruned (node_a->ledger.tx_begin_read (), claim_a->hash ()));
+	EXPECT_TRUE (node_b->ledger.cemented.block_exists_or_pruned (node_b->ledger.tx_begin_read (), claim_b->hash ()));
+	EXPECT_FALSE (node_a->ledger.any.block_exists (node_a->ledger.tx_begin_read (), claim_b->hash ()));
+	EXPECT_FALSE (node_b->ledger.any.block_exists (node_b->ledger.tx_begin_read (), claim_a->hash ()));
 }
 
 TEST (node, node_sequence)

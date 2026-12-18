@@ -4,6 +4,11 @@
 #include <nano/store/backend.hpp>
 #include <nano/store/common.hpp>
 #include <nano/store/fwd.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_header.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_peer_replay.hpp>
+#include <nano/store/ledger/fastcoin_outpoint.hpp>
 #include <nano/store/write_queue.hpp>
 
 #include <filesystem>
@@ -43,6 +48,10 @@ public: // Upgrades
 	void upgrade_v24_to_v25 ();
 	void upgrade_v25_to_v26 ();
 	void upgrade_v26_to_v27 ();
+	void upgrade_v27_to_v32 ();
+	void upgrade_v32_to_v33 ();
+	void upgrade_v33_to_v34 ();
+	void upgrade_v34_to_v35 ();
 
 public:
 	nano::store::write_queue write_queue; // TODO: Shouldn't be public
@@ -62,6 +71,12 @@ private:
 	std::unique_ptr<nano::store::ledger::pruned_view> pruned_impl;
 	std::unique_ptr<nano::store::ledger::peer_view> peer_impl;
 	std::unique_ptr<nano::store::ledger::confirmation_height_view> confirmation_height_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_outpoint_view> fastcoin_outpoint_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_bitcoin_evidence_view> fastcoin_bitcoin_evidence_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_bitcoin_evidence_view> fastcoin_pending_bitcoin_evidence_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_bitcoin_candidate_view> fastcoin_bitcoin_candidate_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_bitcoin_peer_replay_view> fastcoin_bitcoin_peer_replay_impl;
+	std::unique_ptr<nano::store::ledger::fastcoin_bitcoin_header_view> fastcoin_bitcoin_header_impl;
 	std::unique_ptr<nano::store::ledger::final_vote_view> final_vote_impl;
 	std::unique_ptr<nano::store::ledger::topology_view> topology_impl;
 	std::unique_ptr<nano::store::ledger::meta_view> meta_impl;
@@ -83,6 +98,12 @@ public:
 	nano::store::ledger::pruned_view & pruned;
 	nano::store::ledger::peer_view & peer;
 	nano::store::ledger::confirmation_height_view & confirmation_height;
+	nano::store::ledger::fastcoin_outpoint_view & fastcoin_outpoint;
+	nano::store::ledger::fastcoin_bitcoin_evidence_view & fastcoin_bitcoin_evidence;
+	nano::store::ledger::fastcoin_bitcoin_evidence_view & fastcoin_pending_bitcoin_evidence;
+	nano::store::ledger::fastcoin_bitcoin_candidate_view & fastcoin_bitcoin_candidate;
+	nano::store::ledger::fastcoin_bitcoin_peer_replay_view & fastcoin_bitcoin_peer_replay;
+	nano::store::ledger::fastcoin_bitcoin_header_view & fastcoin_bitcoin_header;
 	nano::store::ledger::final_vote_view & final_vote;
 	nano::store::ledger::topology_view & topology;
 	nano::store::ledger::meta_view & meta;
@@ -97,8 +118,8 @@ public:
 	} extended;
 
 public:
+	static nano::store::backend_version_t constexpr version_current{ 35 };
 	static nano::store::backend_version_t constexpr version_minimum{ 21 };
-	static nano::store::backend_version_t constexpr version_current{ 27 };
 
 public:
 	static nano::store::column_schema const schema_current;

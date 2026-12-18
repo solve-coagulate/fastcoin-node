@@ -29,6 +29,14 @@ enum class table
 	account_delegator_by_weight,
 	account_receivable_by_amount,
 	receive_block_by_send_block,
+	fastcoin_outpoints,
+	fastcoin_claim_index,
+	fastcoin_bitcoin_evidence,
+	fastcoin_pending_bitcoin_evidence,
+	fastcoin_bitcoin_headers,
+	fastcoin_bitcoin_header_chain,
+	fastcoin_bitcoin_candidates,
+	fastcoin_bitcoin_peer_replays,
 };
 
 std::string_view to_string (table);

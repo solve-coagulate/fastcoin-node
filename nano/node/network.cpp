@@ -524,7 +524,7 @@ bool nano::network::verify_handshake_response (nano::messages::node_id_handshake
 
 	// Prevent mismatched genesis
 	auto genesis = response.genesis ();
-	if (genesis && *genesis != node.network_params.ledger.genesis->hash ())
+	if ((node.network_params.network.is_fastcoin_network () && !genesis) || (genesis && *genesis != node.config.network_identifier ()))
 	{
 		node.stats.inc (nano::stat::type::handshake, nano::stat::detail::invalid_genesis);
 		return false; // Fail
@@ -565,7 +565,7 @@ std::optional<nano::messages::node_id_handshake::response_payload> nano::network
 		{
 			response_payload::v3_payload v3{};
 			v3.salt = nano::random_pool::generate<uint256_union> ();
-			v3.genesis = node.network_params.ledger.genesis->hash ();
+			v3.genesis = node.config.network_identifier ();
 			v3.flags = node.get_capabilities ();
 			response.ext = v3;
 			break;
@@ -574,7 +574,7 @@ std::optional<nano::messages::node_id_handshake::response_payload> nano::network
 		{
 			response_payload::v2_payload v2{};
 			v2.salt = nano::random_pool::generate<uint256_union> ();
-			v2.genesis = node.network_params.ledger.genesis->hash ();
+			v2.genesis = node.config.network_identifier ();
 			response.ext = v2;
 			break;
 		}

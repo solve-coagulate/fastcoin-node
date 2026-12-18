@@ -122,6 +122,8 @@ public:
 	void unopened ();
 	void uptime ();
 	void validate_account_number ();
+	void fastcoin_deposits ();
+	void fastcoin_claimed_outputs ();
 	void version ();
 	void wallet_add ();
 	void wallet_add_watch ();

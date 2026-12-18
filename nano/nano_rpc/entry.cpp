@@ -89,7 +89,7 @@ int main (int argc, char * const * argv)
 		("config", boost::program_options::value<std::vector<nano::config_key_value_pair>>()->multitoken(), "Pass RPC configuration values. This takes precedence over any values in the configuration file. This option can be repeated multiple times.")
 		("daemon", "Start RPC daemon")
 		("data_path", boost::program_options::value<std::string> (), "Use the supplied path as the data directory")
-		("network", boost::program_options::value<std::string> (), "Use the supplied network (live, test, beta or dev)")
+		("network", boost::program_options::value<std::string> (), "Use the supplied network (live, test, beta, dev, fastcoin, fastcoin-test or fastcoin-dev)")
 		("version", "Prints out version");
 	// clang-format on
 
@@ -111,7 +111,7 @@ int main (int argc, char * const * argv)
 		auto parsed = nano::parse_network (network->second.as<std::string> ());
 		if (!parsed)
 		{
-			std::cerr << "Invalid network. Valid values are live, test, beta and dev." << std::endl;
+			std::cerr << "Invalid network. Valid values are live, test, beta, dev, fastcoin, fastcoin-test and fastcoin-dev." << std::endl;
 			std::exit (1);
 		}
 		nano::set_active_network (parsed.value ());

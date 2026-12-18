@@ -814,9 +814,9 @@ TEST (bootstrap_server, serve_topo_index_invalid_count)
 }
 
 /*
- * A blocks random response carries at most max_random_blocks even when the request names more blocks than that and the ledger holds them all.
+ * A blocks random response carries at most max_random_hashes even when the request names more blocks than that and the ledger holds them all.
  * The request is filled to its hash capacity with unknown hashes first and the blocks of one chain after them, so unknown hashes would use up the cap first if they counted towards it.
- * The response must hold exactly the first max_random_blocks chain blocks in request order, leaving the tail of the chain for a retry.
+ * The response must hold exactly the first max_random_hashes chain blocks in request order, leaving the tail of the chain for a retry.
  */
 TEST (bootstrap_server, serve_blocks_random_limit)
 {
@@ -829,7 +829,7 @@ TEST (bootstrap_server, serve_blocks_random_limit)
 	// One chain holding more blocks than a blocks random response may carry
 	auto chains = nano::test::setup_chains (system, node, /* chain count */ 1, /* block count */ 110);
 	auto [account, blocks] = chains.front ();
-	ASSERT_GT (blocks.size (), nano::bootstrap_server::max_random_blocks);
+	ASSERT_GT (blocks.size (), nano::bootstrap_server::max_random_hashes);
 	ASSERT_LT (blocks.size (), nano::bootstrap_server::max_random_hashes);
 
 	// Fill the request to capacity, unknown hashes first so they would use up the limit if they counted towards it
@@ -858,7 +858,7 @@ TEST (bootstrap_server, serve_blocks_random_limit)
 
 	// The response stops at the limit and holds the first known blocks in request order, dropping the tail of the chain
 	auto response_payload = std::get<nano::messages::asc_pull_ack::blocks_payload> (responses.get ().front ().payload);
-	ASSERT_EQ (response_payload.blocks.size (), nano::bootstrap_server::max_random_blocks);
+	ASSERT_EQ (response_payload.blocks.size (), nano::bootstrap_server::max_random_hashes);
 	for (std::size_t n = 0; n < response_payload.blocks.size (); ++n)
 	{
 		ASSERT_EQ (response_payload.blocks[n]->hash (), blocks[n]->hash ());

@@ -11,6 +11,7 @@
 #include <nano/lib/work.hpp>
 #include <nano/node/make_store.hpp>
 #include <nano/secure/common.hpp>
+#include <nano/secure/fastcoin_claim_verifier.hpp>
 #include <nano/secure/ledger.hpp>
 #include <nano/secure/ledger_processor.hpp>
 #include <nano/secure/ledger_rollback.hpp>
@@ -120,13 +121,31 @@ void nano::ledger::initialize ()
 		auto const transaction = store.tx_begin_read ();
 		is_initialized = (store.account.begin (transaction) != store.account.end (transaction));
 	}
-	if (!is_initialized && store.get_mode () != nano::store::open_mode::read_only)
+	if (!is_initialized && store.get_mode () != nano::store::open_mode::read_only && constants.has_ledger_genesis)
 	{
 		// Store was empty meaning we just created it, seed it with genesis state
 		logger.info (nano::log::type::ledger, "Initializing ledger with genesis: {}", constants.genesis->hash ());
 
 		auto transaction = store.tx_begin_write ();
 		seed_genesis (store, transaction, constants, options);
+	}
+	else if (!is_initialized && !constants.has_ledger_genesis)
+	{
+		logger.info (nano::log::type::ledger, "Initializing empty Fastcoin ledger; supply starts at zero");
+		if (store.get_mode () != nano::store::open_mode::read_only)
+		{
+			release_assert (!(options.enable_pruning && options.enable_topo_index), "pruning is incompatible with the topo index, initialize a pruned ledger with --disable_topo_index");
+			auto transaction = store.tx_begin_write ();
+			if (options.enable_pruning)
+			{
+				store.meta.put_flag (transaction, nano::store::meta_key::pruning_enabled, true);
+			}
+			if (options.enable_topo_index)
+			{
+				store.meta.put_flag (transaction, nano::store::meta_key::topo_index_enabled, true);
+			}
+			store.meta.put_version (transaction, nano::store::ledger_store::version_current);
+		}
 	}
 
 	// Load ledger flags
@@ -250,6 +269,9 @@ void nano::ledger::initialize ()
 
 	// Use larger precision types to detect potential overflow issues
 	nano::uint256_t active_balance, pending_balance, burned_balance;
+	auto outpoint_transaction = store.tx_begin_read ();
+	auto const issued = store.fastcoin_outpoint.total_issued (outpoint_transaction).number ();
+	auto const expected_supply = nano::uint256_t{ constants.genesis_amount } + nano::uint256_t{ issued };
 
 	if (generate_cache_flags.consistency_check)
 	{
@@ -309,7 +331,7 @@ void nano::ledger::initialize ()
 		release_assert (pending_balance <= std::numeric_limits<nano::uint128_t>::max ());
 		release_assert (burned_balance <= std::numeric_limits<nano::uint128_t>::max ());
 
-		release_assert (active_balance + pending_balance + burned_balance == constants.genesis_amount, "ledger corruption detected: account and pending balances do not match genesis amount", to_string (active_balance) + " + " + to_string (pending_balance) + " + " + to_string (burned_balance) + " != " + to_string (constants.genesis_amount));
+		release_assert (active_balance + pending_balance + burned_balance == expected_supply, "ledger corruption detected: account and pending balances do not match genesis plus backed issuance", to_string (active_balance) + " + " + to_string (pending_balance) + " + " + to_string (burned_balance) + " != " + to_string (expected_supply));
 		release_assert (active_balance == rep_weights.get_weight_committed (), "ledger corruption detected: active balance does not match committed representative weights", to_string (active_balance) + " != " + to_string (rep_weights.get_weight_committed ()));
 		release_assert (pending_balance + burned_balance == rep_weights.get_weight_unused (), "ledger corruption detected: pending balance does not match unused representative weights", to_string (pending_balance) + " != " + to_string (rep_weights.get_weight_unused ()));
 
@@ -324,7 +346,7 @@ void nano::ledger::initialize ()
 	{
 		logger.debug (nano::log::type::ledger, "Verifying total weights consistency...");
 
-		rep_weights.verify_consistency (static_cast<nano::uint128_t> (burned_balance));
+		rep_weights.verify_consistency (static_cast<nano::uint128_t> (burned_balance), static_cast<nano::uint128_t> (expected_supply));
 
 		logger.debug (nano::log::type::ledger, "Total weights consistency verified");
 	}
@@ -347,7 +369,10 @@ void nano::ledger::initialize ()
 
 void nano::ledger::verify_consistency (secure::transaction const & transaction) const
 {
-	rep_weights.verify_consistency (0); // It's impractical to recompute burned weight, so we skip it here
+	auto const issued = store.fastcoin_outpoint.total_issued (transaction).number ();
+	auto const expected_supply = nano::uint256_t{ constants.genesis_amount } + nano::uint256_t{ issued };
+	release_assert (expected_supply <= std::numeric_limits<nano::uint128_t>::max (), "configured supply exceeds balance capacity");
+	rep_weights.verify_consistency (0, static_cast<nano::uint128_t> (expected_supply)); // It's impractical to recompute burned weight, so we skip it here
 }
 
 bool nano::ledger::block_uncemented (secure::transaction const & transaction, nano::block_hash const & hash) const
@@ -384,8 +409,10 @@ nano::uint128_t nano::ledger::account_receivable (secure::transaction const & tr
 
 // Both stack and result set are bounded to limit maximum memory usage
 // Due to the max_blocks limit, the target block may not be cemented in a single call. Callers should call this function multiple times until the target is cemented.
-std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_transaction & transaction, nano::block_hash const & target_hash, size_t max_blocks)
+std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_transaction & transaction, nano::block_hash const & target_hash, size_t max_blocks, bool * bitcoin_deferred)
 {
+	if (bitcoin_deferred)
+		*bitcoin_deferred = false;
 	std::deque<std::shared_ptr<nano::block>> result;
 
 	auto start_block = any.block_get (transaction, target_hash);
@@ -400,7 +427,7 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 	};
 
 	auto get_dependencies = [&] (std::shared_ptr<nano::block> const & block) {
-		auto dep_hashes = block->dependencies ();
+		auto dep_hashes = dependencies (transaction, *block);
 		std::array<std::shared_ptr<nano::block>, dep_hashes.size ()> deps{};
 		for (size_t i = 0; i < dep_hashes.size (); ++i)
 		{
@@ -426,6 +453,15 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 	auto resolve = [&] (std::shared_ptr<nano::block> const & block) -> bool {
 		// We must only cement blocks that have their dependencies cemented
 		debug_assert (dependencies_cemented (transaction, *block));
+		if (bitcoin_deferred && options.fastcoin_claim_verifier && store.fastcoin_outpoint.has_claim (transaction, block->hash ()))
+		{
+			auto const * state = dynamic_cast<nano::state_block const *> (block.get ());
+			if (!state || options.fastcoin_claim_verifier->verify_state_claim (state->hashables.account, state->hashables.link).status != nano::fastcoin::claim_verification_status::valid)
+			{
+				*bitcoin_deferred = true;
+				return false;
+			}
+		}
 		cement_one (transaction, *block);
 
 		result.push_back (block);
@@ -447,10 +483,11 @@ std::deque<std::shared_ptr<nano::block>> nano::ledger::cement (secure::write_tra
 
 	// Walk the dependency tree depth-first, cementing blocks bottom-up, newly cemented blocks are collected in result
 	auto dfs_result = nano::bounded_dfs (start_block, max_blocks, is_resolved, get_dependencies, resolve);
-	debug_assert (dfs_result.resolved == result.size ());
+	if (!bitcoin_deferred)
+		debug_assert (dfs_result.resolved == result.size ());
 
 	stats.inc (nano::stat::type::ledger, dfs_result.overflow ? nano::stat::detail::cementing_overflow : nano::stat::detail::cementing);
-	stats.inc (nano::stat::type::ledger, nano::stat::detail::cemented, dfs_result.resolved);
+	stats.inc (nano::stat::type::ledger, nano::stat::detail::cemented, result.size ());
 
 	return result;
 }
@@ -716,11 +753,22 @@ nano::root nano::ledger::latest_root (secure::transaction const & transaction_a,
 	}
 }
 
+std::array<nano::block_hash, 2> nano::ledger::dependencies (secure::transaction const & transaction, nano::block const & block) const
+{
+	auto result = block.dependencies ();
+	// Persisted outpoints identify Bitcoin claims; their external txid is not a Nano dependency.
+	if (!constants.has_ledger_genesis && !result[1].is_zero () && block.type () == nano::block_type::state
+	&& store.fastcoin_outpoint.has_claim (transaction, block.hash ()))
+	{
+		result[1].clear ();
+	}
+	return result;
+}
+
 bool nano::ledger::dependencies_cemented (secure::transaction const & transaction, nano::block const & block) const
 {
-	release_assert (block.has_sideband ());
-	auto dependencies = block.dependencies ();
-	return std::all_of (dependencies.begin (), dependencies.end (), [this, &transaction] (nano::block_hash const & hash) {
+	auto const deps = dependencies (transaction, block);
+	return std::all_of (deps.begin (), deps.end (), [this, &transaction] (nano::block_hash const & hash) {
 		return hash.is_zero () || cemented.block_exists_or_pruned (transaction, hash);
 	});
 }

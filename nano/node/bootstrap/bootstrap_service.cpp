@@ -32,9 +32,40 @@ void nano::bootstrap_service::stop ()
 	ctx.stop ();
 }
 
-bool nano::bootstrap_service::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
+void nano::bootstrap_service::process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const & channel)
 {
-	return ctx.process (message, channel);
+	ctx.process (message, channel);
+}
+
+void nano::bootstrap_service::gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const & candidate)
+{
+	ctx.gossip_bitcoin_candidate (candidate);
+}
+
+void nano::bootstrap_service::gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const & evidence)
+{
+	ctx.gossip_bitcoin_evidence (evidence);
+}
+
+void nano::bootstrap_service::gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const & genesis,
+nano::bitcoin::hash_bytes const & txid, std::vector<uint8_t> const & raw_transaction)
+{
+	ctx.gossip_bitcoin_spend_alert (genesis, txid, raw_transaction);
+}
+
+bool nano::bootstrap_service::announce_bitcoin_account (nano::state_block const & announcement)
+{
+	return ctx.announce_bitcoin_account (announcement);
+}
+
+bool nano::bootstrap_service::bitcoin_account_discovery_available () const
+{
+	return ctx.bitcoin_account_discovery_available ();
+}
+
+bool nano::bootstrap_service::has_bitcoin_account_discovery_route (nano::account const & account)
+{
+	return ctx.has_bitcoin_account_discovery_route (account);
 }
 
 void nano::bootstrap_service::reset ()

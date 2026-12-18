@@ -8,6 +8,7 @@
 #include <nano/lib/rpcconfig.hpp>
 #include <nano/lib/tomlconfig.hpp>
 #include <nano/lib/utility.hpp>
+#include <nano/lib/version.hpp>
 #include <nano/lib/walletconfig.hpp>
 #include <nano/lib/work.hpp>
 #include <nano/nano_wallet/appearance.hpp>
@@ -31,10 +32,32 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <QIcon>
+#include <QPainter>
 #include <chrono>
 #include <future>
 
 using namespace std::chrono_literals;
+
+namespace
+{
+QPixmap fastcoin_brand_image (bool splash)
+{
+	QPixmap image (splash ? 420 : 128, splash ? 200 : 128);
+	image.fill (QColor ("#123047"));
+	QPainter painter (&image);
+	painter.setRenderHint (QPainter::TextAntialiasing);
+	painter.setPen (Qt::white);
+	QFont font = painter.font ();
+	font.setBold (true);
+	font.setPixelSize (splash ? 34 : 80);
+	painter.setFont (font);
+	painter.drawText (image.rect ().adjusted (0, 0, 0, splash ? -30 : 0), Qt::AlignCenter,
+	splash ? QString ("Fastcoin Wallet %1").arg (nano::fastcoin_version) : QString ("F"));
+	painter.end ();
+	return image;
+}
+}
 
 namespace nano
 {
@@ -47,7 +70,7 @@ public:
 	{
 		logger.critical (nano::log::type::daemon, "{}", message_a);
 
-		QMessageBox message (QMessageBox::Critical, "Error starting Nano", message_a.c_str ());
+		QMessageBox message (QMessageBox::Critical, "Wallet startup error", message_a.c_str ());
 		message.setModal (true);
 		message.show ();
 		message.exec ();
@@ -55,7 +78,7 @@ public:
 
 	void show_help (std::string const & message_a)
 	{
-		QMessageBox message (QMessageBox::NoIcon, "Help", "see <a href=\"https://docs.nano.org/commands/command-line-interface/#launch-options\">launch options</a> ");
+		QMessageBox message (QMessageBox::NoIcon, "Wallet help", "See the detailed text for launch options.");
 		message.setStyleSheet ("QLabel {min-width: 450px}");
 		message.setDetailedText (message_a.c_str ());
 		message.show ();
@@ -73,15 +96,17 @@ public:
 		boost::system::error_code error_chmod;
 		std::filesystem::create_directories (data_path);
 		nano::set_secure_perm_directory (data_path, error_chmod);
-		QPixmap pixmap (":/logo.png");
+		auto fastcoin = nano::is_fastcoin_network (nano::get_active_network ());
+		auto pixmap = fastcoin ? fastcoin_brand_image (true) : QPixmap (":/logo.png");
 		auto * splash = new splash_screen (pixmap);
 		splash->show ();
 		QApplication::processEvents ();
-		splash->showMessage (QSplashScreen::tr ("Remember to back up your wallet seed"), Qt::AlignBottom | Qt::AlignHCenter, Qt::darkGray);
+		splash->showMessage (QSplashScreen::tr ("Remember to back up your wallet seed"), Qt::AlignBottom | Qt::AlignHCenter, fastcoin ? Qt::white : Qt::darkGray);
 		QApplication::processEvents ();
 
 		nano::network_params network_params{ nano::get_active_network () };
 		nano::daemon_config config{ data_path, network_params };
+		config.node.fastcoin_bitcoin_enabled = network_params.network.current_network == nano::network_type::fastcoin_test_network;
 		nano::wallet_config wallet_config;
 
 		auto error = nano::read_node_config_toml (data_path, config, flags.config_overrides);
@@ -278,10 +303,20 @@ int main (int argc, char * const * argv)
 			auto parsed = nano::parse_network (network->second.as<std::string> ());
 			if (!parsed)
 			{
-				daemon.show_error ("Invalid network. Valid values are live, test, beta and dev.");
+				daemon.show_error ("Invalid network. Fastcoin profiles are fastcoin, fastcoin-test and fastcoin-dev. Nano profiles are live, test, beta and dev.");
 				std::exit (1);
 			}
 			nano::set_active_network (parsed.value ());
+		}
+		else
+		{
+			nano::set_active_network (nano::network_type::fastcoin_test_network);
+		}
+		if (nano::is_fastcoin_network (nano::get_active_network ()))
+		{
+			application.setApplicationDisplayName ("Fastcoin Wallet");
+			application.setApplicationVersion (nano::fastcoin_version);
+			application.setWindowIcon (QIcon (fastcoin_brand_image (false)));
 		}
 
 		auto ec = nano::handle_node_options (vm);

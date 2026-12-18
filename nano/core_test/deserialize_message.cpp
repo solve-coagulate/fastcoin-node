@@ -233,6 +233,8 @@ std::vector<sample> make_samples ()
 	add_asc_pull_ack ("asc_pull_ack frontiers", nano::messages::asc_pull_type::frontiers, nano::messages::asc_pull_ack::frontiers_payload{ .frontiers = { { nano::test::random_account (), nano::test::random_hash () } } });
 	add_asc_pull_ack ("asc_pull_ack topo_index", nano::messages::asc_pull_type::topo_index, nano::messages::asc_pull_ack::topo_index_payload{ .entries = { nano::topo_key{ 1, nano::test::random_hash () }, nano::topo_key{ 2, nano::test::random_hash () } } });
 	add_asc_pull_ack ("asc_pull_ack topo_index empty", nano::messages::asc_pull_type::topo_index, nano::messages::asc_pull_ack::topo_index_payload{});
+	add_asc_pull_ack ("asc_pull_ack bitcoin gossip", nano::messages::asc_pull_type::bitcoin_gossip,
+	nano::messages::asc_pull_ack::blocks_random_evidence_payload{ .evidence_records = { std::vector<uint8_t> (128, 0x08) } });
 
 	// Vote relay messages declare their payload length in the header, an empty representative list asks for votes from any representative
 	add ("vote_relay_req", std::make_unique<nano::messages::vote_relay_req> (network, 7, random_roots_hashes (1)));

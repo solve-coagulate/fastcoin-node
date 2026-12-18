@@ -15,6 +15,7 @@
 #include <nano/store/ledger/extended/account_delegator_by_weight.hpp>
 #include <nano/store/ledger/extended/account_receivable_by_amount.hpp>
 #include <nano/store/ledger/extended/receive_block_by_send_block.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
 #include <nano/store/ledger/final_vote.hpp>
 #include <nano/store/ledger/online_weight.hpp>
 #include <nano/store/ledger/peer.hpp>
@@ -45,7 +46,15 @@ nano::store::column_schema const ledger_store::schema_current{
 	{ nano::store::table::account_block_by_height, "account_block_by_height", nano::store::table_kind::optional },
 	{ nano::store::table::account_delegator_by_weight, "account_delegator_by_weight", nano::store::table_kind::optional },
 	{ nano::store::table::account_receivable_by_amount, "account_receivable_by_amount", nano::store::table_kind::optional },
-	{ nano::store::table::receive_block_by_send_block, "receive_block_by_send_block", nano::store::table_kind::optional }
+	{ nano::store::table::receive_block_by_send_block, "receive_block_by_send_block", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_outpoints, "fastcoin_outpoints", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_claim_index, "fastcoin_claim_index", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_bitcoin_evidence, "fastcoin_bitcoin_evidence", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_pending_bitcoin_evidence, "fastcoin_pending_bitcoin_evidence", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_bitcoin_candidates, "fastcoin_bitcoin_candidates", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_bitcoin_peer_replays, "fastcoin_bitcoin_peer_replays", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_bitcoin_headers, "fastcoin_bitcoin_headers", nano::store::table_kind::optional },
+	{ nano::store::table::fastcoin_bitcoin_header_chain, "fastcoin_bitcoin_header_chain", nano::store::table_kind::optional }
 };
 }
 
@@ -64,6 +73,12 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	pruned_impl{ std::make_unique<nano::store::ledger::pruned_view> (*backend_impl) },
 	peer_impl{ std::make_unique<nano::store::ledger::peer_view> (*backend_impl) },
 	confirmation_height_impl{ std::make_unique<nano::store::ledger::confirmation_height_view> (*backend_impl) },
+	fastcoin_outpoint_impl{ std::make_unique<nano::store::ledger::fastcoin_outpoint_view> (*backend_impl) },
+	fastcoin_bitcoin_evidence_impl{ std::make_unique<nano::store::ledger::fastcoin_bitcoin_evidence_view> (*backend_impl) },
+	fastcoin_pending_bitcoin_evidence_impl{ std::make_unique<nano::store::ledger::fastcoin_bitcoin_evidence_view> (*backend_impl, nano::store::table::fastcoin_pending_bitcoin_evidence) },
+	fastcoin_bitcoin_candidate_impl{ std::make_unique<nano::store::ledger::fastcoin_bitcoin_candidate_view> (*backend_impl) },
+	fastcoin_bitcoin_peer_replay_impl{ std::make_unique<nano::store::ledger::fastcoin_bitcoin_peer_replay_view> (*backend_impl) },
+	fastcoin_bitcoin_header_impl{ std::make_unique<nano::store::ledger::fastcoin_bitcoin_header_view> (*backend_impl) },
 	final_vote_impl{ std::make_unique<nano::store::ledger::final_vote_view> (*backend_impl) },
 	topology_impl{ std::make_unique<nano::store::ledger::topology_view> (*backend_impl) },
 	meta_impl{ std::make_unique<nano::store::ledger::meta_view> (*backend_impl) },
@@ -81,6 +96,12 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	pruned{ *pruned_impl },
 	peer{ *peer_impl },
 	confirmation_height{ *confirmation_height_impl },
+	fastcoin_outpoint{ *fastcoin_outpoint_impl },
+	fastcoin_bitcoin_evidence{ *fastcoin_bitcoin_evidence_impl },
+	fastcoin_pending_bitcoin_evidence{ *fastcoin_pending_bitcoin_evidence_impl },
+	fastcoin_bitcoin_candidate{ *fastcoin_bitcoin_candidate_impl },
+	fastcoin_bitcoin_peer_replay{ *fastcoin_bitcoin_peer_replay_impl },
+	fastcoin_bitcoin_header{ *fastcoin_bitcoin_header_impl },
 	final_vote{ *final_vote_impl },
 	topology{ *topology_impl },
 	meta{ *meta_impl },
@@ -174,6 +195,17 @@ ledger_store::ledger_store (std::unique_ptr<nano::store::backend> backend_a, nan
 	}
 
 	backend.open (schema_current, mode);
+	if (mode == nano::store::open_mode::read_write)
+	{
+		backend.create_table (nano::store::table::fastcoin_outpoints);
+		backend.create_table (nano::store::table::fastcoin_claim_index);
+		backend.create_table (nano::store::table::fastcoin_bitcoin_evidence);
+		backend.create_table (nano::store::table::fastcoin_pending_bitcoin_evidence);
+		backend.create_table (nano::store::table::fastcoin_bitcoin_candidates);
+		backend.create_table (nano::store::table::fastcoin_bitcoin_peer_replays);
+		backend.create_table (nano::store::table::fastcoin_bitcoin_headers);
+		backend.create_table (nano::store::table::fastcoin_bitcoin_header_chain);
+	}
 
 	release_assert (backend.get_meta ().version == version_current, "ledger database version after initialization is not current");
 }
@@ -227,6 +259,16 @@ void ledger_store::perform_upgrades (nano::store::backend_meta db_meta)
 			upgrade_v26_to_v27 ();
 			[[fallthrough]];
 		case 27:
+			upgrade_v27_to_v32 ();
+			[[fallthrough]];
+		case 32:
+			upgrade_v32_to_v33 ();
+			[[fallthrough]];
+		case 33:
+			upgrade_v33_to_v34 ();
+			[[fallthrough]];
+		case 34:
+			upgrade_v34_to_v35 ();
 			break;
 		default:
 			release_assert (false, "invalid ledger database version for upgrade", std::to_string (db_meta.version));

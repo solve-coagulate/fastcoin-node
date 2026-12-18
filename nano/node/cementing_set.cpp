@@ -1,5 +1,4 @@
 #include <nano/lib/blocks.hpp>
-#include <nano/lib/config.hpp>
 #include <nano/lib/logging.hpp>
 #include <nano/lib/stats.hpp>
 #include <nano/lib/thread_roles.hpp>
@@ -75,6 +74,30 @@ bool nano::cementing_set::add (nano::block_hash const & hash, std::shared_ptr<na
 	return added;
 }
 
+std::size_t nano::cementing_set::retry_bitcoin_deferred ()
+{
+	std::size_t added{};
+	{
+		std::lock_guard lock{ mutex };
+		auto & index = deferred.get<tag_timestamp> ();
+		for (auto it = index.begin (); it != index.end ();)
+		{
+			if (!it->wait_bitcoin_evidence || set.get<tag_hash> ().contains (it->hash))
+			{
+				++it;
+				continue;
+			}
+			auto entry = *it;
+			it = index.erase (it);
+			entry.wait_bitcoin_evidence = false;
+			added += set.push_back (std::move (entry)).second;
+		}
+	}
+	if (added)
+		condition.notify_all ();
+	return added;
+}
+
 void nano::cementing_set::start ()
 {
 	debug_assert (!thread.joinable ());
@@ -132,7 +155,6 @@ void nano::cementing_set::run ()
 	{
 		stats.inc (nano::stat::type::cementing_set, nano::stat::detail::loop);
 
-		// Evict deferred entries past the age cutoff or over the size limit
 		cleanup (lock);
 		debug_assert (lock.owns_lock ());
 
@@ -152,8 +174,7 @@ void nano::cementing_set::run ()
 		}
 		else
 		{
-			// Wake up periodically so deferred entries expire while idle
-			condition.wait_for (lock, nano::is_dev_run () ? 1s : 5s, [&] () { return !set.empty () || stopped; });
+			condition.wait (lock, [&] () { return !set.empty () || stopped; });
 		}
 	}
 }
@@ -235,6 +256,7 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 
 			size_t cemented_count = 0;
 			bool success = false;
+			bool bitcoin_deferred = false;
 			do
 			{
 				transaction.refresh_if_needed ();
@@ -257,7 +279,7 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 					break;
 				}
 
-				auto added = ledger.cement (transaction, hash, config.max_blocks);
+				auto added = ledger.cement (transaction, hash, config.max_blocks, &bitcoin_deferred);
 				if (!added.empty ())
 				{
 					// Confirming this block may implicitly confirm more
@@ -275,6 +297,8 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 				}
 
 				success = ledger.cemented.block_exists (transaction, hash);
+				if (bitcoin_deferred)
+					break;
 			} while (!success);
 
 			if (success)
@@ -290,7 +314,9 @@ void nano::cementing_set::run_batch (std::unique_lock<std::mutex> & lock)
 				// Requeue failed blocks for processing later
 				// Add them to the deferred set while still holding the exclusive database write transaction to avoid block processor races
 				lock.lock ();
-				deferred.insert (entry);
+				auto deferred_entry = entry;
+				deferred_entry.wait_bitcoin_evidence = bitcoin_deferred;
+				deferred.insert (deferred_entry);
 				lock.unlock ();
 			}
 		}
@@ -319,19 +345,18 @@ void nano::cementing_set::cleanup (std::unique_lock<std::mutex> & lock)
 		return entry.timestamp < cutoff;
 	};
 
-	// Iterate from the oldest timestamp, a retried entry keeps the time it was first added
-	auto & by_timestamp = deferred.get<tag_timestamp> ();
-	for (auto it = by_timestamp.begin (), end = by_timestamp.end (); it != end;)
+	// Iterate in sequenced (insertion) order
+	for (auto it = deferred.begin (), end = deferred.end (); it != end;)
 	{
 		if (should_evict (*it) || deferred.size () > config.max_deferred)
 		{
 			stats.inc (nano::stat::type::cementing_set, nano::stat::detail::evicted);
 			evicted.push_back (*it);
-			it = by_timestamp.erase (it);
+			it = deferred.erase (it);
 		}
 		else
 		{
-			break; // Entries are ordered by timestamp, so the rest are fresher and we can stop here
+			break; // Entries are sequenced, so we can stop here and avoid unnecessary iteration
 		}
 	}
 

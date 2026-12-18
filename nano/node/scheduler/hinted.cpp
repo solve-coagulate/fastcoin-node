@@ -102,7 +102,7 @@ void nano::scheduler::hinted::activate (secure::read_transaction & transaction, 
 				if (!node.ledger.dependencies_cemented (transaction, *block))
 				{
 					stats.inc (nano::stat::type::hinting, nano::stat::detail::dependency_unconfirmed);
-					auto dependencies = block->dependencies ();
+					auto dependencies = node.ledger.dependencies (transaction, *block);
 					for (const auto & dependency_hash : dependencies)
 					{
 						if (!dependency_hash.is_zero () && visited.insert (dependency_hash).second) // Avoid visiting the same block twice

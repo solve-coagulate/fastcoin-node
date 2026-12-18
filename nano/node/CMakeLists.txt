@@ -93,6 +93,10 @@ add_library(
   election_pacing.cpp
   election_status.hpp
   election_status.cpp
+  fastcoin_bitcoin_service.hpp
+  fastcoin_bitcoin_service.cpp
+  fastcoin_bitcoin_validation.hpp
+  fastcoin_bitcoin_validation.cpp
   endpoint.cpp
   endpoint.hpp
   endpoint_templ.hpp

@@ -623,8 +623,9 @@ TEST (vote_generator_broadcaster, timer_trigger)
 	nano::vote_generator_broadcaster broadcaster{ /* max size */ 128, /* batch threshold */ 100, /* delay */ 250ms, nano::thread_role::name::voting_normal_broadcast };
 	broadcaster.check_capacity = [] () { return true; };
 	broadcaster.broadcast_batch = [&] (auto batch) {
-		broadcast_count += batch.size ();
 		broadcast_batch = batch.size ();
+		// Publish the completion counter last so observing it also observes the batch size.
+		broadcast_count += batch.size ();
 	};
 
 	START (broadcaster);

@@ -15,6 +15,9 @@
 #include <nano/node/bootstrap/queries.hpp>
 #include <nano/node/bootstrap/throttle.hpp>
 #include <nano/node/fwd.hpp>
+#include <nano/secure/fastcoin_bitcoin_types.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/member.hpp>
@@ -25,6 +28,7 @@
 #include <deque>
 #include <memory>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -69,8 +73,14 @@ public:
 
 	void reset ();
 
-	// Process bootstrap messages coming from the network, false if one answers no request in flight or carries a wrong or invalid payload
-	bool process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	// Process bootstrap messages coming from the network
+	void process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	void gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
+	void gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
+	void gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
+	bool announce_bitcoin_account (nano::state_block const &);
+	bool bitcoin_account_discovery_available () const;
+	bool has_bitcoin_account_discovery_route (nano::account const &);
 
 	// Waits for a condition to be satisfied with incremental backoff
 	void wait (std::function<bool ()> const & predicate) const;
@@ -139,6 +149,8 @@ public:
 
 private:
 	bool process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::account_info_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::frontiers_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::topo_index_payload const & response, async_tag const & tag);
@@ -157,18 +169,26 @@ private:
 	// Calculates a lookback size based on the size of the ledger
 	std::size_t compute_throttle_size () const;
 
-	// Prioritizes the genesis account, the one account every ledger holds and can start pulling from
-	void seed_accounts ();
-
 public: // Dependencies
 	nano::bootstrap_config const & config;
 	nano::network_constants const & network_constants;
+	nano::node & node;
 	nano::ledger & ledger;
+	nano::unchecked_map & unchecked;
 	nano::ledger_notifications & ledger_notifications;
 	nano::block_processor & block_processor;
 	nano::network & network;
 	nano::stats & stats;
 	nano::logger & logger;
+	nano::bitcoin::hash_bytes bitcoin_genesis;
+	std::string bitcoin_network;
+	uint32_t bitcoin_required_confirmations{};
+	bool fastcoin_bitcoin_enabled;
+	bool fastcoin_bitcoin_headers_enabled;
+	bool fastcoin_bitcoin_evidence_enabled;
+	bool fastcoin_bitcoin_gossip_enabled;
+	bool fastcoin_bitcoin_account_discovery_enabled;
+	bool fastcoin_bitcoin_account_inventory_enabled;
 
 public: // Strategies
 	std::unique_ptr<nano::bootstrap::priority_strategy> priority_strat_impl;

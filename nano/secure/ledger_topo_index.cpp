@@ -45,13 +45,13 @@ void nano::ledger::populate_topo_index ()
 		auto is_resolved = [&] (std::shared_ptr<nano::block> const & blk) -> bool {
 			if (!blk)
 			{
-				return true; // Empty slot (block.dependencies() returned a zero hash)
+				return true; // Empty dependency slot
 			}
 			return blk->sideband ().topo_height != 0;
 		};
 
 		auto get_dependencies = [&] (std::shared_ptr<nano::block> const & blk) -> std::array<std::shared_ptr<nano::block>, 2> {
-			auto const dep_hashes = blk->dependencies ();
+			auto const dep_hashes = dependencies (txn, *blk);
 			std::array<std::shared_ptr<nano::block>, 2> deps{};
 			for (size_t i = 0; i < dep_hashes.size (); ++i)
 			{
@@ -178,7 +178,7 @@ void nano::ledger::populate_topo_index ()
 			auto const topo = blk->sideband ().topo_height;
 			release_assert (topo != 0, "block missing topo_height after compute phase", hash.to_string ());
 
-			for (auto const & dep_hash : blk->dependencies ())
+			for (auto const & dep_hash : dependencies (txn, *blk))
 			{
 				if (dep_hash.is_zero ())
 				{

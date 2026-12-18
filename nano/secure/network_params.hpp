@@ -28,6 +28,10 @@ public:
 	std::shared_ptr<nano::block> genesis;
 	nano::uint128_t genesis_amount;
 	nano::account burn_account;
+	// Fastcoin starts from an empty ledger. Its `genesis` value is only an
+	// unsigned, zero-balance compatibility placeholder; it is never inserted into
+	// the Fastcoin ledger.
+	bool has_ledger_genesis;
 	nano::epochs epochs;
 };
 
@@ -56,7 +60,7 @@ public:
 
 	// Time between collecting online representative samples
 	std::chrono::seconds weight_interval;
-	// The maximum time to keep online weight samples: 2 weeks on live or 1 day on beta
+	// The maximum time to keep online weight samples: 2 weeks on live/test/Fastcoin-dev, 1 day otherwise
 	std::chrono::seconds weight_cutoff;
 };
 

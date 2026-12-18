@@ -83,7 +83,9 @@ uint64_t nano::work_thresholds::threshold_entry (nano::work_version const versio
 	}
 	else
 	{
-		result = epoch_1;
+		result = subtype_thresholds
+		? ((type_a == nano::block_type::receive || type_a == nano::block_type::open) ? epoch_2_receive : epoch_2)
+		: epoch_1;
 	}
 	return result;
 }
@@ -110,6 +112,10 @@ uint64_t nano::work_thresholds::threshold (nano::block_details const & details_a
 {
 	static_assert (nano::epoch::max == nano::epoch::epoch_2, "work_v1::threshold is ill-defined");
 
+	if (subtype_thresholds)
+	{
+		return (details_a.is_receive || details_a.is_epoch) ? epoch_2_receive : epoch_2;
+	}
 	uint64_t result{ std::numeric_limits<uint64_t>::max () };
 	switch (details_a.epoch)
 	{

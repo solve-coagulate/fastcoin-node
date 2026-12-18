@@ -247,6 +247,7 @@ enum class detail
 	old,
 	gap_previous,
 	gap_source,
+	gap_bitcoin,
 	rollback,
 	rollback_failed,
 	progress,
@@ -741,6 +742,8 @@ enum class detail
 	account_info_by_hash,
 	blocks_random,
 	topo_index,
+	bitcoin_evidence,
+	bitcoin_headers,
 
 	// bootstrap strategy
 	database,

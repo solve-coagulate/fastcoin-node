@@ -40,12 +40,15 @@
 
 #include <boost/format.hpp>
 
+#include <charconv>
+
 #include <cryptopp/words.h>
 
 namespace
 {
 char const * preconfigured_peers_key = "preconfigured_peers";
 char const * pow_sleep_interval_key = "pow_sleep_interval";
+constexpr char fastcoin_test_network_identifier[] = "0000000000000000000000000000000000000000000000000000000000000001";
 std::string const default_live_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering.nano.org");
 std::string const default_beta_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering-beta.nano.org");
 std::string const default_test_peer_network = nano::env::get ("NANO_DEFAULT_PEER").value_or ("peering-test.nano.org");
@@ -130,6 +133,34 @@ nano::node_config::node_config (nano::network_params const & network_params) :
 			preconfigured_peers.push_back (default_test_peer_network);
 			preconfigured_representatives.push_back (network_params.ledger.genesis->account ());
 			break;
+		case nano::network_type::fastcoin_main_network:
+			fastcoin_bitcoin_enabled = true;
+			fastcoin_bitcoin_network = "mainnet";
+			fastcoin_bitcoin_network_id = std::string (64, '0');
+			[[fallthrough]];
+		case nano::network_type::fastcoin_test_network:
+			if (network_params.network.network () == nano::network_type::fastcoin_test_network)
+			{
+				fastcoin_bitcoin_enabled = true;
+				fastcoin_bitcoin_network = "testnet4";
+				fastcoin_bitcoin_network_id = fastcoin_test_network_identifier;
+				fastcoin_bitcoin_required_confirmations = 6;
+			}
+			[[fallthrough]];
+		case nano::network_type::fastcoin_dev_network:
+			enable_voting = true;
+			if (network_params.network.network () != nano::network_type::fastcoin_dev_network)
+			{
+				ipc_config->transport_domain.path = network_params.network.network () == nano::network_type::fastcoin_main_network ? "/tmp/fastcoin" : "/tmp/fastcoin-test";
+			}
+			// A 10-raw floor gives Nano's 67% quorum calculation a 6-raw minimum delta.
+			online_weight_minimum = 10;
+			// Do not hide newly issued fractional stake from local vote generation or
+			// representative discovery while the isolated network is bootstrapping.
+			vote_minimum = 10;
+			representative_vote_weight_minimum = 1;
+			rep_crawler_weight_minimum = 1;
+			break;
 		default:
 			debug_assert (false);
 			break;
@@ -148,6 +179,21 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	}
 
 	toml.put ("bootstrap_fraction_numerator", bootstrap_fraction_numerator, "Change bootstrap threshold (online stake / 256 * bootstrap_fraction_numerator).\ntype:uint32");
+	toml.put ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled, "Enable Bitcoin claims and local SPV integration. SPV providers are optional.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_p2p_enabled", fastcoin_bitcoin_p2p_enabled, "Master switch for Bitcoin peer-to-peer features. Disabling this does not affect local SPV discovery or claims.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_headers_enabled", fastcoin_bitcoin_headers_enabled, "Enable Bitcoin header synchronization over Fastcoin P2P. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled, "Enable Bitcoin proof exchange in random block responses. Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled, "Enable unsolicited Bitcoin candidate, proof, and spend-alert gossip (0x08). Requires fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled, "Enable signed wallet account discovery over Bitcoin P2P. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_account_inventory_enabled", fastcoin_bitcoin_account_inventory_enabled, "Enable peer-to-peer synchronization of retained Bitcoin transactions for known accounts. Requires fastcoin_bitcoin_enabled and fastcoin_bitcoin_p2p_enabled.\ntype:bool");
+	toml.put ("fastcoin_bitcoin_network", fastcoin_bitcoin_network, "Bitcoin chain parameters used for Fastcoin deposits: mainnet, testnet4 or regtest, as permitted by the selected Fastcoin profile.\ntype:string");
+	toml.put ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id, "32-byte Fastcoin identity used for peer separation and immutable ledger binding.\ntype:string,hex");
+	auto fastcoin_bitcoin_spv_servers_l = toml.create_array ("fastcoin_bitcoin_spv_servers", "Optional Electrum SPV provider endpoints as host:port entries. Provider data is independently verified.");
+	for (auto const & server : fastcoin_bitcoin_spv_servers)
+		fastcoin_bitcoin_spv_servers_l->push_back (server);
+	toml.put ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms, "Per-request timeout for optional Electrum SPV providers.\ntype:uint32,[1..120000]");
+	toml.put ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds, "Delay between optional Bitcoin SPV provider refreshes.\ntype:uint32,[1..3600]");
+	toml.put ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations, "Per-node Bitcoin confirmation threshold before a claim can be voted for. Operators coordinate the value used by their network; 1008 is the default.\ntype:uint32,[1..1000000]");
 	toml.put ("receive_minimum", receive_minimum.to_string_dec (), "Minimum receive amount. Only affects node wallets. A large amount is recommended to avoid automatic work generation for tiny transactions.\ntype:string,amount,raw");
 	toml.put ("online_weight_minimum", online_weight_minimum.to_string_dec (), "When calculating online weight, the node is forced to assume at least this much voting weight is online, thus setting a floor for voting weight to confirm transactions at online_weight_minimum * \"quorum delta\".\ntype:string,amount,raw");
 	toml.put ("representative_vote_weight_minimum", representative_vote_weight_minimum.to_string_dec (), "Minimum vote weight that a representative must have for its vote to be counted.\nAll representatives above this weight will be kept in memory!\ntype:string,amount,raw");
@@ -353,6 +399,66 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 {
 	try
 	{
+		toml.get ("fastcoin_bitcoin_enabled", fastcoin_bitcoin_enabled);
+		toml.get ("fastcoin_bitcoin_p2p_enabled", fastcoin_bitcoin_p2p_enabled);
+		toml.get ("fastcoin_bitcoin_headers_enabled", fastcoin_bitcoin_headers_enabled);
+		toml.get ("fastcoin_bitcoin_evidence_enabled", fastcoin_bitcoin_evidence_enabled);
+		toml.get ("fastcoin_bitcoin_gossip_enabled", fastcoin_bitcoin_gossip_enabled);
+		toml.get ("fastcoin_bitcoin_account_discovery_enabled", fastcoin_bitcoin_account_discovery_enabled);
+		toml.get ("fastcoin_bitcoin_account_inventory_enabled", fastcoin_bitcoin_account_inventory_enabled);
+		toml.get ("fastcoin_bitcoin_network", fastcoin_bitcoin_network);
+		toml.get ("fastcoin_bitcoin_network_id", fastcoin_bitcoin_network_id);
+		if (toml.has_key ("fastcoin_bitcoin_spv_servers"))
+		{
+			fastcoin_bitcoin_spv_servers.clear ();
+			toml.array_entries_required<std::string> ("fastcoin_bitcoin_spv_servers", [this] (std::string const & server) {
+				this->fastcoin_bitcoin_spv_servers.push_back (server);
+			});
+		}
+		toml.get ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms);
+		toml.get ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds);
+		toml.get ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations);
+		if (auto const error = fastcoin_profile_error (); !error.empty ())
+		{
+			toml.get_error ().set (error);
+		}
+		if (fastcoin_bitcoin_enabled)
+		{
+			if (fastcoin_bitcoin_required_confirmations == 0 || fastcoin_bitcoin_required_confirmations > 1'000'000)
+			{
+				toml.get_error ().set ("fastcoin_bitcoin_required_confirmations must be in [1..1000000]");
+			}
+			if (!network_params.network.is_fastcoin_network ())
+			{
+				toml.get_error ().set ("fastcoin_bitcoin_enabled is only supported on Fastcoin networks");
+			}
+			if (fastcoin_bitcoin_spv_timeout_ms == 0 || fastcoin_bitcoin_spv_timeout_ms > 120'000)
+			{
+				toml.get_error ().set ("fastcoin_bitcoin_spv_timeout_ms must be in [1..120000]");
+			}
+			for (auto const & server : fastcoin_bitcoin_spv_servers)
+			{
+				auto const separator = server.rfind (':');
+				bool valid_port = separator != std::string::npos && separator + 1 < server.size ();
+				if (valid_port)
+				{
+					auto const port_text = server.substr (separator + 1);
+					unsigned port{};
+					auto const [end, error] = std::from_chars (port_text.data (), port_text.data () + port_text.size (), port);
+					valid_port = error == std::errc{} && end == port_text.data () + port_text.size () && port > 0 && port <= 65535;
+				}
+				if (!valid_port || separator == 0 || server.find_first_of (" /\\") != std::string::npos)
+				{
+					toml.get_error ().set ("fastcoin_bitcoin_spv_servers entries must use host:port syntax");
+					break;
+				}
+			}
+			if (fastcoin_bitcoin_sync_interval_seconds == 0 || fastcoin_bitcoin_sync_interval_seconds > 3600)
+			{
+				toml.get_error ().set ("fastcoin_bitcoin_sync_interval_seconds must be in [1..3600]");
+			}
+		}
+
 		if (toml.has_key ("httpcallback"))
 		{
 			auto callback_l (toml.get_required_child ("httpcallback"));
@@ -576,7 +682,7 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 			});
 		}
 
-		if (preconfigured_representatives.empty ())
+		if (preconfigured_representatives.empty () && !network_params.network.is_fastcoin_network ())
 		{
 			toml.get_error ().set ("At least one representative account must be set");
 		}
@@ -777,9 +883,54 @@ void nano::node_config::deserialize_address (std::string const & entry_a, std::v
 
 nano::account nano::node_config::random_representative () const
 {
-	debug_assert (!preconfigured_representatives.empty ());
+	// Fastcoin deliberately has no trusted starter representative. Wallets
+	// created before a user chooses one begin with a null representative.
+	if (preconfigured_representatives.empty ())
+	{
+		return {};
+	}
 	std::size_t index (nano::random_pool::generate_word32 (0, static_cast<CryptoPP::word32> (preconfigured_representatives.size () - 1)));
 	auto result (preconfigured_representatives[index]);
+	return result;
+}
+
+std::string nano::node_config::fastcoin_profile_error () const
+{
+	if (!network_params.network.is_fastcoin_network ())
+		return {};
+	nano::uint256_union id;
+	if (fastcoin_bitcoin_network_id.size () != 64 || id.decode_hex (fastcoin_bitcoin_network_id))
+		return "fastcoin_bitcoin_network_id must be exactly 32 bytes of hexadecimal";
+	auto const profile = network_params.network.network ();
+	if (profile == nano::network_type::fastcoin_main_network)
+	{
+		if (!id.is_zero () || fastcoin_bitcoin_network != "mainnet")
+			return "Fastcoin mainnet requires the zero network ID and Bitcoin mainnet";
+	}
+	else
+	{
+		if (id.is_zero ())
+			return "Fastcoin test/development networks require a nonzero network ID";
+		if (profile == nano::network_type::fastcoin_test_network)
+		{
+			if (fastcoin_bitcoin_network != "testnet4")
+				return "Fastcoin testnet requires Bitcoin testnet4";
+		}
+		else if (fastcoin_bitcoin_network != "regtest" && fastcoin_bitcoin_network != "testnet4")
+			return "Fastcoin-dev requires Bitcoin regtest or testnet4";
+	}
+	return {};
+}
+
+nano::block_hash nano::node_config::network_identifier () const
+{
+	if (!network_params.network.is_fastcoin_network ())
+	{
+		return network_params.ledger.genesis->hash ();
+	}
+
+	nano::block_hash result;
+	release_assert (!result.decode_hex (fastcoin_bitcoin_network_id), "invalid Fastcoin network identifier");
 	return result;
 }
 

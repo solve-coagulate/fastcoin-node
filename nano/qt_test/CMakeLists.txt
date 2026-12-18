@@ -1,4 +1,4 @@
-add_executable(qt_test entry.cpp qt.cpp)
+add_executable(qt_test entry.cpp fastcoin.cpp qt.cpp)
 
 target_link_libraries(
   qt_test

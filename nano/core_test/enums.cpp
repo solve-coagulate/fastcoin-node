@@ -292,8 +292,9 @@ TEST (enum_flags, to_string_list_unknown)
 {
 	// Bits not covered by known enum values are reported as unknown(0x..)
 	nano::node_capabilities_flags flags{ nano::node_capabilities::topo_index };
-	flags.underlying () |= (1ULL << 8); // simulate an unknown capability advertised by a newer peer
-	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "topo_index", "unknown(0x100)" }));
+	flags.underlying () |= (1ULL << 8); // account inventory is a named capability above the old enum range
+	flags.underlying () |= (1ULL << 9); // simulate an unknown capability advertised by a newer peer
+	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "topo_index", "bitcoin_account_inventory", "unknown(0x200)" }));
 }
 
 TEST (enum_flags, to_string_unknown_narrow_underlying)

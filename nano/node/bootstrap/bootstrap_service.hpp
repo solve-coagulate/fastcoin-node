@@ -2,6 +2,8 @@
 
 #include <nano/messages/fwd.hpp>
 #include <nano/node/fwd.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_candidate.hpp>
+#include <nano/store/ledger/fastcoin_bitcoin_evidence.hpp>
 
 #include <boost/property_tree/ptree_fwd.hpp>
 
@@ -19,9 +21,15 @@ public:
 	void stop ();
 
 	/**
-	 * Process bootstrap messages coming from the network, false if one answers no request in flight or carries a wrong or invalid payload
+	 * Process bootstrap messages coming from the network
 	 */
-	bool process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	void process (nano::messages::asc_pull_ack const & message, std::shared_ptr<nano::transport::channel> const &);
+	void gossip_bitcoin_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
+	void gossip_bitcoin_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
+	void gossip_bitcoin_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
+	bool announce_bitcoin_account (nano::state_block const &);
+	bool bitcoin_account_discovery_available () const;
+	bool has_bitcoin_account_discovery_route (nano::account const &);
 
 	/**
 	 * Clears priority and blocking accounts state
