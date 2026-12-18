@@ -31,6 +31,26 @@
 #include <stdexcept>
 #include <string>
 
+TEST (fastcoin_network, protocol_versions)
+{
+	for (auto network : { nano::network_type::fastcoin_dev_network, nano::network_type::fastcoin_main_network, nano::network_type::fastcoin_test_network })
+	{
+		nano::network_params params{ network };
+		EXPECT_EQ (params.network.protocol_version, 0x17);
+		EXPECT_EQ (params.network.protocol_version_min, 0x17);
+		EXPECT_EQ (params.network.bootstrap_protocol_version_min, 0x17);
+		EXPECT_EQ (params.network.topo_bootstrap_protocol_version_min, 0x17);
+	}
+	for (auto network : { nano::network_type::nano_dev_network, nano::network_type::nano_live_network, nano::network_type::nano_beta_network, nano::network_type::nano_test_network })
+	{
+		nano::network_params params{ network };
+		EXPECT_EQ (params.network.protocol_version, 0x16);
+		EXPECT_EQ (params.network.protocol_version_min, 0x14);
+		EXPECT_EQ (params.network.bootstrap_protocol_version_min, 0x14);
+		EXPECT_EQ (params.network.topo_bootstrap_protocol_version_min, 0x16);
+	}
+}
+
 TEST (fastcoin_network, name_and_runtime_selection)
 {
 	auto parsed = nano::parse_network ("FASTCOIN-DEV");

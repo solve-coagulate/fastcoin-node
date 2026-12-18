@@ -75,7 +75,11 @@ public:
 		silent_connection_tolerance_time (std::chrono::seconds (120)),
 		bootstrap_interval (std::chrono::seconds (15 * 60)),
 		ipv6_subnetwork_prefix_for_limiting (64), // Equivalent to network prefix /64.
-		peer_dump_interval (std::chrono::seconds (5 * 60))
+		peer_dump_interval (std::chrono::seconds (5 * 60)),
+		protocol_version (nano::is_fastcoin_network (network_a) ? 0x17 : 0x16),
+		protocol_version_min (nano::is_fastcoin_network (network_a) ? 0x17 : 0x14),
+		bootstrap_protocol_version_min (nano::is_fastcoin_network (network_a) ? 0x17 : 0x14),
+		topo_bootstrap_protocol_version_min (nano::is_fastcoin_network (network_a) ? 0x17 : 0x16)
 	{
 		if (is_live_network ())
 		{
@@ -254,14 +258,14 @@ public:
 	}
 
 	/** Current protocol version */
-	uint8_t const protocol_version = 0x16;
+	uint8_t const protocol_version;
 	/** Minimum accepted protocol version */
-	uint8_t const protocol_version_min = 0x14;
+	uint8_t const protocol_version_min;
 
 	/** Minimum accepted protocol version used when bootstrapping */
-	uint8_t const bootstrap_protocol_version_min = 0x14;
+	uint8_t const bootstrap_protocol_version_min;
 
 	/** Minimum protocol version that understands the topology bootstrap message types (topo_index, blocks_random) */
-	uint8_t const topo_bootstrap_protocol_version_min = 0x16;
+	uint8_t const topo_bootstrap_protocol_version_min;
 };
 }
