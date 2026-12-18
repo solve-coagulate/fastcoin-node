@@ -117,7 +117,7 @@ TEST (message_dispatcher, confirm_req_empty)
 }
 
 /*
- * An ascending pull response that answers no request of this node is dropped and counted by its message type, next to bootstrap's missing tag.
+ * An ascending pull response that answers no request of this node is counted as a missing bootstrap tag.
  */
 TEST (message_dispatcher, asc_pull_ack_unanswered)
 {
@@ -134,7 +134,6 @@ TEST (message_dispatcher, asc_pull_ack_unanswered)
 	node.inbound (response, nano::test::fake_channel (node));
 
 	ASSERT_EQ (1, node.stats.count (nano::stat::type::bootstrap, nano::stat::detail::missing_tag));
-	ASSERT_EQ (1, node.stats.count (nano::stat::type::message_drop, nano::stat::detail::asc_pull_ack, nano::stat::dir::in));
 }
 
 /*

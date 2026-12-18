@@ -108,10 +108,7 @@ nano::ledger_notifications & ledger_notifications_a, nano::block_processor & blo
 		condition.notify_all ();
 	});
 
-	if (node_config_a.network_params.ledger.has_ledger_genesis)
-	{
-		accounts.priority_set (node_config_a.network_params.ledger.genesis->account_field ().value ());
-	}
+	seed_accounts ();
 }
 
 bootstrap_context::~bootstrap_context ()
@@ -195,6 +192,7 @@ void bootstrap_context::reset ()
 	peers.reset ();
 	throttle.reset ();
 	topo_strat.reset ();
+	seed_accounts ();
 }
 
 bool bootstrap_context::send (std::shared_ptr<nano::transport::channel> const & channel, query_descriptor query, strategy source)
@@ -1071,4 +1069,12 @@ query_type async_tag::type () const
 {
 	return to_query_type (query);
 }
+}
+
+void nano::bootstrap::bootstrap_context::seed_accounts ()
+{
+	if (ledger.constants.has_ledger_genesis)
+	{
+		accounts.priority_set (ledger.constants.genesis->account_field ().value ());
+	}
 }

@@ -109,17 +109,21 @@ bool nano::bootstrap_server::verify (const nano::messages::asc_pull_req & messag
 
 	struct verify_visitor
 	{
+		static bool valid (nano::messages::asc_pull_req::hash_type type)
+		{
+			return type == nano::messages::asc_pull_req::hash_type::account || type == nano::messages::asc_pull_req::hash_type::block;
+		}
 		bool operator() (nano::messages::empty_payload const &) const
 		{
 			return false;
 		}
 		bool operator() (nano::messages::asc_pull_req::blocks_payload const & pld) const
 		{
-			return pld.count > 0 && pld.count <= max_blocks;
+			return pld.count > 0 && pld.count <= max_blocks && valid (pld.start_type);
 		}
 		bool operator() (nano::messages::asc_pull_req::account_info_payload const & pld) const
 		{
-			return !pld.target.is_zero ();
+			return !pld.target.is_zero () && valid (pld.target_type);
 		}
 		bool operator() (nano::messages::asc_pull_req::frontiers_payload const & pld) const
 		{
@@ -159,12 +163,13 @@ bool nano::bootstrap_server::request (nano::messages::asc_pull_req const & messa
 		return false;
 	}
 
-	bool added = false;
+	// A full channel makes room by dropping its oldest request, the client has most likely given up on it already
+	queue_type::push_evicting_result result;
 	{
 		std::lock_guard guard{ mutex };
-		added = queue.push ({ message, channel }, { nano::no_value{}, channel });
+		result = queue.push_evicting ({ message, channel }, { nano::no_value{}, channel });
 	}
-	if (added)
+	if (result.added)
 	{
 		stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::request);
 		stats.inc (nano::stat::type::bootstrap_server_request, to_stat_detail (message.type));
@@ -176,7 +181,12 @@ bool nano::bootstrap_server::request (nano::messages::asc_pull_req const & messa
 		stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::overfill);
 		stats.inc (nano::stat::type::bootstrap_server_overfill, to_stat_detail (message.type));
 	}
-	return added;
+	if (result.evicted)
+	{
+		stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::overfill);
+		stats.inc (nano::stat::type::bootstrap_server_overfill, to_stat_detail (result.evicted->first.type));
+	}
+	return result.added;
 }
 
 void nano::bootstrap_server::respond (nano::messages::asc_pull_ack & response, std::shared_ptr<nano::transport::channel> const & channel)
@@ -237,13 +247,6 @@ void nano::bootstrap_server::run ()
 			return stopped || !queue.empty ();
 		});
 
-		// Rate limit the processing
-		for (auto result = limiter.consume (config.batch_size); !stopped && !result; result = limiter.consume (config.batch_size))
-		{
-			stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::cooldown);
-			condition.wait_for (lock, result.retry_after);
-		}
-
 		if (stopped)
 		{
 			return;
@@ -253,24 +256,50 @@ void nano::bootstrap_server::run ()
 		{
 			stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::loop);
 
-			run_batch (lock);
-			debug_assert (!lock.owns_lock ());
+			// Budget is secured before the pop, so no worker holds requests it cannot serve yet while later batches pass it
+			auto const wanted = std::min (config.batch_size, queue.size ());
+			if (auto const cooldown = limiter.time_to_consume (wanted); cooldown > 0ms)
+			{
+				stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::cooldown);
+				condition.wait_for (lock, cooldown); // A stop or a new request ends the wait early
+				continue;
+			}
 
-			lock.lock ();
+			auto batch = next_batch ();
+			if (!batch.empty ())
+			{
+				// Charged for the requests actually popped, at most `wanted`, so the budget just checked covers them
+				[[maybe_unused]] auto const granted = limiter.try_consume (batch.size ());
+				debug_assert (granted);
+
+				lock.unlock ();
+				run_batch (batch);
+				lock.lock ();
+			}
+			else
+			{
+				// Every queued request waits on a channel with no room for a response, give the sockets time to drain before trying again
+				stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::channel_full);
+				condition.wait_for (lock, nano::transport::capacity_wait); // A stop or a new request ends the wait early
+			}
 		}
 	}
 }
 
-void nano::bootstrap_server::run_batch (nano::unique_lock<nano::mutex> & lock)
+auto nano::bootstrap_server::next_batch () -> queue_type::batch
 {
-	debug_assert (lock.owns_lock ());
 	debug_assert (!mutex.try_lock ());
-	debug_assert (!queue.empty ());
-
 	debug_assert (config.batch_size > 0);
-	auto batch = queue.next_batch (config.batch_size);
 
-	lock.unlock ();
+	// A dead channel counts as ready so its requests come out and get discarded instead of lingering
+	return queue.next_ready_batch (config.batch_size, [] (auto const & origin) {
+		return !origin.channel->alive () || !origin.channel->max (nano::transport::traffic_type::bootstrap_server);
+	});
+}
+
+void nano::bootstrap_server::run_batch (queue_type::batch const & batch)
+{
+	debug_assert (!batch.empty ());
 
 	auto transaction = ledger.tx_begin_read ();
 
@@ -280,7 +309,7 @@ void nano::bootstrap_server::run_batch (nano::unique_lock<nano::mutex> & lock)
 
 		transaction.refresh_if_needed ();
 
-		if (!channel->max (nano::transport::traffic_type::bootstrap_server))
+		if (channel->alive ())
 		{
 			auto response = [&] {
 				if (bitcoin_evidence_enabled && request.type == nano::messages::asc_pull_type::blocks_random
@@ -298,7 +327,7 @@ void nano::bootstrap_server::run_batch (nano::unique_lock<nano::mutex> & lock)
 		}
 		else
 		{
-			stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::channel_full, nano::stat::dir::out);
+			stats.inc (nano::stat::type::bootstrap_server, nano::stat::detail::channel_dead);
 		}
 	}
 }
@@ -489,6 +518,10 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 	nano::messages::asc_pull_ack::blocks_payload response_payload{};
 	for (auto const & hash : request.hashes)
 	{
+		if (response_payload.blocks.size () >= max_random_blocks)
+		{
+			break;
+		}
 		auto block = ledger.any.block_get (transaction, hash);
 		if (block)
 		{

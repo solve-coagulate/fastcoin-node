@@ -56,6 +56,24 @@ add_executable(
   ledger_extended_index.cpp
   ledger_priority.cpp
   $<$<NOT:$<OR:$<STREQUAL:${ACTIVE_NETWORK},fastcoin_dev_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_main_network>,$<STREQUAL:${ACTIVE_NETWORK},fastcoin_test_network>>>:ledger_upgrades.cpp>
+  duplicate_filter.cpp
+  ed25519.cpp
+  fair_ring.cpp
+  hashing.cpp
+  ledger_notifications.cpp
+  local_block_broadcaster.cpp
+  message_dispatcher.cpp
+  message_filter.cpp
+  message_processor.cpp
+  peer_exclusion.cpp
+  saturate.cpp
+  secure_memory.cpp
+  signature_verification.cpp
+  signature_verifier.cpp
+  tcp_listener_index.cpp
+  vote.cpp
+  vote_solicitor.cpp
+  vote_results.cpp
   locks.cpp
   logging.cpp
   message.cpp

@@ -174,7 +174,7 @@ void nano::cementing_set::run ()
 		}
 		else
 		{
-			condition.wait (lock, [&] () { return !set.empty () || stopped; });
+			condition.wait_for (lock, nano::is_dev_run () ? 1s : 5s, [&] () { return !set.empty () || stopped; });
 		}
 	}
 }

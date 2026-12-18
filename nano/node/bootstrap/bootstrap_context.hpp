@@ -174,6 +174,7 @@ public: // Dependencies
 	nano::network_constants const & network_constants;
 	nano::node & node;
 	nano::ledger & ledger;
+	void seed_accounts ();
 	nano::unchecked_map & unchecked;
 	nano::ledger_notifications & ledger_notifications;
 	nano::block_processor & block_processor;

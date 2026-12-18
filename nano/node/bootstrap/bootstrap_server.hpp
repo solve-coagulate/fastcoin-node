@@ -58,7 +58,9 @@ private:
 	using request_t = std::pair<nano::messages::asc_pull_req, std::shared_ptr<nano::transport::channel>>; // <request, response channel>
 
 	void run ();
-	void run_batch (nano::unique_lock<nano::mutex> & lock);
+	using queue_type = nano::fair_queue<request_t, nano::no_value, std::shared_ptr<nano::transport::channel>>;
+	queue_type::batch next_batch ();
+	void run_batch (queue_type::batch const &);
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req const & message);
 	void respond (nano::messages::asc_pull_ack &, std::shared_ptr<nano::transport::channel> const &);
 
@@ -111,7 +113,7 @@ private: // Dependencies
 	nano::stats & stats;
 
 private:
-	nano::fair_queue<request_t, nano::no_value, std::shared_ptr<nano::transport::channel>> queue;
+	queue_type queue{ nano::dead_origin_policy::discard };
 	nano::rate_limiter limiter;
 
 	std::atomic<bool> stopped{ false };
@@ -124,6 +126,7 @@ public: // Config
 	constexpr static std::size_t max_blocks = nano::messages::asc_pull_ack::blocks_payload::max_blocks;
 	constexpr static std::size_t max_frontiers = nano::messages::asc_pull_ack::frontiers_payload::max_frontiers;
 	constexpr static std::size_t max_topo_entries = nano::messages::asc_pull_ack::topo_index_payload::max_entries;
+	constexpr static std::size_t max_random_blocks = 100;
 	constexpr static std::size_t max_random_hashes = nano::messages::asc_pull_req::blocks_random_payload::max_hashes;
 };
 
