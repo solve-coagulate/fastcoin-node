@@ -288,6 +288,11 @@ TEST (enum_flags, to_string_list_multiple)
 	ASSERT_EQ (to_string_list (flags), (std::vector<std::string>{ "alpha", "gamma" }));
 }
 
+TEST (enums, node_capabilities_none)
+{
+	ASSERT_EQ (nano::to_string (nano::node_capabilities::none), "none");
+}
+
 TEST (enum_flags, node_capability_wire_values)
 {
 	static_assert (static_cast<uint64_t> (nano::node_capabilities::no_ledger) == (1ULL << 1));

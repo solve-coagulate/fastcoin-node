@@ -998,7 +998,7 @@ TEST (message, node_id_handshake_response_v3_serialization)
 	nano::messages::node_id_handshake::response_payload::v3_payload v3_pld{};
 	v3_pld.salt = 17;
 	v3_pld.genesis = nano::block_hash{ 13 };
-	v3_pld.flags = nano::node_capabilities_flags{ nano::node_capabilities::topo_index } | nano::node_capabilities::vote_relay;
+	v3_pld.flags = nano::node_capabilities_flags{ nano::node_capabilities::topo_index } | nano::node_capabilities::bitcoin_account_inventory;
 	response.ext = v3_pld;
 
 	nano::messages::node_id_handshake original{ nano::dev::network_params.network, std::nullopt, response };
@@ -1009,6 +1009,10 @@ TEST (message, node_id_handshake_response_v3_serialization)
 		nano::vectorstream stream{ bytes };
 		original.serialize (stream);
 	}
+	// Header, node ID, salt and genesis precede the big-endian capability field.
+	std::array<uint8_t, 8> const expected_flags{ 0, 0, 0, 0, 0, 0x20, 0, 0x04 };
+	ASSERT_GE (bytes.size (), 104 + expected_flags.size ());
+	ASSERT_TRUE (std::equal (expected_flags.begin (), expected_flags.end (), bytes.begin () + 104));
 	nano::bufferstream stream{ bytes.data (), bytes.size () };
 
 	// Header

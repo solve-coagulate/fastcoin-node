@@ -4,6 +4,10 @@
 
 std::string_view nano::to_string (nano::node_capabilities value)
 {
+	if (value == nano::node_capabilities::none)
+	{
+		return "none";
+	}
 	return nano::enum_to_string (value);
 }
 
