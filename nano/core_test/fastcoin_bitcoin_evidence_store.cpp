@@ -108,6 +108,21 @@ TEST (fastcoin_bitcoin_evidence_store, retains_and_deletes_each_inclusion_indepe
 	}
 }
 
+TEST (fastcoin_pending_bitcoin_evidence, duplicate_preserves_arrival_time)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto first = sample_evidence (0x11, 0x21);
+	first.received_at = 10;
+	auto duplicate = first;
+	duplicate.received_at = 100;
+	auto tx = store->tx_begin_write ();
+	ASSERT_TRUE (store->fastcoin_pending_bitcoin_evidence.put_if_capacity (tx, first, 2));
+	ASSERT_TRUE (store->fastcoin_pending_bitcoin_evidence.put_if_capacity (tx, duplicate, 2));
+	auto const stored = store->fastcoin_pending_bitcoin_evidence.get_for_inclusion (tx, first.bitcoin_genesis, first.txid, first.inclusion_block_hash);
+	ASSERT_TRUE (stored);
+	EXPECT_EQ (stored->received_at, first.received_at);
+}
+
 TEST (fastcoin_pending_bitcoin_evidence, evicts_oldest_record_when_full)
 {
 	auto store = nano::test::make_store (test_store_path ());

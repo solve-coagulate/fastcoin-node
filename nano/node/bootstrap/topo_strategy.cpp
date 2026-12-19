@@ -751,7 +751,20 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		{
 			auto transaction = ctx.ledger.store.tx_begin_read ();
 			nano::write (request_stream, static_cast<uint8_t> (ctx.ledger.store.account.get (transaction, account).has_value ()));
+			// Pending proofs are not advertised as validated, but need not be
+			// downloaded again while their headers are being synchronized.
+			ctx.ledger.store.fastcoin_pending_bitcoin_evidence.for_each (transaction, [&] (auto const & evidence) {
+				if (evidence.bitcoin_genesis != genesis || local_proof_ids.size () >= max_inventory_proof_ids)
+					return;
+				nano::bitcoin::hash_bytes parsed{};
+				std::vector<nano::fastcoin::bitcoin_transaction_output> outputs;
+				if (nano::fastcoin::parse_bitcoin_transaction (evidence.raw_transaction, parsed, outputs)
+				&& parsed == evidence.txid && nano::fastcoin::has_valid_claim_outputs (outputs, account))
+					local_proof_ids.emplace_back (evidence.txid, evidence.inclusion_block_hash);
+			});
 		}
+		std::sort (local_proof_ids.begin (), local_proof_ids.end ());
+		local_proof_ids.erase (std::unique (local_proof_ids.begin (), local_proof_ids.end ()), local_proof_ids.end ());
 		nano::write_big_endian (request_stream, static_cast<uint32_t> (local_txids.size ()));
 		for (auto const & local_txid : local_txids)
 			nano::write (request_stream, local_txid);
@@ -845,10 +858,6 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 			if (auto const cursor = bitcoin_inventory_response_cursors.find (key); cursor != bitcoin_inventory_response_cursors.end ())
 				response_cursor = cursor->second;
 			peer_requests.push_back (now);
-		}
-		{
-			std::lock_guard guard{ bitcoin_inventory_sync_mutex };
-			bitcoin_inventory_retry.erase ({ source->to_string (), account });
 		}
 		auto transaction = ctx.ledger.store.tx_begin_read ();
 		std::size_t response_bytes{};
@@ -992,6 +1001,14 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		{
 			std::lock_guard guard{ gossip_mutex };
 			bitcoin_inventory_response_cursors.erase ({ source->to_string (), account });
+		}
+		if (!response_incomplete)
+		{
+			// A final page may have been partly dropped downstream. Allow one
+			// follow-up for this peer/account after the request rate limit expires.
+			std::lock_guard guard{ bitcoin_inventory_sync_mutex };
+			if (bitcoin_inventory_retry.size () < 4'096)
+				bitcoin_inventory_retry.try_emplace ({ source->to_string (), account }, std::chrono::steady_clock::now () + 11s);
 		}
 		return true;
 	}
@@ -1697,7 +1714,10 @@ nano::bitcoin::hash_bytes const & block_hash, std::vector<uint8_t> const & body,
 		return false;
 	if (validation == nano::fastcoin::bitcoin_evidence_result::missing_header || validation == nano::fastcoin::bitcoin_evidence_result::inactive_chain)
 	{
-		evidence->received_at = nano::seconds_since_epoch ();
+		auto const existing = ctx.ledger.store.fastcoin_pending_bitcoin_evidence.get_for_inclusion (transaction, genesis, txid, evidence->inclusion_block_hash);
+		if (existing && *existing == *evidence)
+			return false;
+		evidence->received_at = existing ? existing->received_at : nano::seconds_since_epoch ();
 		ctx.ledger.store.fastcoin_pending_bitcoin_evidence.put_if_capacity (transaction, *evidence, max_pending_peer_evidence);
 		bitcoin_inventory_snapshot_dirty.store (true);
 		if (validation == nano::fastcoin::bitcoin_evidence_result::missing_header)
@@ -2034,7 +2054,7 @@ void topo_strategy::sync_bitcoin_account_inventories ()
 				advertised[account] = entry.summary;
 				auto const retry = bitcoin_inventory_retry.find ({ channel->to_string (), account });
 				if (retry != bitcoin_inventory_retry.end ())
-					retry->second = now + 6s;
+					bitcoin_inventory_retry.erase (retry);
 			}
 		}
 	}

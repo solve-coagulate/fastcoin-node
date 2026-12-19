@@ -1117,6 +1117,21 @@ TEST (fastcoin_bitcoin_gossip, inventory_backfills_preloaded_open_account_withou
 		return candidate && candidate->raw_transaction == raw;
 	});
 	EXPECT_FALSE (sync_error);
+	if (!sync_error)
+	{
+		// Remove the received record to simulate loss after a completed response.
+		// The scoped follow-up should repair it before the 60s refresh.
+		{
+			auto transaction = receiver->store.tx_begin_write ();
+			ASSERT_TRUE (receiver->store.fastcoin_bitcoin_candidate.del (transaction, genesis, owner.pub, txid));
+		}
+		receiver->bootstrap.reset ();
+		auto const recovery_error = system.poll_until_true (25s, [&] {
+			auto transaction = receiver->store.tx_begin_read ();
+			return receiver->store.fastcoin_bitcoin_candidate.get (transaction, genesis, owner.pub, txid).has_value ();
+		});
+		EXPECT_FALSE (recovery_error) << "missing inventory record was not recovered";
+	}
 }
 
 TEST (fastcoin_bitcoin_gossip, inventory_continues_candidates_and_proofs_after_the_response_record_limit)

@@ -265,11 +265,16 @@ bool fastcoin_bitcoin_evidence_view::put_if_capacity (nano::store::write_transac
 		return false;
 
 	auto record = evidence;
+	auto const existing = get_for_inclusion (txn, record.bitcoin_genesis, record.txid, record.inclusion_block_hash);
+	if (existing && *existing == record)
+		return true;
+	if (existing)
+		record.received_at = existing->received_at;
 	if (record.received_at == 0)
 	{
 		record.received_at = static_cast<uint64_t> (std::chrono::duration_cast<std::chrono::seconds> (std::chrono::system_clock::now ().time_since_epoch ()).count ());
 	}
-	if (!get_for_inclusion (txn, record.bitcoin_genesis, record.txid, record.inclusion_block_hash) && backend.count (txn, table) >= max_records)
+	if (!existing && backend.count (txn, table) >= max_records)
 	{
 		std::optional<fastcoin_bitcoin_evidence> oldest_record;
 		uint64_t oldest_received_at = std::numeric_limits<uint64_t>::max ();
