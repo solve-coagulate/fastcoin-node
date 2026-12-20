@@ -145,6 +145,7 @@ nano::node_config::node_config (nano::network_params const & network_params) :
 				fastcoin_bitcoin_network = "testnet4";
 				fastcoin_bitcoin_network_id = fastcoin_test_network_identifier;
 				fastcoin_bitcoin_required_confirmations = 6;
+				receive_minimum = nano::amount{ 1 };
 			}
 			[[fallthrough]];
 		case nano::network_type::fastcoin_dev_network:

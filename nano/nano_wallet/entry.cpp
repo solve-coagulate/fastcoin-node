@@ -106,7 +106,6 @@ public:
 
 		nano::network_params network_params{ nano::get_active_network () };
 		nano::daemon_config config{ data_path, network_params };
-		config.node.fastcoin_bitcoin_enabled = network_params.network.current_network == nano::network_type::fastcoin_test_network;
 		nano::wallet_config wallet_config;
 
 		auto error = nano::read_node_config_toml (data_path, config, flags.config_overrides);

@@ -202,6 +202,16 @@ TEST (fastcoin_profiles, bitcoin_mainnet_identifier_uses_internal_byte_order)
 	EXPECT_NE (internal, nano::fastcoin::bitcoin_genesis ("testnet4"));
 }
 
+TEST (fastcoin_profiles, testnet_receives_from_one_raw)
+{
+	nano::network_params test_params{ nano::network_type::fastcoin_test_network };
+	nano::network_params main_params{ nano::network_type::fastcoin_main_network };
+	nano::node_config test{ test_params };
+	nano::node_config main{ main_params };
+	EXPECT_EQ (test.receive_minimum, nano::amount{ 1 });
+	EXPECT_GT (main.receive_minimum.number (), test.receive_minimum.number ());
+}
+
 namespace
 {
 class profile_claim_verifier final : public nano::fastcoin::claim_verifier
