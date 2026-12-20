@@ -1,5 +1,7 @@
 # Release pipeline
 
+This describes the inherited Nano release scripts. The Fastcoin desktop build uses the manually triggered **Fastcoin Packages** workflow. The Nano release workflows described below are not enabled in this checkout.
+
 This directory holds the scripts behind the three GitHub Actions workflows that version, build and publish the node. The workflows live in `.github/workflows/`; the scripts live here so they can be read and dry-run outside Actions.
 
 | Workflow | File | Runs on | Purpose |
