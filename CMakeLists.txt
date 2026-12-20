@@ -80,8 +80,10 @@ endforeach()
 set(NANO_GUI
     OFF
     CACHE BOOL "")
-option(FASTCOIN_DEPLOY_QT "Bundle Qt dependencies in the macOS wallet package" OFF)
-option(FASTCOIN_DESKTOP_PACKAGE "Omit legacy system service installation from desktop packages" OFF)
+option(FASTCOIN_DEPLOY_QT "Bundle Qt dependencies in the macOS wallet package"
+       OFF)
+option(FASTCOIN_DESKTOP_PACKAGE
+       "Omit legacy system service installation from desktop packages" OFF)
 set(NANO_TEST
     OFF
     CACHE BOOL "")
@@ -223,9 +225,15 @@ set(NANO_OSX_PACKAGE_NAME
     "Fastcoin Wallet"
     CACHE STRING "" FORCE)
 if(FASTCOIN_DESKTOP_PACKAGE)
-  set(CPACK_PACKAGE_NAME "fastcoin-wallet" CACHE STRING "" FORCE)
-  set(CPACK_NSIS_PACKAGE_NAME "Fastcoin Wallet" CACHE STRING "" FORCE)
-  set(CPACK_PACKAGE_INSTALL_DIRECTORY "Fastcoin Wallet" CACHE STRING "" FORCE)
+  set(CPACK_PACKAGE_NAME
+      "fastcoin-wallet"
+      CACHE STRING "" FORCE)
+  set(CPACK_NSIS_PACKAGE_NAME
+      "Fastcoin Wallet"
+      CACHE STRING "" FORCE)
+  set(CPACK_PACKAGE_INSTALL_DIRECTORY
+      "Fastcoin Wallet"
+      CACHE STRING "" FORCE)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -893,7 +901,8 @@ if(NANO_GUI OR RAIBLOCKS_GUI)
     if(FASTCOIN_DEPLOY_QT)
       find_program(MACDEPLOYQT_EXECUTABLE macdeployqt
                    HINTS "${Qt5_DIR}/../../../bin" REQUIRED)
-      install(CODE "execute_process(COMMAND \"${MACDEPLOYQT_EXECUTABLE}\" \"\${CMAKE_INSTALL_PREFIX}/${NANO_OSX_PACKAGE_NAME}.app\" -always-overwrite RESULT_VARIABLE deploy_result)
+      install(
+        CODE "execute_process(COMMAND \"${MACDEPLOYQT_EXECUTABLE}\" \"\${CMAKE_INSTALL_PREFIX}/${NANO_OSX_PACKAGE_NAME}.app\" -always-overwrite RESULT_VARIABLE deploy_result)
         if(NOT deploy_result EQUAL 0)
           message(FATAL_ERROR \"macdeployqt failed\")
         endif()")
@@ -922,9 +931,11 @@ if(NANO_GUI OR RAIBLOCKS_GUI)
     set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
     if(FASTCOIN_DESKTOP_PACKAGE)
       set(CPACK_NSIS_DISPLAY_NAME "Fastcoin Wallet")
-      set(CPACK_NSIS_URL_INFO_ABOUT "https://github.com/solve-coagulate/fastcoin-node")
+      set(CPACK_NSIS_URL_INFO_ABOUT
+          "https://github.com/solve-coagulate/fastcoin-node")
       set(CPACK_NSIS_MENU_LINKS "nano_wallet.exe" "Fastcoin Wallet")
-      set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "ExecWait '\\\"$INSTDIR\\\\${WIN_REDIST}\\\" /quiet /norestart'")
+      set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS
+          "ExecWait '\\\"$INSTDIR\\\\${WIN_REDIST}\\\" /quiet /norestart'")
       set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "")
     endif()
     get_target_property(Qt5WindowsPlugin Qt5::QWindowsIntegrationPlugin
@@ -943,7 +954,8 @@ if(NANO_GUI OR RAIBLOCKS_GUI)
     set(CPACK_DEBIAN_PACKAGE_DEPENDS
         "qt5-default | qtbase5-dev, qtchooser, qt5-qmake, qtbase5-dev-tools")
     if(FASTCOIN_DESKTOP_PACKAGE)
-      set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt5core5t64, libqt5gui5t64, libqt5widgets5t64")
+      set(CPACK_DEBIAN_PACKAGE_DEPENDS
+          "libqt5core5t64, libqt5gui5t64, libqt5widgets5t64")
     endif()
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "russel@nano.org")
     install(TARGETS nano_wallet RUNTIME DESTINATION ./bin)
@@ -951,8 +963,9 @@ if(NANO_GUI OR RAIBLOCKS_GUI)
       set(DEBIAN_POSTINST postinst.in)
       set(DEBIAN_POSTRM postrm.in)
 
-      configure_file(${CMAKE_CURRENT_SOURCE_DIR}/debian-control/${DEBIAN_POSTINST}
-                     ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/postinst)
+      configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/debian-control/${DEBIAN_POSTINST}
+        ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/postinst)
       configure_file(${CMAKE_CURRENT_SOURCE_DIR}/debian-control/${DEBIAN_POSTRM}
                      ${CMAKE_CURRENT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/postrm)
       file(

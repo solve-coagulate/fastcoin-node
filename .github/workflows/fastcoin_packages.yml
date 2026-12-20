@@ -15,8 +15,10 @@ jobs:
         include:
           - os: Linux
             runner: ubuntu-24.04
-          - os: macOS
-            runner: macos-26
+          - os: macOS-arm64
+            runner: macos-15
+          - os: macOS-intel
+            runner: macos-15-intel
           - os: Windows
             runner: windows-2022
     runs-on: ${{ matrix.runner }}
@@ -27,13 +29,28 @@ jobs:
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake qtbase5-dev qtbase5-dev-tools zlib1g-dev libbz2-dev libsecp256k1-dev
+        run: |
+          sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          sudo apt-get install -y build-essential cmake qtbase5-dev qtbase5-dev-tools zlib1g-dev libbz2-dev libsecp256k1-dev
 
-      - name: Install macOS dependencies
-        if: runner.os == 'macOS'
+      - name: Install macOS Apple silicon dependencies
+        if: matrix.os == 'macOS-arm64'
         run: |
           brew install qt@5 cmake
           echo "QT_PREFIX=$(brew --prefix qt@5)" >> "$GITHUB_ENV"
+
+      - name: Install macOS Intel Qt
+        if: matrix.os == 'macOS-intel'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: mac
+          target: desktop
+          arch: clang_64
+
+      - name: Set Intel Qt prefix
+        if: matrix.os == 'macOS-intel'
+        run: echo "QT_PREFIX=$QT_ROOT_DIR" >> "$GITHUB_ENV"
 
       - name: Install Windows Qt
         if: runner.os == 'Windows'
@@ -51,6 +68,15 @@ jobs:
           args=()
           if [[ "$RUNNER_OS" == macOS ]]; then args+=("-DCMAKE_PREFIX_PATH=$QT_PREFIX"); fi
           if [[ "$RUNNER_OS" == Windows ]]; then args+=("-DQt5_DIR=C:/Qt/5.15.2/msvc2019_64/lib/cmake/Qt5"); fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            case "$RUNNER_ARCH" in
+              ARM64) arch=arm64 ;;
+              X64) arch=x86_64 ;;
+              *) echo "Unsupported macOS architecture: $RUNNER_ARCH"; exit 1 ;;
+            esac
+            if [[ "$arch" == x86_64 ]]; then minimum=14.0; else minimum=15.0; fi
+            args+=("-DCMAKE_OSX_ARCHITECTURES=$arch" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$minimum")
+          fi
           cmake -S . -B build/package -DCMAKE_BUILD_TYPE=Release -DPORTABLE=ON \
             -DACTIVE_NETWORK=fastcoin_main_network -DNANO_GUI=ON -DNANO_TEST=OFF \
             -DFASTCOIN_DEPLOY_QT=ON -DFASTCOIN_DESKTOP_PACKAGE=ON "${args[@]}"

@@ -9,6 +9,7 @@ case "$(uname -s)" in
     (cd "$build" && cpack -C Release -G 'NSIS;ZIP')
     ;;
   Darwin*)
+    echo "Packaging macOS wallet for $(uname -m)"
     (cd "$build" && cpack -C Release -G DragNDrop)
     ;;
   Linux*)
