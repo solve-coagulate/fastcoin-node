@@ -766,8 +766,14 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		return false;
 	}
 
-	// Range replies are reserved for the range downloader, which is not enabled yet.
-	if (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
+	if (auto const * headers = std::get_if<bitcoin_headers_query> (&it->query))
+	{
+		bool const range = headers->range_start != 0;
+		if (range != (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
+		|| (range && it->channel != channel))
+			return false;
+	}
+	else if (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
 		return false;
 
 	auto const * page_query = std::get_if<bitcoin_evidence_query> (&it->query);
@@ -858,7 +864,10 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	bool ok = std::visit ([this, &tag] (auto && request) { return process (request, tag); }, message.payload);
 	if (ok)
 	{
-		peers.release (channel);
+		auto const * headers = std::get_if<bitcoin_headers_query> (&tag.query);
+		// The topology strategy retains the lease while a range session is active.
+		if (!headers || (headers->range_start == 0 && !topo_strat.holds_header_range_channel (tag.id)))
+			peers.release (channel);
 	}
 	else
 	{

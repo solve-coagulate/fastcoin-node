@@ -61,6 +61,7 @@ public:
 	void gossip_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
 	bool announce_bitcoin_account (nano::state_block const &);
 	bool has_evidence_continuation (async_tag const &) const;
+	bool holds_header_range_channel (id_t id) const;
 	bool process_evidence_page (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, async_tag const &);
 	bool process_gossip (nano::messages::asc_pull_ack::blocks_random_evidence_payload const &, std::shared_ptr<nano::transport::channel> const &);
 	bool has_bitcoin_account_discovery_route (nano::account const &);
@@ -151,6 +152,23 @@ private:
 	std::deque<std::pair<bitcoin_evidence_query, std::shared_ptr<nano::transport::channel>>> evidence_continuations;
 	std::unordered_set<nano::block_hash> peer_evidence_requested;
 	std::map<nano::block_hash, nano::account> evidence_retry_exclude;
+	// Accessed under ctx.mutex, including from the header sync driver.
+	struct header_range_session
+	{
+		std::shared_ptr<nano::transport::channel> channel;
+		uint32_t anchor_height{};
+		nano::bitcoin::hash_bytes anchor_hash{};
+		uint64_t id{};
+		id_t locator_id{};
+		uint32_t next_fetch{};
+		uint32_t next_apply{};
+		std::map<uint32_t, nano::messages::asc_pull_ack::bitcoin_headers_payload> completed;
+		unsigned in_flight{};
+	};
+	std::optional<header_range_session> header_ranges;
+	uint64_t next_header_range_session{};
+	std::chrono::steady_clock::time_point header_range_retry{};
+	bool apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const &, bitcoin_headers_query const &);
 	std::atomic<bool> bitcoin_header_sync_requested{ false };
 	std::atomic<bool> bitcoin_evidence_promotion_requested{ false };
 	struct gossip_transfer_key

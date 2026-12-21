@@ -1331,8 +1331,8 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 		nano::fastcoin::validate_bitcoin_header (source->store, transaction, "regtest", genesis, header));
 		source->store.fastcoin_bitcoin_header.set_active (transaction, genesis, 0, hash);
 		source->store.fastcoin_bitcoin_header.set_tip (transaction, genesis, { hash, 0 });
-		// Cross the 700-header response limit and require a second peer request.
-		for (uint32_t height = 1; height <= 701; ++height)
+		// Cross the locator response and four-range window limits.
+		for (uint32_t height = 1; height <= 3501; ++height)
 		{
 			raw[0] = 4; // regtest requires version 4 for non-genesis headers
 			std::fill (raw.begin () + 1, raw.begin () + 4, 0);
@@ -1402,7 +1402,7 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 	ASSERT_TIMELY (10s, [&] {
 		auto transaction = target->store.tx_begin_read ();
 		auto const tip = target->store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
-		return tip && tip->height == 701
+		return tip && tip->height == 3501
 		&& !target->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, stale_evidence.txid)
 		&& !target->store.fastcoin_pending_bitcoin_evidence.get (transaction, genesis, zero_txid)
 		&& !target->store.fastcoin_bitcoin_evidence.get (transaction, genesis, zero_txid);
@@ -1411,10 +1411,10 @@ TEST (fastcoin_spv_sources, peer_only_node_syncs_headers_without_an_spv_provider
 		auto transaction = target->store.tx_begin_read ();
 		auto const tip = target->store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
 		ASSERT_TRUE (tip);
-		EXPECT_EQ (701, tip->height);
+		EXPECT_EQ (3501, tip->height);
 	}
 	EXPECT_FALSE (target->fastcoin_bitcoin_service_impl->is_synchronized ());
-	EXPECT_GE (target->stats.count (nano::stat::type::bootstrap_request, nano::stat::detail::bitcoin_headers), 2);
+	EXPECT_GE (target->stats.count (nano::stat::type::bootstrap_request, nano::stat::detail::bitcoin_headers), 3);
 	// Submit a claim only after peer header sync. Its evidence request exercises the
 	// reply path that persists and promotes a proof while the claim waits in unchecked.
 	nano::block_hash link_hash{};

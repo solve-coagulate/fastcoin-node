@@ -68,6 +68,11 @@ struct bitcoin_headers_query
 	nano::bitcoin::hash_bytes bitcoin_genesis{};
 	std::deque<bitcoin_header_point> locator;
 	uint16_t count{ 700 };
+	// A nonzero start selects the anchored range wire format.
+	uint32_t range_start{};
+	uint32_t anchor_height{};
+	nano::bitcoin::hash_bytes anchor_hash{};
+	uint64_t range_session{}; // Local correlation only, never sent on the wire.
 };
 
 // A query descriptor carries everything needed to build the request message and to verify/process the response

@@ -2176,9 +2176,10 @@ void topo_strategy::run_bitcoin_header_sync ()
 		ctx.wait ([this, &next_sync] () {
 			if (ctx.stopped)
 				return true;
-			if (bitcoin_header_sync_requested.exchange (false) || std::chrono::steady_clock::now () >= next_sync)
-				return true;
-			return false;
+			if (header_ranges)
+				return header_ranges->in_flight + header_ranges->completed.size () < 4
+				&& header_ranges->next_fetch <= header_ranges->anchor_height;
+			return bitcoin_header_sync_requested.exchange (false) || std::chrono::steady_clock::now () >= next_sync;
 		});
 		{
 			nano::lock_guard<nano::mutex> lock{ ctx.mutex };
@@ -2186,6 +2187,51 @@ void topo_strategy::run_bitcoin_header_sync ()
 				return;
 		}
 
+		// Reserve a bounded window on the same peer. Responses may arrive out of order.
+		std::vector<bitcoin_headers_query> ranges;
+		std::shared_ptr<nano::transport::channel> range_channel;
+		{
+			nano::lock_guard<nano::mutex> lock{ ctx.mutex };
+			if (header_ranges)
+			{
+				auto & session = *header_ranges;
+				range_channel = session.channel;
+				while (session.in_flight + session.completed.size () < 4 && session.next_fetch <= session.anchor_height)
+				{
+					auto const count = static_cast<uint16_t> (std::min<uint64_t> (700, uint64_t{ session.anchor_height } + 1 - session.next_fetch));
+					bitcoin_headers_query range;
+					range.bitcoin_genesis = ctx.bitcoin_genesis;
+					range.range_start = session.next_fetch;
+					range.anchor_height = session.anchor_height;
+					range.anchor_hash = session.anchor_hash;
+					range.range_session = session.id;
+					range.count = count;
+					ranges.push_back (range);
+					session.next_fetch += count;
+					++session.in_flight;
+				}
+			}
+		}
+		if (range_channel)
+		{
+			for (auto const & range : ranges)
+			{
+				if (!ctx.send (range_channel, range, strategy::topology))
+				{
+					nano::lock_guard<nano::mutex> lock{ ctx.mutex };
+					if (header_ranges && header_ranges->id == range.range_session)
+					{
+						ctx.peers.release (range_channel);
+						header_ranges.reset ();
+						header_range_retry = std::chrono::steady_clock::now () + 5min;
+						bitcoin_header_sync_requested.store (true);
+						ctx.condition.notify_all ();
+					}
+					break;
+				}
+			}
+			continue;
+		}
 		bitcoin_headers_query query;
 		query.bitcoin_genesis = ctx.bitcoin_genesis;
 		{
@@ -2688,6 +2734,11 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::blocks_random_evidenc
 	return true;
 }
 
+bool topo_strategy::holds_header_range_channel (id_t id) const
+{
+	return header_ranges && header_ranges->locator_id == id;
+}
+
 bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag)
 {
 	debug_assert (!ctx.mutex.try_lock ());
@@ -2696,6 +2747,82 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 	if (tag.type () != query_type::bitcoin_headers || !std::holds_alternative<bitcoin_headers_query> (tag.query))
 		return false;
 	auto const & query = std::get<bitcoin_headers_query> (tag.query);
+	if (query.range_start != 0)
+	{
+		if (!header_ranges || header_ranges->channel != tag.channel || header_ranges->anchor_height != query.anchor_height
+		|| header_ranges->anchor_hash != query.anchor_hash || header_ranges->id != query.range_session)
+			return false;
+		auto & session = *header_ranges;
+		auto fail = [this] () {
+			ctx.peers.release (header_ranges->channel);
+			header_ranges.reset ();
+			header_range_retry = std::chrono::steady_clock::now () + 5min;
+			bitcoin_header_sync_requested.store (true);
+			ctx.condition.notify_all ();
+			return false;
+		};
+		if (response.bitcoin_genesis != query.bitcoin_genesis || response.start_height != query.range_start
+		|| response.tip_height != query.anchor_height || response.tip_hash != query.anchor_hash
+		|| response.headers.size () != query.count || session.completed.contains (query.range_start))
+			return fail ();
+		if (session.in_flight == 0)
+			return fail ();
+		--session.in_flight;
+		session.completed.emplace (query.range_start, response);
+		while (true)
+		{
+			auto it = session.completed.find (session.next_apply);
+			if (it == session.completed.end ())
+				break;
+			bitcoin_headers_query ordered;
+			ordered.bitcoin_genesis = query.bitcoin_genesis;
+			ordered.locator.push_back ({ it->second.start_height - 1, it->second.base_hash });
+			// The base must be the locally validated active chain, even if responses arrived out of order.
+			{
+				auto transaction = ctx.ledger.store.tx_begin_read ();
+				if (ctx.ledger.store.fastcoin_bitcoin_header.best_active_hash (transaction, ctx.bitcoin_genesis, it->second.start_height - 1) != it->second.base_hash)
+					return fail ();
+			}
+			auto batch = std::move (it->second);
+			session.completed.erase (it);
+			if (!apply_bitcoin_headers (batch, ordered))
+				return fail ();
+			session.next_apply += static_cast<uint32_t> (batch.headers.size ());
+		}
+		if (session.next_apply > session.anchor_height)
+		{
+			auto transaction = ctx.ledger.store.tx_begin_read ();
+			if (ctx.ledger.store.fastcoin_bitcoin_header.best_active_hash (transaction, ctx.bitcoin_genesis, session.anchor_height) != session.anchor_hash)
+				return fail ();
+			ctx.peers.release (session.channel);
+			header_ranges.reset ();
+		}
+		ctx.condition.notify_all ();
+		return true;
+	}
+	if (!apply_bitcoin_headers (response, query))
+		return false;
+	if (response.headers.size () == nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers)
+	{
+		auto transaction = ctx.ledger.store.tx_begin_read ();
+		auto const local_tip = ctx.ledger.store.fastcoin_bitcoin_header.best_tip (transaction, ctx.bitcoin_genesis);
+		if (!header_ranges && local_tip && local_tip->height < response.tip_height && tag.channel->get_network_version () >= 0x17
+		&& std::chrono::steady_clock::now () >= header_range_retry)
+		{
+			header_ranges = header_range_session{ tag.channel, response.tip_height, response.tip_hash,
+				++next_header_range_session, tag.id, local_tip->height + 1, local_tip->height + 1, {}, 0 };
+			// Transfer this request's peer reservation to the range session.
+			ctx.condition.notify_all ();
+			return true;
+		}
+		bitcoin_header_sync_requested.store (true);
+	}
+	ctx.condition.notify_all ();
+	return true;
+}
+
+bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, bitcoin_headers_query const & query)
+{
 	if (response.bitcoin_genesis != ctx.bitcoin_genesis || response.bitcoin_genesis != query.bitcoin_genesis
 	|| response.headers.size () > nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers
 	|| response.tip_height > 10'000'000 || response.start_height > response.tip_height + uint64_t{ 1 })
@@ -2757,10 +2884,6 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		ctx.stats.add (nano::stat::type::bootstrap, nano::stat::detail::bitcoin_headers, nano::stat::dir::in, candidates.size ());
 	}
 	ctx.node.retry_deferred_bitcoin_claims ();
-	if (response.headers.size () == nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers)
-	{
-		bitcoin_header_sync_requested.store (true);
-	}
 	bitcoin_evidence_promotion_requested.store (true);
 	ctx.condition.notify_all ();
 	return true;
@@ -2867,6 +2990,20 @@ void topo_strategy::timeout (async_tag const & tag)
 		case query_type::blocks_random:
 		{
 			blocks.cancel (tag.id);
+		}
+		break;
+		case query_type::bitcoin_headers:
+		{
+			auto const * query = std::get_if<bitcoin_headers_query> (&tag.query);
+			if (query && query->range_start != 0 && header_ranges && header_ranges->channel == tag.channel
+			&& header_ranges->id == query->range_session)
+			{
+				ctx.peers.release (header_ranges->channel);
+				header_ranges.reset ();
+				header_range_retry = std::chrono::steady_clock::now () + 5min;
+				bitcoin_header_sync_requested.store (true);
+				ctx.condition.notify_all ();
+			}
 		}
 		break;
 		case query_type::bitcoin_evidence:
