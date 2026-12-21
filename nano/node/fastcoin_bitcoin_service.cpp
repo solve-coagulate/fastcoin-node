@@ -33,9 +33,9 @@ namespace
 // Bound responses even when an untrusted Electrum server advertises a larger limit.
 constexpr uint32_t max_header_batch{ 10000 };
 constexpr uint32_t default_header_batch{ 2000 };
-constexpr uint32_t max_header_batches_per_sync{ 100 };
-constexpr std::size_t max_header_fetches_per_peer{ 4 };
-constexpr std::size_t max_parallel_header_fetches{ 16 };
+constexpr std::size_t max_header_fetches_per_peer{ 8 };
+constexpr std::size_t max_parallel_header_fetches{ 32 };
+constexpr std::size_t max_header_sources{ 4 };
 constexpr std::size_t max_discovered_spv_attempts{ 12 };
 constexpr std::size_t max_parallel_claim_lookups{ 4 };
 constexpr std::size_t max_signed_accounts_per_sync{ 8 };
@@ -290,7 +290,33 @@ private:
 			json_tree reply;
 			try
 			{
+				// Keep large header hex strings out of the general JSON parser.
+				// The header decoder still validates every character and length.
+				std::string header_hex;
+				if (stage == "method response read" && method == "blockchain.block.headers")
+				{
+					auto const key = line.find ("\"hex\"");
+					if (key != std::string::npos && line.find ("\"hex\"", key + 5) == std::string::npos)
+					{
+						auto colon = line.find (':', key + 5);
+						auto quote = colon == std::string::npos ? colon : line.find_first_not_of (" \t\r\n", colon + 1);
+						auto end = quote == std::string::npos || line[quote] != '"' ? std::string::npos : line.find ('"', quote + 1);
+						if (end != std::string::npos && end - quote > 128
+						&& std::all_of (line.begin () + quote + 1, line.begin () + end, [] (unsigned char c) { return std::isxdigit (c) != 0; }))
+						{
+							header_hex = line.substr (quote + 1, end - quote - 1);
+							line.erase (quote + 1, end - quote - 1);
+						}
+					}
+				}
 				reply = parse_json (line);
+				if (!header_hex.empty ())
+				{
+					auto & hex = reply.get_child ("result.hex");
+					if (!hex.get_value<std::string> ().empty ())
+						throw std::runtime_error{ "ambiguous Electrum header response" };
+					hex.put_value (std::move (header_hex));
+				}
 			}
 			catch (std::exception const & error)
 			{
@@ -416,7 +442,7 @@ private:
 	asio::io_context io;
 	tcp::resolver resolver;
 	beast::tcp_stream stream;
-	std::array<char, 4096> read_chunk{};
+	std::array<char, 65536> read_chunk{};
 	std::string incoming;
 	uint32_t next_id{ 1 };
 	bool connected{};
@@ -552,14 +578,26 @@ std::optional<std::vector<uint8_t>> decode_hex_bytes (std::string const & hex, s
 	if (hex.empty () || hex.size () % 2 != 0 || hex.size () / 2 > max_bytes)
 		return std::nullopt;
 	std::vector<uint8_t> result;
-	result.reserve (hex.size () / 2);
-	for (size_t i = 0; i < hex.size (); i += 2)
+	result.resize (hex.size () / 2);
+	static constexpr auto digits = [] {
+		std::array<uint8_t, 256> table{};
+		table.fill (0xff);
+		for (unsigned i = 0; i < 10; ++i)
+			table['0' + i] = i;
+		for (unsigned i = 0; i < 6; ++i)
+		{
+			table['a' + i] = 10 + i;
+			table['A' + i] = 10 + i;
+		}
+		return table;
+	} ();
+	for (size_t i = 0; i < result.size (); ++i)
 	{
-		unsigned int byte{};
-		auto const [end, error] = std::from_chars (hex.data () + i, hex.data () + i + 2, byte, 16);
-		if (error != std::errc{} || end != hex.data () + i + 2 || byte > 0xff)
+		auto const high = digits[static_cast<unsigned char> (hex[i * 2])];
+		auto const low = digits[static_cast<unsigned char> (hex[i * 2 + 1])];
+		if (high == 0xff || low == 0xff)
 			return std::nullopt;
-		result.push_back (static_cast<uint8_t> (byte));
+		result[i] = static_cast<uint8_t> ((high << 4) | low);
 	}
 	return result;
 }
@@ -1204,19 +1242,19 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	{
 		if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
 			break;
-		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+		if (sources.size () >= max_header_sources)
 			break;
 		consider_source (endpoint);
 	}
 	for (auto const & endpoint : discovered_header_peers)
 	{
-		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+		if (sources.size () >= max_header_sources)
 			break;
 		consider_source (endpoint, true);
 	}
 	// Peer advertisements are untrusted hints. Limit connection attempts and
 	// accept only TCP endpoints on the same advertised tip.
-	if (uint64_t{ source_tip_height } + 1 > default_header_batch && sources.size () < max_parallel_header_fetches / max_header_fetches_per_peer)
+	if (uint64_t{ source_tip_height } + 1 > default_header_batch && sources.size () < max_header_sources)
 	{
 		try
 		{
@@ -1224,7 +1262,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			std::size_t attempts{};
 			for (auto const & entry : peers)
 			{
-				if (attempts >= max_discovered_spv_attempts || sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+				if (attempts >= max_discovered_spv_attempts || sources.size () >= max_header_sources)
 					break;
 				auto const & fields = entry.second;
 				if (fields.size () != 3)
@@ -1275,12 +1313,11 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	std::vector<header_fetch> fetches;
 	std::map<uint32_t, std::vector<uint8_t>> completed;
 	uint64_t next_fetch = start_height;
-	uint32_t batches{};
 	std::size_t next_source{};
 	while ((next_fetch <= source_tip_height || !fetches.empty () || !completed.empty ()) && !stop_requested.load ())
 	{
-		while (next_fetch <= source_tip_height && batches < max_header_batches_per_sync
-		&& fetches.size () < worker_count && fetches.size () + completed.size () < worker_count * 2)
+		while (next_fetch <= source_tip_height
+		&& fetches.size () < worker_count && fetches.size () + completed.size () < worker_count * 8)
 		{
 			auto index = next_source;
 			std::size_t searched{};
@@ -1310,7 +1347,6 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 				fetches.push_back ({ start, count, index, workers[index]->submit (std::move (fetch)) });
 			++source.outstanding;
 			next_fetch += count;
-			++batches;
 		}
 		// Collect any finished request so its worker can immediately take
 		// another range. Validation and storage remain strictly height ordered.
@@ -1361,7 +1397,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		if (ready == completed.end ())
 		{
 			if (!collected && !fetches.empty ())
-				fetches.front ().result.wait_for (std::chrono::milliseconds{ 10 });
+				fetches.front ().result.wait_for (std::chrono::milliseconds{ 1 });
 			if (fetches.empty () && completed.empty ())
 				break;
 			continue;

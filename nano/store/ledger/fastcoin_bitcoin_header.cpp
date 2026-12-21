@@ -12,6 +12,9 @@
 #include <string>
 
 #include <cryptopp/sha.h>
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 namespace
 {
@@ -102,8 +105,13 @@ nano::bitcoin::hash_bytes fastcoin_bitcoin_header_hash (fastcoin_bitcoin_raw_hea
 {
 	std::array<uint8_t, CryptoPP::SHA256::DIGESTSIZE> first{};
 	nano::bitcoin::hash_bytes result{};
+#if defined(__APPLE__)
+	CC_SHA256 (raw.data (), raw.size (), first.data ());
+	CC_SHA256 (first.data (), first.size (), result.data ());
+#else
 	CryptoPP::SHA256{}.CalculateDigest (first.data (), raw.data (), raw.size ());
 	CryptoPP::SHA256{}.CalculateDigest (result.data (), first.data (), first.size ());
+#endif
 	return result;
 }
 

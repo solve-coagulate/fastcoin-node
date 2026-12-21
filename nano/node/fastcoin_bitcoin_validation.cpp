@@ -527,7 +527,23 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 			return bitcoin_header_result::invalid;
 		total_work = *parent_work;
 	}
-	total_work += (bigint{ 1 } << 256) / (*target + 1);
+	if (cache && cache->work_bits == bits)
+	{
+		auto const work = chain_work (cache->work);
+		if (!work)
+			return bitcoin_header_result::invalid;
+		total_work += *work;
+	}
+	else
+	{
+		bigint const work = (bigint{ 1 } << 256) / (*target + 1);
+		total_work += work;
+		if (cache)
+		{
+			cache->work_bits = bits;
+			cache->work = to_big_endian (work);
+		}
+	}
 	if (total_work >= (bigint{ 1 } << 256))
 		return bitcoin_header_result::invalid;
 
