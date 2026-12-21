@@ -31,6 +31,8 @@ enum class asc_pull_type : uint8_t
 	bitcoin_evidence_page = 0x9,
 	bitcoin_evidence_page_ack = 0xA, // Correlated evidence page request
 	bitcoin_gossip = 0x8, // Generic Bitcoin record envelope; each inner record kind has its own capability gate
+	bitcoin_header_range = 0xB,
+	bitcoin_header_range_ack = 0xC,
 };
 
 /**
@@ -159,6 +161,20 @@ public: // Payload definitions
 		uint16_t count{ max_headers };
 	};
 
+	struct bitcoin_header_range_payload
+	{
+		void serialize (nano::stream &) const;
+		void deserialize (nano::stream &);
+		void operator() (nano::object_stream &) const;
+		bool valid () const;
+
+		nano::bitcoin::hash_bytes genesis{};
+		uint32_t anchor_height{};
+		nano::bitcoin::hash_bytes anchor_hash{};
+		uint32_t start_height{};
+		uint16_t count{};
+	};
+
 	struct bitcoin_evidence_page_payload
 	{
 		void serialize (nano::stream &) const;
@@ -170,7 +186,7 @@ public: // Payload definitions
 		uint32_t offset{};
 	};
 
-	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload, bitcoin_headers_payload, bitcoin_evidence_page_payload>;
+	using payload_variant = std::variant<empty_payload, blocks_payload, account_info_payload, frontiers_payload, blocks_random_payload, topo_index_payload, bitcoin_headers_payload, bitcoin_evidence_page_payload, bitcoin_header_range_payload>;
 
 public: // Payload
 	asc_pull_type type{ asc_pull_type::invalid };

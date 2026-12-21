@@ -1776,3 +1776,81 @@ TEST (message, vote_relay_ack_batch_votes_exact_fit)
 	ASSERT_EQ (1, batches[1].size ());
 	ASSERT_EQ (votes.back (), batches[1].front ());
 }
+
+TEST (bitcoin_header_range, request_wire_format)
+{
+	using payload_t = nano::messages::asc_pull_req::bitcoin_header_range_payload;
+	payload_t request;
+	request.genesis[0] = 1;
+	request.anchor_height = 1000;
+	request.anchor_hash[0] = 2;
+	request.start_height = 301;
+	request.count = 700;
+	ASSERT_TRUE (request.valid ());
+	std::vector<uint8_t> bytes;
+	{
+		nano::vectorstream stream{ bytes };
+		request.serialize (stream);
+	}
+	ASSERT_EQ (bytes.size (), 74);
+	EXPECT_EQ (bytes[35], 0xe8);
+	EXPECT_EQ (bytes[36], 2);
+	EXPECT_EQ (bytes[71], 0x2d);
+	EXPECT_EQ (bytes[72], 0x02);
+	EXPECT_EQ (bytes[73], 0xbc);
+	nano::bufferstream stream{ bytes.data (), bytes.size () };
+	payload_t decoded;
+	decoded.deserialize (stream);
+	EXPECT_EQ (decoded.genesis, request.genesis);
+	EXPECT_EQ (decoded.anchor_hash, request.anchor_hash);
+	EXPECT_EQ (decoded.anchor_height, request.anchor_height);
+	EXPECT_EQ (decoded.start_height, request.start_height);
+	EXPECT_EQ (decoded.count, request.count);
+	request.count = 701;
+	EXPECT_FALSE (request.valid ());
+	request.count = 1;
+	request.start_height = 0;
+	EXPECT_FALSE (request.valid ());
+	request.start_height = 1001;
+	EXPECT_FALSE (request.valid ());
+	request.start_height = 1000;
+	EXPECT_TRUE (request.valid ());
+	request.anchor_hash = {};
+	EXPECT_FALSE (request.valid ());
+}
+
+TEST (bitcoin_header_range, response_wire_format)
+{
+	nano::messages::asc_pull_ack::bitcoin_headers_payload response;
+	response.bitcoin_genesis[0] = 1;
+	response.start_height = 5;
+	response.base_hash[0] = 2;
+	response.tip_height = 6;
+	response.tip_hash[0] = 3;
+	response.headers.resize (2);
+	response.headers[0][0] = 4;
+	std::vector<uint8_t> bytes;
+	{
+		nano::vectorstream stream{ bytes };
+		response.serialize (stream);
+	}
+	ASSERT_EQ (bytes.size (), 106 + 160);
+	EXPECT_EQ (bytes[35], 5);
+	EXPECT_EQ (bytes[36], 2);
+	EXPECT_EQ (bytes[71], 6);
+	EXPECT_EQ (bytes[72], 3);
+	EXPECT_EQ (bytes[104], 0);
+	EXPECT_EQ (bytes[105], 2);
+	nano::bufferstream stream{ bytes.data (), bytes.size () };
+	nano::messages::asc_pull_ack::bitcoin_headers_payload decoded;
+	decoded.deserialize (stream);
+	EXPECT_EQ (decoded.headers, response.headers);
+	EXPECT_EQ (decoded.tip_hash, response.tip_hash);
+	response.headers.clear ();
+	bytes.clear ();
+	{
+		nano::vectorstream empty_stream{ bytes };
+		response.serialize (empty_stream);
+	}
+	EXPECT_EQ (bytes.size (), 106);
+}

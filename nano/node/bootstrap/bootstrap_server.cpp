@@ -92,10 +92,12 @@ bool nano::bootstrap_server::verify_request_type (nano::messages::asc_pull_type 
 		case nano::messages::asc_pull_type::blocks_random:
 		case nano::messages::asc_pull_type::topo_index:
 		case nano::messages::asc_pull_type::bitcoin_headers:
+		case nano::messages::asc_pull_type::bitcoin_header_range:
 		case nano::messages::asc_pull_type::bitcoin_evidence_page:
 			return true;
 		case nano::messages::asc_pull_type::blocks_random_evidence:
 		case nano::messages::asc_pull_type::bitcoin_gossip:
+		case nano::messages::asc_pull_type::bitcoin_header_range_ack:
 		case nano::messages::asc_pull_type::bitcoin_evidence_page_ack:
 			return false; // Response-only type
 	}
@@ -146,6 +148,10 @@ bool nano::bootstrap_server::verify (const nano::messages::asc_pull_req & messag
 			&& pld.offset <= nano::store::ledger::fastcoin_bitcoin_evidence_view::max_raw_transaction_size + 2048
 			&& (pld.offset == 0 || pld.inclusion != nano::bitcoin::hash_bytes{});
 		}
+		bool operator() (nano::messages::asc_pull_req::bitcoin_header_range_payload const & pld) const
+		{
+			return pld.valid ();
+		}
 		bool operator() (nano::messages::asc_pull_req::bitcoin_headers_payload const & pld) const
 		{
 			return std::any_of (pld.bitcoin_genesis.begin (), pld.bitcoin_genesis.end (), [] (uint8_t byte) { return byte != 0; })
@@ -162,7 +168,7 @@ bool nano::bootstrap_server::request (nano::messages::asc_pull_req const & messa
 	{
 		return false;
 	}
-	if (message.type == nano::messages::asc_pull_type::bitcoin_headers
+	if ((message.type == nano::messages::asc_pull_type::bitcoin_headers || message.type == nano::messages::asc_pull_type::bitcoin_header_range)
 	&& (!bitcoin_headers_enabled || !channel->get_flags ().test (nano::node_capabilities::bitcoin_headers)))
 		return false;
 
@@ -331,6 +337,12 @@ void nano::bootstrap_server::run_batch (queue_type::batch const & batch)
 						return nano::messages::asc_pull_ack{ network_constants };
 					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::bitcoin_evidence_page_payload> (request.payload));
 				}
+				if (request.type == nano::messages::asc_pull_type::bitcoin_header_range)
+				{
+					if (!bitcoin_headers_enabled || !channel->get_flags ().test (nano::node_capabilities::bitcoin_headers))
+						return nano::messages::asc_pull_ack{ network_constants };
+					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::bitcoin_header_range_payload> (request.payload));
+				}
 				if (request.type == nano::messages::asc_pull_type::bitcoin_headers)
 				{
 					return process (transaction, request.id, std::get<nano::messages::asc_pull_req::bitcoin_headers_payload> (request.payload));
@@ -349,7 +361,7 @@ void nano::bootstrap_server::run_batch (queue_type::batch const & batch)
 
 nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const & transaction, nano::messages::asc_pull_req const & message)
 {
-	return std::visit ([this, &transaction, &message] (auto && request) { return process (transaction, message.id, request); }, message.payload);
+	return std::visit ([this, &transaction, &message] (auto const & request) { return process (transaction, message.id, request); }, message.payload);
 }
 
 nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::empty_payload const & request)
@@ -674,6 +686,44 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 	return response;
 }
 
+nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const & transaction, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_header_range_payload const & request) const
+{
+	nano::messages::asc_pull_ack response{ network_constants };
+	response.id = id;
+	response.type = nano::messages::asc_pull_type::bitcoin_header_range_ack;
+	nano::messages::asc_pull_ack::bitcoin_headers_payload payload;
+	payload.bitcoin_genesis = request.genesis;
+	payload.start_height = request.start_height;
+	payload.tip_height = request.anchor_height;
+	payload.tip_hash = request.anchor_hash;
+	auto const & headers = store.fastcoin_bitcoin_header;
+	// All lookups share the same read transaction so a reorganization cannot change the anchor mid-response.
+	if (request.valid () && headers.best_active_hash (transaction, request.genesis, request.anchor_height) == request.anchor_hash)
+	{
+		if (auto const base = headers.best_active_hash (transaction, request.genesis, request.start_height - 1))
+		{
+			payload.base_hash = *base;
+			auto parent = *base;
+			for (uint32_t offset = 0; offset < request.count; ++offset)
+			{
+				auto const height = request.start_height + offset;
+				auto const hash = headers.best_active_hash (transaction, request.genesis, height);
+				auto const header = hash ? headers.get (transaction, request.genesis, *hash) : std::nullopt;
+				if (!header || header->height != height || !std::equal (parent.begin (), parent.end (), header->raw.begin () + 4))
+				{
+					payload.headers.clear ();
+					break;
+				}
+				payload.headers.push_back (header->raw);
+				parent = *hash;
+			}
+		}
+	}
+	response.payload = std::move (payload);
+	response.update_header ();
+	return response;
+}
+
 nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transaction const & transaction, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_headers_payload const & request) const
 {
 	using response_payload_t = nano::messages::asc_pull_ack::bitcoin_headers_payload;
@@ -757,6 +807,8 @@ nano::stat::detail nano::to_stat_detail (nano::messages::asc_pull_type type)
 			return nano::stat::detail::topo_index;
 		case messages::asc_pull_type::blocks_random_evidence:
 			return nano::stat::detail::blocks_random;
+		case messages::asc_pull_type::bitcoin_header_range:
+		case messages::asc_pull_type::bitcoin_header_range_ack:
 		case messages::asc_pull_type::bitcoin_headers:
 			return nano::stat::detail::bitcoin_headers;
 		case messages::asc_pull_type::bitcoin_evidence_page:

@@ -766,6 +766,10 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 		return false;
 	}
 
+	// Range replies are reserved for the range downloader, which is not enabled yet.
+	if (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
+		return false;
+
 	auto const * page_query = std::get_if<bitcoin_evidence_query> (&it->query);
 	bool const expects_page = page_query != nullptr;
 	bool const is_page = message.type == nano::messages::asc_pull_type::bitcoin_evidence_page_ack;

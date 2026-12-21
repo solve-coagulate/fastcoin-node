@@ -99,6 +99,7 @@ private:
 	 */
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::topo_index_payload const & request) const;
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t, nano::messages::asc_pull_req::bitcoin_evidence_page_payload const &) const;
+	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t, nano::messages::asc_pull_req::bitcoin_header_range_payload const &) const;
 	nano::messages::asc_pull_ack process (secure::transaction const &, nano::messages::asc_pull_req::id_t id, nano::messages::asc_pull_req::bitcoin_headers_payload const & request) const;
 
 	/*

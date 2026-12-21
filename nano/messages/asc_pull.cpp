@@ -110,6 +110,13 @@ void asc_pull_req::deserialize_payload (nano::stream & stream)
 			payload = pld;
 			break;
 		}
+		case asc_pull_type::bitcoin_header_range:
+		{
+			bitcoin_header_range_payload pld{};
+			pld.deserialize (stream);
+			payload = pld;
+			break;
+		}
 		case asc_pull_type::bitcoin_headers:
 		{
 			bitcoin_headers_payload pld{};
@@ -174,6 +181,10 @@ bool asc_pull_req::verify_consistency () const
 		void operator() (bitcoin_evidence_page_payload) const
 		{
 			debug_assert (type == asc_pull_type::bitcoin_evidence_page);
+		}
+		void operator() (bitcoin_header_range_payload) const
+		{
+			debug_assert (type == asc_pull_type::bitcoin_header_range);
 		}
 		void operator() (bitcoin_headers_payload) const
 		{
@@ -342,6 +353,42 @@ void asc_pull_req::bitcoin_evidence_page_payload::operator() (nano::object_strea
 	obs.write ("offset", offset);
 }
 
+bool asc_pull_req::bitcoin_header_range_payload::valid () const
+{
+	return genesis != nano::bitcoin::hash_bytes{} && anchor_hash != nano::bitcoin::hash_bytes{}
+	&& count > 0 && count <= bitcoin_headers_payload::max_headers && start_height > 0
+	&& uint64_t{ start_height } + count <= uint64_t{ anchor_height } + 1;
+}
+
+void asc_pull_req::bitcoin_header_range_payload::serialize (nano::stream & stream) const
+{
+	if (!valid ())
+		throw std::runtime_error{ "invalid Bitcoin header range" };
+	nano::write (stream, genesis);
+	nano::write_big_endian (stream, anchor_height);
+	nano::write (stream, anchor_hash);
+	nano::write_big_endian (stream, start_height);
+	nano::write_big_endian (stream, count);
+}
+
+void asc_pull_req::bitcoin_header_range_payload::deserialize (nano::stream & stream)
+{
+	nano::read (stream, genesis);
+	nano::read_big_endian (stream, anchor_height);
+	nano::read (stream, anchor_hash);
+	nano::read_big_endian (stream, start_height);
+	nano::read_big_endian (stream, count);
+	if (!valid ())
+		throw std::runtime_error{ "invalid Bitcoin header range" };
+}
+
+void asc_pull_req::bitcoin_header_range_payload::operator() (nano::object_stream & obs) const
+{
+	obs.write ("start_height", start_height);
+	obs.write ("anchor_height", anchor_height);
+	obs.write ("count", count);
+}
+
 void asc_pull_req::bitcoin_headers_payload::serialize (nano::stream & stream) const
 {
 	if (locator.size () > max_locators || count == 0 || count > max_headers)
@@ -493,6 +540,7 @@ void asc_pull_ack::deserialize_payload (nano::stream & stream)
 			payload = std::move (pld);
 			break;
 		}
+		case asc_pull_type::bitcoin_header_range_ack:
 		case asc_pull_type::bitcoin_headers:
 		{
 			bitcoin_headers_payload pld{};
@@ -563,7 +611,7 @@ bool asc_pull_ack::verify_consistency () const
 		}
 		void operator() (bitcoin_headers_payload) const
 		{
-			debug_assert (type == asc_pull_type::bitcoin_headers);
+			debug_assert (type == asc_pull_type::bitcoin_headers || type == asc_pull_type::bitcoin_header_range_ack);
 		}
 	};
 	std::visit (consistency_visitor{ type }, payload);
