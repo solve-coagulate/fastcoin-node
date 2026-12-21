@@ -16,17 +16,18 @@ use super::MessageVariant;
 use crate::Cookie;
 
 /// Fastcoin's v3 handshake capability bits, kept wire-compatible with C++ Fastcoin.
-pub const CAPABILITY_BITCOIN_EVIDENCE: u64 = 1 << 3;
-pub const CAPABILITY_BITCOIN_HEADERS: u64 = 1 << 4;
-pub const CAPABILITY_BITCOIN_CANDIDATE_GOSSIP: u64 = 1 << 5;
-pub const CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY: u64 = 1 << 6;
-pub const CAPABILITY_BITCOIN_ACCOUNT_SEARCH: u64 = 1 << 7;
-pub const CAPABILITY_BITCOIN_ACCOUNT_INVENTORY: u64 = 1 << 8;
-pub const FASTCOIN_BITCOIN_CAPABILITIES: u64 = CAPABILITY_BITCOIN_EVIDENCE
-    | CAPABILITY_BITCOIN_HEADERS
+pub const CAPABILITY_BITCOIN_EVIDENCE: u64 = 1 << 16;
+pub const CAPABILITY_BITCOIN_HEADERS: u64 = 1 << 17;
+pub const CAPABILITY_BITCOIN_CANDIDATE_GOSSIP: u64 = 1 << 18;
+pub const CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY: u64 = 1 << 19;
+pub const CAPABILITY_BITCOIN_ACCOUNT_SEARCH: u64 = 1 << 20;
+pub const CAPABILITY_BITCOIN_ACCOUNT_INVENTORY: u64 = 1 << 21;
+pub const CAPABILITY_BITCOIN_EVIDENCE_PAGES: u64 = 1 << 22;
+pub const FASTCOIN_BITCOIN_CAPABILITIES: u64 = CAPABILITY_BITCOIN_HEADERS
     | CAPABILITY_BITCOIN_CANDIDATE_GOSSIP
     | CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY
-    | CAPABILITY_BITCOIN_ACCOUNT_INVENTORY;
+    | CAPABILITY_BITCOIN_ACCOUNT_INVENTORY
+    | CAPABILITY_BITCOIN_EVIDENCE_PAGES;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HandshakeQuery {
@@ -432,7 +433,7 @@ mod tests {
     fn fastcoin_advertises_only_cpp_bitcoin_capability_bits() {
         assert_eq!(
             FASTCOIN_BITCOIN_CAPABILITIES,
-            (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8)
+            (1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22)
         );
     }
 

@@ -224,7 +224,9 @@ mod tests {
             .is_receive()
             .build();
         let payload = encode_candidate(&evidence).unwrap();
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let evidence_key = BitcoinEvidenceKey {
             bitcoin_genesis_hash: genesis_hash(BitcoinNetwork::Regtest).to_byte_array(),
             transaction_id: txid.to_byte_array(),

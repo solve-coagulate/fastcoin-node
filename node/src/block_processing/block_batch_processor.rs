@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn invalid_cached_merkle_proof_is_evicted_and_alternate_is_requested() {
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
         let key = cached_evidence_key();
         cache_candidate(&ledger, key);
         let digest = evidence_payload_digest(b"untrusted candidate");
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn immature_claim_keeps_cached_evidence_without_retrying() {
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
         let key = cached_evidence_key();
         cache_candidate(&ledger, key);
         let request_count = AtomicUsize::new(0);
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn replacement_evidence_is_preserved_when_eviction_races_with_peer_cache() {
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
         let key = cached_evidence_key();
         cache_candidate(&ledger, key);
         let observed_digest = evidence_payload_digest(b"untrusted candidate");

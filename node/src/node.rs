@@ -652,33 +652,38 @@ impl Node {
                 account: *account.as_bytes(),
                 transaction_id: txid.to_byte_array(),
             };
-            let existing_candidate = self
-                .ledger
-                .store
-                .bitcoin_spv
-                .get_candidate(&read_txn, candidate_key)?;
-            let account_announcement = existing_candidate
-                .as_ref()
-                .map(|candidate| candidate.account_announcement.clone())
-                .unwrap_or_default();
-            let candidate_record = BitcoinCandidate {
-                raw_transaction: raw_transaction.clone(),
-                account_announcement,
-            };
-            let mut candidate_inserted = false;
-            if existing_candidate.as_ref() != Some(&candidate_record) {
+            let candidate_inserted = {
                 let mut candidate_txn = self.ledger.store.begin_write();
-                if self
+                let existing_candidate = self
                     .ledger
                     .store
                     .bitcoin_spv
-                    .put_candidate(&mut candidate_txn, candidate_key, &candidate_record)
-                    .is_ok()
-                {
-                    candidate_txn.commit();
-                    candidate_inserted = true;
+                    .get_candidate(&candidate_txn, candidate_key)?;
+                let account_announcement = existing_candidate
+                    .as_ref()
+                    .map(|candidate| candidate.account_announcement.clone())
+                    .unwrap_or_default();
+                let candidate_record = BitcoinCandidate {
+                    raw_transaction: raw_transaction.clone(),
+                    account_announcement,
+                };
+                if existing_candidate.as_ref() != Some(&candidate_record) {
+                    if self
+                        .ledger
+                        .store
+                        .bitcoin_spv
+                        .put_candidate(&mut candidate_txn, candidate_key, &candidate_record)
+                        .is_ok()
+                    {
+                        candidate_txn.commit();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
-            }
+            };
             if candidate_inserted {
                 self.network_message_processor.announce_bitcoin_candidate(
                     bitcoin_genesis,
@@ -780,12 +785,13 @@ impl Node {
                                 &evidence_payload,
                             )?;
                             write_txn.commit();
-                            match verifier.verify_claim(&evidence, account.as_bytes()) {
+                            let (claim_status, verified_tip) =
+                                verifier.verify_claim_with_tip(&evidence, account.as_bytes());
+                            match claim_status {
                                 ClaimStatus::Valid { outputs } => {
                                     candidate_outputs = outputs;
                                     confirmations = Some(
-                                        verifier
-                                            .tip_height()
+                                        verified_tip
                                             .saturating_sub(evidence.merkle_proof.block_height)
                                             .saturating_add(1),
                                     );
@@ -2546,7 +2552,7 @@ mod tests {
 
     #[test]
     fn bitcoin_spv_startup_revalidates_and_restores_persisted_headers() {
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
         let config = BitcoinSpvConfig {
             network: BitcoinNetwork::Regtest,
             minimum_confirmations: 1,

@@ -24,6 +24,8 @@ pub enum AscPullPayloadId {
     BlocksRandomEvidence = 0x6,
     BitcoinHeaders = 0x7,
     BitcoinGossip = 0x8,
+    BitcoinEvidencePage = 0x9,
+    BitcoinEvidencePageAck = 0xA,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -34,6 +36,7 @@ pub enum AscPullReqType {
     Frontiers(FrontiersReqPayload),
     BlocksRandom(BlocksRandomReqPayload),
     BitcoinHeaders(BitcoinHeadersReqPayload),
+    BitcoinEvidencePage(BitcoinEvidencePageReq),
 }
 
 impl AscPullReqType {
@@ -55,6 +58,12 @@ impl AscPullReqType {
             AscPullReqType::Frontiers(i) => i.serialize(writer),
             AscPullReqType::BlocksRandom(i) => i.serialize(writer),
             AscPullReqType::BitcoinHeaders(i) => i.serialize(writer),
+            AscPullReqType::BitcoinEvidencePage(i) => {
+                writer.write_all(&i.genesis)?;
+                writer.write_all(&i.txid)?;
+                writer.write_all(&i.inclusion)?;
+                writer.write_all(&i.offset.to_be_bytes())
+            }
         }
     }
 
@@ -65,7 +74,82 @@ impl AscPullReqType {
             AscPullReqType::Frontiers(_) => AscPullPayloadId::Frontiers,
             AscPullReqType::BlocksRandom(_) => AscPullPayloadId::BlocksRandom,
             AscPullReqType::BitcoinHeaders(_) => AscPullPayloadId::BitcoinHeaders,
+            AscPullReqType::BitcoinEvidencePage(_) => AscPullPayloadId::BitcoinEvidencePage,
         }
+    }
+}
+
+pub const BITCOIN_EVIDENCE_PAGE_SIZE: usize = 60 * 1024 - 106;
+pub const MAX_BITCOIN_EVIDENCE_PAGE_TOTAL: usize = 4_000_000 + 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BitcoinEvidencePageReq {
+    pub genesis: [u8; 32],
+    pub txid: [u8; 32],
+    pub inclusion: [u8; 32],
+    pub offset: u32,
+}
+
+impl BitcoinEvidencePageReq {
+    pub fn valid(&self) -> bool {
+        self.genesis != [0; 32]
+            && self.txid != [0; 32]
+            && (self.offset as usize) <= MAX_BITCOIN_EVIDENCE_PAGE_TOTAL
+            && (self.offset as usize).is_multiple_of(BITCOIN_EVIDENCE_PAGE_SIZE)
+            && (self.offset == 0 || self.inclusion != [0; 32])
+    }
+
+    fn deserialize(reader: &mut impl Read) -> Result<Self, DeserializationError> {
+        let mut request = Self {
+            genesis: [0; 32],
+            txid: [0; 32],
+            inclusion: [0; 32],
+            offset: 0,
+        };
+        reader.read_exact(&mut request.genesis)?;
+        reader.read_exact(&mut request.txid)?;
+        reader.read_exact(&mut request.inclusion)?;
+        request.offset = rsnano_types::read_u32_be(reader)?;
+        if !request.valid() {
+            return Err(DeserializationError::InvalidData);
+        }
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod evidence_page_tests {
+    use super::*;
+
+    #[test]
+    fn page_request_matches_cpp_wire_format() {
+        let request = BitcoinEvidencePageReq {
+            genesis: [1; 32],
+            txid: [2; 32],
+            inclusion: [3; 32],
+            offset: BITCOIN_EVIDENCE_PAGE_SIZE as u32,
+        };
+        let mut bytes = Vec::new();
+        AscPullReqType::BitcoinEvidencePage(request)
+            .serialize(&mut bytes)
+            .unwrap();
+        assert_eq!(&bytes[..32], &[1; 32]);
+        assert_eq!(&bytes[32..64], &[2; 32]);
+        assert_eq!(&bytes[64..96], &[3; 32]);
+        assert_eq!(
+            &bytes[96..],
+            &(BITCOIN_EVIDENCE_PAGE_SIZE as u32).to_be_bytes()
+        );
+        assert_eq!(
+            BitcoinEvidencePageReq::deserialize(&mut bytes.as_slice()).unwrap(),
+            request
+        );
+        let mut invalid = request;
+        invalid.offset += 1;
+        assert!(!invalid.valid());
+        invalid.offset = BITCOIN_EVIDENCE_PAGE_SIZE as u32;
+        invalid.inclusion = [0; 32];
+        assert!(!invalid.valid());
     }
 }
 
@@ -334,6 +418,9 @@ pub struct AscPullReq {
 impl Display for AscPullReq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.req_type {
+            AscPullReqType::BitcoinEvidencePage(page) => {
+                write!(f, "\nbitcoin_evidence_offset:{}", page.offset)?;
+            }
             AscPullReqType::Blocks(blocks) => {
                 write!(
                     f,
@@ -425,6 +512,12 @@ impl AscPullReq {
                 AscPullReqType::BitcoinHeaders(BitcoinHeadersReqPayload::deserialize(&mut bytes)?)
             }
             AscPullPayloadId::BitcoinGossip => return Err(DeserializationError::InvalidData),
+            AscPullPayloadId::BitcoinEvidencePage => AscPullReqType::BitcoinEvidencePage(
+                BitcoinEvidencePageReq::deserialize(&mut bytes)?,
+            ),
+            AscPullPayloadId::BitcoinEvidencePageAck => {
+                return Err(DeserializationError::InvalidData);
+            }
         };
         Ok(Self { id, req_type })
     }
@@ -448,6 +541,7 @@ impl From<&AscPullReqType> for DetailType {
             AscPullReqType::Frontiers(_) => DetailType::Frontiers,
             AscPullReqType::BlocksRandom(_) => DetailType::Blocks,
             AscPullReqType::BitcoinHeaders(_) => DetailType::AscPullReq,
+            AscPullReqType::BitcoinEvidencePage(_) => DetailType::AscPullReq,
         }
     }
 }

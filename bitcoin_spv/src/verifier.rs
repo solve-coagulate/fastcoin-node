@@ -258,6 +258,34 @@ impl BitcoinSpvVerifier {
             )
     }
 
+    /// Read a range and its anchor from one active-chain snapshot.
+    pub fn anchored_active_headers(
+        &self,
+        anchor_height: u32,
+        anchor_hash: [u8; 32],
+        start: u32,
+        count: u16,
+    ) -> Option<([u8; 32], Vec<[u8; 80]>)> {
+        let headers = self
+            .headers
+            .lock()
+            .expect("Bitcoin header-chain mutex poisoned");
+        if headers
+            .active_hash(anchor_height)
+            .map(|h| h.to_byte_array())
+            != Some(anchor_hash)
+            || start == 0
+            || u64::from(start) + u64::from(count) > u64::from(anchor_height) + 1
+        {
+            return None;
+        }
+        let base = headers.active_hash(start - 1)?.to_byte_array();
+        let range = (0..count)
+            .map(|offset| headers.active_header_bytes(start + u32::from(offset)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((base, range))
+    }
+
     pub fn active_headers(&self, start_height: u32, count: u16) -> Vec<[u8; 80]> {
         let headers = self
             .headers
@@ -295,12 +323,21 @@ impl BitcoinSpvVerifier {
         evidence: &BitcoinEvidence,
         account_public_key: &[u8; 32],
     ) -> ClaimStatus {
+        self.verify_claim_with_tip(evidence, account_public_key).0
+    }
+
+    /// Return the verification result and tip from the same header snapshot.
+    pub fn verify_claim_with_tip(
+        &self,
+        evidence: &BitcoinEvidence,
+        account_public_key: &[u8; 32],
+    ) -> (ClaimStatus, u32) {
         let headers = self
             .headers
             .lock()
             .expect("Bitcoin header-chain mutex poisoned");
         let active_header = headers.verified_active_header(evidence.merkle_proof.block_height);
-        verify_claim_evidence(
+        let status = verify_claim_evidence(
             evidence,
             self.config.network,
             account_public_key,
@@ -308,7 +345,8 @@ impl BitcoinSpvVerifier {
             active_header.as_ref(),
             Some(headers.tip_height()),
             self.config.minimum_confirmations,
-        )
+        );
+        (status, headers.tip_height())
     }
 
     /// Verify Bitcoin evidence against this node's local header chain and bind
@@ -531,6 +569,24 @@ mod claim_verification_tests {
                 serialize(&header).try_into().unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn anchored_ranges_require_the_active_anchor_and_stay_within_it() {
+        let verifier = new_verifier(1);
+        let headers = mine_regtest_extension(3);
+        verifier
+            .with_active_extension_batch(&headers, NOW, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let anchor = verifier.tip_hash_bytes();
+        let (base, range) = verifier.anchored_active_headers(3, anchor, 2, 2).unwrap();
+        assert_eq!(Some(base), verifier.active_hash_bytes(1));
+        assert_eq!(range, headers[1..]);
+        assert!(verifier.anchored_active_headers(3, [9; 32], 2, 2).is_none());
+        assert!(verifier.anchored_active_headers(3, anchor, 2, 3).is_none());
+        assert!(verifier.anchored_active_headers(3, anchor, 0, 1).is_none());
     }
 
     #[test]

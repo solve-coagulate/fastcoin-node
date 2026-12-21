@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, mpsc::SyncSender},
 };
 
+use fastcoin_bitcoin_spv::BitcoinSpvConfig;
 use rsnano_messages::Message;
 use rsnano_network::ChannelId;
 use rsnano_network_protocol::MessageCallback;
@@ -16,6 +17,13 @@ use crate::{
     },
     working_path_for,
 };
+
+fn effective_bitcoin_spv_config(
+    network: NetworkType,
+    config: Option<BitcoinSpvConfig>,
+) -> Option<BitcoinSpvConfig> {
+    config.filter(|_| network.is_fastcoin())
+}
 
 #[derive(Default)]
 pub struct NodeCallbacks {
@@ -152,6 +160,11 @@ impl NodeBuilder {
             }
         };
 
+        let bitcoin_spv_config = effective_bitcoin_spv_config(
+            network_params.network.current_network,
+            bitcoin_spv_config,
+        );
+
         if let Some(spv_config) = &bitcoin_spv_config {
             spv_config.validate()?;
         }
@@ -170,5 +183,24 @@ impl NodeBuilder {
         };
 
         Ok(Node::new_with_args(args))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nano_toml_bitcoin_section_is_ignored_before_validation() {
+        let toml: DaemonToml =
+            toml::from_str("[node.bitcoin_spv]\nminimum_confirmations = 0\n").unwrap();
+        let mut config = DaemonConfig::new2(NetworkType::NanoTestNetwork, 2);
+        config.merge_toml(&toml);
+        let bitcoin_spv = config.bitcoin_spv.unwrap();
+
+        assert!(bitcoin_spv.validate().is_err());
+        assert!(
+            effective_bitcoin_spv_config(NetworkType::NanoTestNetwork, Some(bitcoin_spv)).is_none()
+        );
     }
 }

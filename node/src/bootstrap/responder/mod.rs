@@ -175,6 +175,7 @@ impl BootstrapResponder {
             AscPullReqType::BitcoinHeaders(i) => {
                 i.count > 0 && i.count <= BitcoinHeadersReqPayload::MAX_HEADERS
             }
+            AscPullReqType::BitcoinEvidencePage(i) => i.valid(),
         }
     }
 }
@@ -273,7 +274,9 @@ impl BootstrapResponderImpl {
             AscPullReqType::Frontiers(frontiers) => {
                 self.process_frontiers(any, message.id, frontiers)
             }
-            AscPullReqType::BlocksRandom(_) | AscPullReqType::BitcoinHeaders(_) => {
+            AscPullReqType::BlocksRandom(_)
+            | AscPullReqType::BitcoinHeaders(_)
+            | AscPullReqType::BitcoinEvidencePage(_) => {
                 unreachable!("Bitcoin P2P requests are handled by NetworkMessageProcessor")
             }
         }
@@ -474,7 +477,8 @@ impl BootstrapResponderImpl {
                     payload.headers.len() as u64,
                 );
             }
-            AscPullAckType::BitcoinGossip(payload) => {
+            AscPullAckType::BitcoinGossip(payload)
+            | AscPullAckType::BitcoinEvidencePage(payload) => {
                 self.stats.add_dir(
                     StatType::BootstrapServer,
                     DetailType::BitcoinEvidenceAck,

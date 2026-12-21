@@ -44,13 +44,14 @@ impl PersistentLedgerFixture {
     }
 
     fn open_ledger(&self) -> Ledger {
+        self.open_ledger_for(NetworkType::FastcoinTestNetwork)
+    }
+
+    fn open_ledger_for(&self, network: NetworkType) -> Ledger {
         let environment = LmdbEnvironmentFactory::default();
         LedgerBuilder::new(&self.database)
             .env_factory(&environment)
-            .constants(LedgerConstants::new(
-                WorkThresholds::none(),
-                NetworkType::FastcoinTestNetwork,
-            ))
+            .constants(LedgerConstants::new(WorkThresholds::none(), network))
             .config(LmdbConfig {
                 sync: SyncStrategy::Always,
                 max_databases: 128,
@@ -268,6 +269,38 @@ fn outpoint_key(
         transaction_id,
         output_index,
     }
+}
+
+#[test]
+fn nano_ledger_rejects_fastcoin_only_claim_operations() {
+    let fixture = PersistentLedgerFixture::new();
+    let ledger = fixture.open_ledger_for(NetworkType::NanoTestNetwork);
+    assert!(
+        ledger
+            .store
+            .env
+            .open_db(Some("fastcoin_bitcoin_headers"))
+            .is_err()
+    );
+    let read = ledger.store.begin_read();
+    assert!(ledger.bitcoin_available_supply(&read).is_err());
+
+    let key = PrivateKey::from(8100);
+    let (_verifier, claim) = claim_fixture(&key);
+    let block = claim_block(&key, &claim, 1);
+    let claims = HashMap::from([(block.hash(), claim)]);
+    assert!(
+        ledger
+            .process_batch_with_claims([(&block, BlockSource::Local)], &claims)
+            .is_err()
+    );
+
+    assert!(ledger
+        .process_batch_with_claims(
+            std::iter::empty::<(&Block, BlockSource)>(),
+            &HashMap::new(),
+        )
+        .is_ok());
 }
 
 #[test]
@@ -534,7 +567,7 @@ fn reincluded_transaction_keeps_separate_evidence_for_each_fastcoin_claim() {
 
 #[test]
 fn rollback_claim_removes_outpoint_reservation_without_pending_send() {
-    let ledger = Ledger::new_null();
+    let ledger = Ledger::new_null_for(NetworkType::FastcoinTestNetwork);
     let key = PrivateKey::from(8102);
     let (verifier, claim) = claim_fixture(&key);
     let block = claim_block(&key, &claim, 1);

@@ -21,7 +21,6 @@ use rsnano_store_lmdb::{
     ConfiguredPeersDatabaseBuilder, ConfiguredPendingDatabaseBuilder,
     ConfiguredRepWeightDatabaseBuilder, LedgerCache, LmdbStore, MemoryStats,
 };
-#[cfg(test)]
 use rsnano_types::NetworkType;
 #[cfg(feature = "ledger_snapshots")]
 use rsnano_types::SnapshotNumber;
@@ -33,7 +32,7 @@ use rsnano_utils::{
     container_info::{ContainerInfo, ContainerInfoProvider},
     stats::{DetailType, StatType, Stats},
 };
-use rsnano_work::WorkThresholds;
+use rsnano_work::{WORK_THRESHOLDS_STUB, WorkThresholds};
 
 use crate::{
     BlockRollbackPerformer, BlockSource, BootstrapWeights, BorrowingAnySet, BorrowingConfirmedSet,
@@ -44,6 +43,55 @@ use crate::{
     vote_verifier::VoteVerifier,
 };
 use rsnano_output_tracker::{OutputListenerMt, OutputTrackerMt};
+
+// Restore the caches if a write batch exits before its LMDB transaction commits.
+struct BatchCacheGuard<'a> {
+    ledger: &'a Ledger,
+    block_count: u64,
+    account_count: u64,
+    weights: HashMap<PublicKey, Amount>,
+    committed: bool,
+}
+
+impl<'a> BatchCacheGuard<'a> {
+    fn new(ledger: &'a Ledger) -> Self {
+        Self {
+            ledger,
+            block_count: ledger.block_count(),
+            account_count: ledger.account_count(),
+            weights: HashMap::new(),
+            committed: false,
+        }
+    }
+
+    fn remember(&mut self, rep: PublicKey) {
+        self.weights
+            .entry(rep)
+            .or_insert_with(|| self.ledger.rep_weights.inner().read().unwrap().weight(&rep));
+    }
+}
+
+impl Drop for BatchCacheGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let weights = self.ledger.rep_weights.inner();
+            let mut weights = weights.write().unwrap();
+            for (rep, weight) in &self.weights {
+                weights.put(*rep, *weight);
+            }
+            self.ledger
+                .store
+                .cache
+                .block_count
+                .store(self.block_count, Ordering::SeqCst);
+            self.ledger
+                .store
+                .cache
+                .account_count
+                .store(self.account_count, Ordering::SeqCst);
+        }
+    }
+}
 
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub enum BlockError {
@@ -121,6 +169,7 @@ pub struct NullLedgerBuilder {
     confirmation_height: ConfiguredConfirmationHeightDatabaseBuilder,
     min_rep_weight: Amount,
     bootstrap_weights_max_blocks: u64,
+    network: NetworkType,
 }
 
 impl NullLedgerBuilder {
@@ -136,6 +185,7 @@ impl NullLedgerBuilder {
             confirmation_height: ConfiguredConfirmationHeightDatabaseBuilder::new(),
             min_rep_weight: Amount::ZERO,
             bootstrap_weights_max_blocks: 0,
+            network: NetworkType::NanoDevNetwork,
         }
     }
 
@@ -220,6 +270,11 @@ impl NullLedgerBuilder {
         self
     }
 
+    pub fn network(mut self, network: NetworkType) -> Self {
+        self.network = network;
+        self
+    }
+
     pub fn finish(self) -> Ledger {
         let (block_index, block_data) = self.blocks.build();
         let env_builder = LmdbEnvironment::null_builder()
@@ -251,7 +306,7 @@ impl NullLedgerBuilder {
             RepWeightCache::with_bootstrap_weights(weights, ledger_cache, self.min_rep_weight);
         Ledger::new(
             env,
-            LedgerConstants::unit_test(),
+            LedgerConstants::new(WORK_THRESHOLDS_STUB.clone(), self.network),
             rep_weights_cache.into(),
             Stats::default().into(),
             1,
@@ -274,8 +329,7 @@ impl Ledger {
         .unwrap()
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_null_for(network: NetworkType) -> Self {
+    pub fn new_null_for(network: NetworkType) -> Self {
         Self::new(
             LmdbEnvironment::new_null(),
             LedgerConstants::new(WorkThresholds::none(), network),
@@ -299,7 +353,11 @@ impl Ledger {
         thread_count: usize,
         consistency_check: bool,
     ) -> anyhow::Result<Self> {
-        let mut store = LmdbStore::new(env)?;
+        let mut store = if constants.has_ledger_genesis {
+            LmdbStore::new(env)?
+        } else {
+            LmdbStore::new_with_bitcoin_spv(env)?
+        };
         store.cache = rep_weights.ledger_cache.clone();
 
         let rep_weights_updater = RepWeightsUpdater::new(store.rep_weight.clone(), &rep_weights);
@@ -436,6 +494,10 @@ impl Ledger {
     }
 
     pub(crate) fn bitcoin_claimed_supply(&self, txn: &dyn Transaction) -> anyhow::Result<Amount> {
+        anyhow::ensure!(
+            !self.constants.has_ledger_genesis,
+            "Bitcoin claims are unavailable on this network"
+        );
         let mut total = Amount::ZERO;
         for claim_hash in self.store.bitcoin_spv.claim_blocks(txn)? {
             let claim_hash = BlockHash::from_bytes(claim_hash);
@@ -708,6 +770,9 @@ impl Ledger {
         batch: impl IntoIterator<Item = (&'a Block, BlockSource)>,
         claims: Option<&HashMap<BlockHash, VerifiedClaim>>,
     ) -> anyhow::Result<Vec<ProcessResult>> {
+        if self.constants.has_ledger_genesis && claims.is_some_and(|claims| !claims.is_empty()) {
+            bail!("Bitcoin claims are unavailable on this network");
+        }
         let mut validation_results = Vec::new();
 
         // Validate blocks
@@ -735,6 +800,7 @@ impl Ledger {
         let mut processed = Vec::with_capacity(validation_results.len());
         {
             let mut txn = self.store.begin_write();
+            let mut cache_guard = BatchCacheGuard::new(self);
             for (result, block, source, verified_claim) in validation_results {
                 match result {
                     Ok(instructions) => {
@@ -786,6 +852,8 @@ impl Ledger {
                                 continue;
                             }
                         }
+                        cache_guard.remember(instructions.old_account_info.representative);
+                        cache_guard.remember(instructions.set_account_info.representative);
                         if let Some((saved_block, priority)) =
                             BlockInserter::new(self, &mut txn, block, &instructions).insert()
                         {
@@ -845,7 +913,8 @@ impl Ledger {
                     }
                 }
             }
-            txn.commit();
+            txn.try_commit()?;
+            cache_guard.committed = true;
         }
 
         if !processed.is_empty() {
@@ -1281,6 +1350,41 @@ impl RollbackResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aborted_batch_restores_cached_counts_and_weights() {
+        let ledger = Ledger::new_null();
+        let rep = PublicKey::from(123);
+        let old_blocks = ledger.block_count();
+        let old_accounts = ledger.account_count();
+        let old_weight = ledger.rep_weights.inner().read().unwrap().weight(&rep);
+        {
+            let mut guard = BatchCacheGuard::new(&ledger);
+            guard.remember(rep);
+            ledger
+                .rep_weights
+                .inner()
+                .write()
+                .unwrap()
+                .put(rep, Amount::raw(123));
+            ledger
+                .store
+                .cache
+                .block_count
+                .store(old_blocks + 1, Ordering::SeqCst);
+            ledger
+                .store
+                .cache
+                .account_count
+                .store(old_accounts + 1, Ordering::SeqCst);
+        }
+        assert_eq!(ledger.block_count(), old_blocks);
+        assert_eq!(ledger.account_count(), old_accounts);
+        assert_eq!(
+            ledger.rep_weights.inner().read().unwrap().weight(&rep),
+            old_weight
+        );
+    }
 
     #[test]
     fn builds_nulled_ledger() {

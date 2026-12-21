@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 /// Fastcoin protocol version that gates the new Bitcoin SPV messages.
-pub const FASTCOIN_SPV_PROTOCOL_VERSION: u8 = 0x16;
-const FASTCOIN_BASE_PROTOCOL_VERSION: u8 = 0x14;
+pub const FASTCOIN_SPV_PROTOCOL_VERSION: u8 = 0x17;
+const FASTCOIN_BASE_PROTOCOL_VERSION: u8 = 0x17;
 
 use rsnano_types::{
     NetworkType, ProtocolInfo,

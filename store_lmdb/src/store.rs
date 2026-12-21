@@ -52,10 +52,20 @@ pub struct LmdbStore {
 
 impl LmdbStore {
     pub fn new_null() -> Self {
-        Self::new(LmdbEnvironment::new_null()).unwrap()
+        Self::new_with_bitcoin_spv(LmdbEnvironment::new_null()).unwrap()
     }
 
+    /// Open the Nano ledger tables without adding Fastcoin Bitcoin tables.
     pub fn new(env: LmdbEnvironment) -> anyhow::Result<Self> {
+        Self::new_with_options(env, false)
+    }
+
+    /// Open the ledger tables and create Fastcoin Bitcoin SPV tables.
+    pub fn new_with_bitcoin_spv(env: LmdbEnvironment) -> anyhow::Result<Self> {
+        Self::new_with_options(env, true)
+    }
+
+    fn new_with_options(env: LmdbEnvironment, enable_bitcoin_spv: bool) -> anyhow::Result<Self> {
         Ok(Self {
             cache: Arc::new(LedgerCache::new()),
             block: LmdbBlockStore::new(&env)?,
@@ -68,7 +78,11 @@ impl LmdbStore {
             final_vote: LmdbFinalVoteStore::new(&env)?,
             successors: LmdbSuccessorStore::new(&env)?,
             version: LmdbVersionStore::new(&env)?,
-            bitcoin_spv: LmdbBitcoinSpvStore::new(&env)?,
+            bitcoin_spv: if enable_bitcoin_spv {
+                LmdbBitcoinSpvStore::new(&env)?
+            } else {
+                LmdbBitcoinSpvStore::new_null()
+            },
             #[cfg(feature = "ledger_snapshots")]
             forks: LmdbForksStore::new(&env)?,
             env,
@@ -111,6 +125,16 @@ mod tests {
     use super::*;
     use rsnano_nullable_lmdb::{EnvironmentFlags, EnvironmentOptions, LmdbEnvironmentFactory};
 
+    const BITCOIN_DATABASES: [&str; 7] = [
+        "fastcoin_bitcoin_headers",
+        "fastcoin_bitcoin_active",
+        "fastcoin_bitcoin_claims",
+        "fastcoin_bitcoin_claims_by_block",
+        "fastcoin_bitcoin_claim_evidence",
+        "fastcoin_bitcoin_evidence",
+        "fastcoin_bitcoin_candidates",
+    ];
+
     #[test]
     fn create_store() -> anyhow::Result<()> {
         let options = EnvironmentOptions {
@@ -121,6 +145,28 @@ mod tests {
         };
         let env = LmdbEnvironmentFactory::new_null().create(options)?;
         let _ = LmdbStore::new(env)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nano_store_does_not_create_bitcoin_databases() -> anyhow::Result<()> {
+        let store = LmdbStore::new(LmdbEnvironment::new_null())?;
+
+        for database_name in BITCOIN_DATABASES {
+            assert!(store.env.open_db(Some(database_name)).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn fastcoin_store_creates_bitcoin_databases() -> anyhow::Result<()> {
+        let store = LmdbStore::new_with_bitcoin_spv(LmdbEnvironment::new_null())?;
+
+        for database_name in BITCOIN_DATABASES {
+            assert!(store.env.open_db(Some(database_name)).is_ok());
+        }
+
         Ok(())
     }
 }

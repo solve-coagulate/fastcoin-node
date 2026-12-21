@@ -418,6 +418,18 @@ pub struct LmdbBitcoinSpvStore {
 }
 
 impl LmdbBitcoinSpvStore {
+    pub(crate) fn new_null() -> Self {
+        Self {
+            header_records: LmdbDatabase::new_null(10_001),
+            active_chain: LmdbDatabase::new_null(10_002),
+            claim_outpoints: LmdbDatabase::new_null(10_003),
+            claims_by_block: LmdbDatabase::new_null(10_004),
+            claim_evidence: LmdbDatabase::new_null(10_005),
+            evidence: LmdbDatabase::new_null(10_006),
+            candidates: LmdbDatabase::new_null(10_007),
+        }
+    }
+
     pub fn new(env: &LmdbEnvironment) -> anyhow::Result<Self> {
         Ok(Self {
             header_records: env.create_db(Some(HEADER_RECORDS_DB), DatabaseFlags::empty())?,

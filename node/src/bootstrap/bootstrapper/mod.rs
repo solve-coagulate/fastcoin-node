@@ -81,7 +81,9 @@ impl AscPullQuerySpec {
             },
             AscPullReqType::AccountInfo(_) => QueryType::AccountInfoByHash,
             AscPullReqType::Frontiers(_) => QueryType::Frontiers,
-            AscPullReqType::BlocksRandom(_) | AscPullReqType::BitcoinHeaders(_) => {
+            AscPullReqType::BlocksRandom(_)
+            | AscPullReqType::BitcoinHeaders(_)
+            | AscPullReqType::BitcoinEvidencePage(_) => {
                 unreachable!("Bitcoin P2P requests bypass the Fastcoin bootstrap query tracker")
             }
         }

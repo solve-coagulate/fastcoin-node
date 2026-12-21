@@ -1389,7 +1389,9 @@ mod tests {
         let sync = BitcoinProviderSync::new(
             &config,
             verifier,
-            Arc::new(Ledger::new_null()),
+            Arc::new(Ledger::new_null_for(
+                rsnano_types::NetworkType::FastcoinTestNetwork,
+            )),
             Arc::new(Mutex::new(())),
             UncheckedBlockReenqueuer::new_null(),
         )
@@ -1457,7 +1459,9 @@ mod tests {
             provider.clone(),
             Arc::new(vec![provider]),
             verifier,
-            Arc::new(Ledger::new_null()),
+            Arc::new(Ledger::new_null_for(
+                rsnano_types::NetworkType::FastcoinTestNetwork,
+            )),
             Arc::new(Mutex::new(())),
             cancellation,
             synchronized.clone(),
@@ -1482,7 +1486,9 @@ mod tests {
         let completion_order = Arc::new(Mutex::new(Vec::new()));
         fake.completion_order = Some(completion_order.clone());
         let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake)]));
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let synchronized = Arc::new(AtomicBool::new(false));
 
         sync_provider_pass(
@@ -1543,7 +1549,9 @@ mod tests {
                 provider.clone(),
                 Arc::new(vec![provider]),
                 verifier.clone(),
-                Arc::new(Ledger::new_null()),
+                Arc::new(Ledger::new_null_for(
+                    rsnano_types::NetworkType::FastcoinTestNetwork,
+                )),
                 Arc::new(Mutex::new(())),
                 CancellationToken::new(),
                 synchronized.clone(),
@@ -1677,7 +1685,9 @@ mod tests {
             FakeHeaderProvider::new(headers.clone()),
         )]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         sync_provider_batches(
             BitcoinNetwork::Regtest,
@@ -1740,7 +1750,9 @@ mod tests {
         fake_provider.later_fetch_completed = Some(later_fetch_completed.clone());
         let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake_provider)]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         let later_response = later_fetch_completed.notified();
         let sync = tokio::spawn(sync_provider_batches(
@@ -1806,7 +1818,9 @@ mod tests {
         fake_provider.fail_at = Some(2);
         let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake_provider)]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         let later_failure = later_fetch_completed.notified();
         let sync = tokio::spawn(sync_provider_batches(
@@ -1968,7 +1982,9 @@ mod tests {
         };
 
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let header_providers = Arc::new(create_header_providers(&config(vec![endpoint])).unwrap());
         assert_eq!(
             header_providers.len(),
@@ -2018,7 +2034,7 @@ mod tests {
             .map(|header| serialize(&header).try_into().unwrap())
             .collect::<Vec<[u8; 80]>>();
         let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
 
         let persisted = verifier
             .with_active_extension_batch(&raw_headers, NOW, |batch| {
@@ -2069,7 +2085,9 @@ mod tests {
             .into_iter()
             .map(|header| serialize(&header).try_into().unwrap())
             .collect();
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let observed_tip = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
         let request_started = Arc::new(Notify::new());
         let mut fake_provider = FakeHeaderProvider::new(headers);
@@ -2146,7 +2164,9 @@ mod tests {
         };
         let provider = Arc::new(FailoverBitcoinProvider::new(vec![Arc::new(fake_provider)]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let cancellation = CancellationToken::new();
         let sync = tokio::spawn(sync_provider_batches(
             BitcoinNetwork::Regtest,
@@ -2188,7 +2208,9 @@ mod tests {
             FakeHeaderProvider::new(vec![raw_header]),
         )]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         let result = sync_provider_batches(
             BitcoinNetwork::Regtest,
@@ -2235,7 +2257,9 @@ mod tests {
             Arc::new(FakeHeaderProvider::new(vec![valid])),
         ]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         sync_provider_batches(
             BitcoinNetwork::Regtest,
@@ -2269,7 +2293,9 @@ mod tests {
             Arc::new(FakeHeaderProvider::new(vec![right_parent])),
         ]));
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
 
         sync_provider_batches(
             BitcoinNetwork::Regtest,
@@ -2304,7 +2330,9 @@ mod tests {
             .map(|header| serialize(&header).try_into().unwrap())
             .collect::<Vec<[u8; 80]>>();
         let verifier = Arc::new(BitcoinSpvVerifier::new(config(Vec::new())).unwrap());
-        let ledger = Arc::new(Ledger::new_null());
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
         let staged = verifier
             .stage_header_record(&local_raw, 2_000_000_000)
             .unwrap();
@@ -2344,7 +2372,7 @@ mod tests {
         let first = mine_regtest_child(true);
         let raw_header: [u8; 80] = serialize(&first).try_into().unwrap();
         let verifier = BitcoinSpvVerifier::new(config(Vec::new())).unwrap();
-        let ledger = Ledger::new_null();
+        let ledger = Ledger::new_null_for(rsnano_types::NetworkType::FastcoinTestNetwork);
         let staged = verifier
             .stage_header_record(&raw_header, 2_000_000_000)
             .unwrap();
