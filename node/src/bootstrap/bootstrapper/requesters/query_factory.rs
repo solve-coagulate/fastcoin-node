@@ -73,6 +73,7 @@ impl QueryFactory {
             }
             AscPullReqType::Frontiers(_) => {}
             AscPullReqType::BlocksRandom(_)
+            | AscPullReqType::BitcoinHeaderRange(_)
             | AscPullReqType::BitcoinHeaders(_)
             | AscPullReqType::BitcoinEvidencePage(_) => {}
         }

@@ -98,6 +98,7 @@ impl RunningQuery {
                 0,
             ),
             AscPullReqType::BlocksRandom(_)
+            | AscPullReqType::BitcoinHeaderRange(_)
             | AscPullReqType::BitcoinHeaders(_)
             | AscPullReqType::BitcoinEvidencePage(_) => {
                 unreachable!("Bitcoin P2P requests bypass the Fastcoin bootstrap query tracker")
@@ -128,6 +129,7 @@ impl RunningQuery {
             AscPullAckType::Frontiers(_) => self.query_type == QueryType::Frontiers,
             AscPullAckType::BlocksRandom(_)
             | AscPullAckType::BlocksRandomEvidence(_)
+            | AscPullAckType::BitcoinHeaderRange(_)
             | AscPullAckType::BitcoinHeaders(_)
             | AscPullAckType::BitcoinGossip(_)
             | AscPullAckType::BitcoinEvidencePage(_) => false,

@@ -23,9 +23,9 @@ use rand::RngExt;
 use rsnano_messages::{
     AscPullAck, AscPullAckType, AscPullReq, AscPullReqType, BITCOIN_EVIDENCE_PAGE_SIZE,
     BitcoinAccountInventoryRequest, BitcoinAccountInventorySummary, BitcoinEvidencePageReq,
-    BitcoinGossipChunk, BitcoinGossipKind, BitcoinHeaderLocator, BitcoinHeadersAckPayload,
-    BitcoinHeadersReqPayload, BlocksAckPayload, BlocksRandomEvidencePayload,
-    BlocksRandomReqPayload, CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY,
+    BitcoinGossipChunk, BitcoinGossipKind, BitcoinHeaderLocator, BitcoinHeaderRangeReq,
+    BitcoinHeadersAckPayload, BitcoinHeadersReqPayload, BlocksAckPayload,
+    BlocksRandomEvidencePayload, BlocksRandomReqPayload, CAPABILITY_BITCOIN_ACCOUNT_DISCOVERY,
     CAPABILITY_BITCOIN_ACCOUNT_INVENTORY, CAPABILITY_BITCOIN_CANDIDATE_GOSSIP,
     CAPABILITY_BITCOIN_EVIDENCE_PAGES, CAPABILITY_BITCOIN_HEADERS, MAX_BITCOIN_EVIDENCE_PAGE_TOTAL,
     Message, NetworkFilter, encode_bitcoin_gossip_chunks,
@@ -76,6 +76,8 @@ pub struct NetworkMessageProcessor {
     message_sender: Arc<Mutex<MessageSender>>,
     outstanding_bitcoin_requests: Mutex<HashMap<u64, OutstandingBitcoinPeerRequest>>,
     bitcoin_evidence_pages: Mutex<HashMap<u64, EvidencePageTransfer>>,
+    header_range_session: Mutex<Option<HeaderRangeSession>>,
+    header_range_fallback: Mutex<HashMap<SocketAddrV6, Instant>>,
     served_evidence_pages: Mutex<HashMap<([u8; 32], [u8; 32]), (Arc<Vec<u8>>, Instant)>>,
     automatic_evidence_retries: Mutex<AutomaticEvidenceRetryCooldown>,
     pending_peer_evidence_dependencies: Mutex<HashMap<BlockHash, (u32, [u8; 32])>>,
@@ -191,6 +193,36 @@ impl Drop for BitcoinAccountSearchGuard {
 enum BitcoinPeerRequestKind {
     Evidence { txid: [u8; 32] },
     Headers,
+}
+
+const HEADER_RANGE_WORKERS: usize = 4;
+const HEADER_RANGE_MAX_WORKERS: usize = 16;
+
+// Keep one request outstanding near the tip and grow in groups during catch-up.
+fn header_range_window(remaining_headers: u64) -> usize {
+    let batches = remaining_headers.div_ceil(u64::from(BitcoinHeadersReqPayload::MAX_HEADERS));
+    if batches <= 1 {
+        return 1;
+    }
+    let batches = usize::try_from(batches).unwrap_or(usize::MAX);
+    batches
+        .div_ceil(HEADER_RANGE_WORKERS)
+        .saturating_mul(HEADER_RANGE_WORKERS)
+        .min(HEADER_RANGE_MAX_WORKERS)
+}
+const HEADER_RANGE_TIMEOUT: Duration = Duration::from_secs(5);
+// Avoid repeatedly disconnecting older peers while using locator synchronization.
+const HEADER_RANGE_FALLBACK: Duration = Duration::from_secs(3600);
+
+struct HeaderRangeSession {
+    channel_id: ChannelId,
+    peer_addr: SocketAddrV6,
+    anchor_height: u32,
+    anchor_hash: [u8; 32],
+    next_fetch: u32,
+    next_apply: u32,
+    pending: HashMap<u64, (u32, u16, Instant, ChannelId)>,
+    completed: BTreeMap<u32, BitcoinHeadersAckPayload>,
 }
 
 struct EvidencePageTransfer {
@@ -373,6 +405,9 @@ impl NetworkMessageProcessor {
         if self.bitcoin_spv.is_none() {
             return;
         }
+        if self.header_range_session.lock().unwrap().as_ref().is_some() {
+            return;
+        }
         if channel.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS == 0 {
             return;
         }
@@ -406,6 +441,262 @@ impl NetworkMessageProcessor {
                 .lock()
                 .unwrap()
                 .remove(&id);
+        }
+    }
+
+    fn serve_bitcoin_header_range(
+        &self,
+        id: u64,
+        request: BitcoinHeaderRangeReq,
+        channel: &Arc<Channel>,
+    ) {
+        let Some(verifier) = &self.bitcoin_spv else {
+            return;
+        };
+        if !request.valid()
+            || channel.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS == 0
+            || request.genesis != verifier.genesis_hash_bytes()
+        {
+            return;
+        }
+        // An empty response signals that the requested anchor is no longer active.
+        let (base_hash, headers) = verifier
+            .anchored_active_headers(
+                request.anchor_height,
+                request.anchor_hash,
+                request.start_height,
+                request.count,
+            )
+            .unwrap_or(([0; 32], Vec::new()));
+        let payload = BitcoinHeadersAckPayload {
+            bitcoin_genesis: request.genesis,
+            start_height: request.start_height,
+            base_hash,
+            tip_height: request.anchor_height,
+            tip_hash: request.anchor_hash,
+            headers,
+        };
+        self.message_sender.lock().unwrap().try_send(
+            channel,
+            &Message::AscPullAck(AscPullAck {
+                id,
+                pull_type: AscPullAckType::BitcoinHeaderRange(payload),
+            }),
+            TrafficType::Generic,
+        );
+    }
+
+    fn fill_header_range_window(
+        &self,
+        session: &mut HeaderRangeSession,
+        channel: &Arc<Channel>,
+    ) -> bool {
+        let remaining = u64::from(session.anchor_height) + 1 - u64::from(session.next_apply);
+        let window = header_range_window(remaining);
+        let mut peers = vec![channel.clone()];
+        peers.extend(
+            self.network
+                .read()
+                .unwrap()
+                .shuffled_channels(TrafficType::Generic)
+                .into_iter()
+                .filter(|peer| {
+                    peer.channel_id() != channel.channel_id()
+                        && peer.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS != 0
+                        && !self
+                            .header_range_fallback
+                            .lock()
+                            .unwrap()
+                            .get(&peer.peer_addr())
+                            .is_some_and(|until| *until > Instant::now())
+                }),
+        );
+        while session.next_fetch <= session.anchor_height
+            && session.pending.len() + session.completed.len() < window
+        {
+            let Some(peer) = peers
+                .iter()
+                .min_by_key(|peer| {
+                    session
+                        .pending
+                        .values()
+                        .filter(|(_, _, _, id)| *id == peer.channel_id())
+                        .count()
+                })
+                .filter(|peer| {
+                    session
+                        .pending
+                        .values()
+                        .filter(|(_, _, _, id)| *id == peer.channel_id())
+                        .count()
+                        < HEADER_RANGE_WORKERS
+                })
+            else {
+                break;
+            };
+            let start = session.next_fetch;
+            let count = (u64::from(session.anchor_height) + 1 - u64::from(start))
+                .min(u64::from(BitcoinHeadersReqPayload::MAX_HEADERS))
+                as u16;
+            let Some(verifier) = &self.bitcoin_spv else {
+                return false;
+            };
+            let id = self.next_bitcoin_request_id.fetch_add(1, Ordering::Relaxed);
+            let request = BitcoinHeaderRangeReq {
+                genesis: verifier.genesis_hash_bytes(),
+                anchor_height: session.anchor_height,
+                anchor_hash: session.anchor_hash,
+                start_height: start,
+                count,
+            };
+            if !self.message_sender.lock().unwrap().try_send(
+                peer,
+                &Message::AscPullReq(AscPullReq {
+                    id,
+                    req_type: AscPullReqType::BitcoinHeaderRange(request),
+                }),
+                TrafficType::Generic,
+            ) {
+                return false;
+            }
+            session
+                .pending
+                .insert(id, (start, count, Instant::now(), peer.channel_id()));
+            session.next_fetch = start.saturating_add(u32::from(count));
+            if session.next_fetch == u32::MAX {
+                break;
+            }
+        }
+        true
+    }
+
+    fn start_header_ranges(
+        &self,
+        channel: &Arc<Channel>,
+        tip_height: u32,
+        tip_hash: [u8; 32],
+    ) -> bool {
+        if channel.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS == 0 {
+            return false;
+        }
+        let Some(verifier) = &self.bitcoin_spv else {
+            return false;
+        };
+        let mut state = self.header_range_session.lock().unwrap();
+        if self
+            .header_range_fallback
+            .lock()
+            .unwrap()
+            .get(&channel.peer_addr())
+            .is_some_and(|until| *until > Instant::now())
+            || state.is_some()
+            || tip_height <= verifier.tip_height()
+        {
+            return false;
+        }
+        let start = verifier.tip_height().saturating_add(1);
+        let mut session = HeaderRangeSession {
+            channel_id: channel.channel_id(),
+            peer_addr: channel.peer_addr(),
+            anchor_height: tip_height,
+            anchor_hash: tip_hash,
+            next_fetch: start,
+            next_apply: start,
+            pending: HashMap::new(),
+            completed: BTreeMap::new(),
+        };
+        if !self.fill_header_range_window(&mut session, channel) {
+            return false;
+        }
+        *state = Some(session);
+        true
+    }
+
+    fn process_header_range(
+        &self,
+        id: u64,
+        payload: BitcoinHeadersAckPayload,
+        channel: &Arc<Channel>,
+    ) {
+        let mut state = self.header_range_session.lock().unwrap();
+        let Some(session) = state.as_mut() else {
+            return;
+        };
+        if !session
+            .pending
+            .get(&id)
+            .is_some_and(|(_, _, _, peer)| *peer == channel.channel_id())
+        {
+            return;
+        }
+        let Some((start, count, _, _)) = session.pending.remove(&id) else {
+            return;
+        };
+        let Some(verifier) = &self.bitcoin_spv else {
+            *state = None;
+            return;
+        };
+        if payload.bitcoin_genesis != verifier.genesis_hash_bytes()
+            || payload.tip_height != session.anchor_height
+            || payload.tip_hash != session.anchor_hash
+            || payload.start_height != start
+            || payload.headers.len() != usize::from(count)
+        {
+            *state = None;
+            self.header_range_fallback
+                .lock()
+                .unwrap()
+                .insert(channel.peer_addr(), Instant::now() + HEADER_RANGE_FALLBACK);
+            drop(state);
+            self.request_headers_from_peer(channel);
+            return;
+        }
+        session.completed.insert(start, payload);
+        let mut failed = false;
+        while let Some(batch) = session.completed.remove(&session.next_apply) {
+            let _update = self.header_update_lock.lock().unwrap();
+            if verifier.tip_height().checked_add(1) != Some(batch.start_height)
+                || verifier.tip_hash_bytes() != batch.base_hash
+            {
+                failed = true;
+                break;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            match verifier.with_active_extension_batch(&batch.headers, now, |validated| {
+                crate::bitcoin_provider_sync::persist_header_extension_batch(
+                    &self.ledger,
+                    validated,
+                    &batch.headers,
+                )
+            }) {
+                Ok(Some(Ok(()))) => session.next_apply = verifier.tip_height().saturating_add(1),
+                _ => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if !failed && !self.fill_header_range_window(session, channel) {
+            failed = true;
+        }
+        let done = session.next_apply > session.anchor_height;
+        if done && verifier.tip_hash_bytes() != session.anchor_hash {
+            failed = true;
+        }
+        if done || failed {
+            *state = None;
+            if failed {
+                self.header_range_fallback
+                    .lock()
+                    .unwrap()
+                    .insert(channel.peer_addr(), Instant::now() + HEADER_RANGE_FALLBACK);
+            }
+            drop(state);
+            self.wake_peer_evidence_dependencies();
+            self.request_headers_from_peer(channel);
         }
     }
 
@@ -690,6 +981,53 @@ impl NetworkMessageProcessor {
                 return;
             }
             *last_check = now;
+        }
+        self.header_range_fallback
+            .lock()
+            .unwrap()
+            .retain(|_, until| *until > now);
+        let live_channels = self
+            .network
+            .read()
+            .unwrap()
+            .shuffled_channels(TrafficType::Generic)
+            .into_iter()
+            .map(|c| c.channel_id())
+            .collect::<HashSet<_>>();
+        let timed_out_range = {
+            let mut state = self.header_range_session.lock().unwrap();
+            if state.as_ref().is_some_and(|s| {
+                !live_channels.contains(&s.channel_id)
+                    || s.pending.values().any(|(_, _, sent, peer)| {
+                        !live_channels.contains(peer)
+                            || now.duration_since(*sent) >= HEADER_RANGE_TIMEOUT
+                    })
+            }) {
+                state.take().map(|s| (s.channel_id, s.peer_addr))
+            } else {
+                None
+            }
+        };
+        if let Some((channel_id, peer_addr)) = timed_out_range {
+            self.header_range_fallback
+                .lock()
+                .unwrap()
+                .insert(peer_addr, now + HEADER_RANGE_FALLBACK);
+            let channel = self
+                .network
+                .read()
+                .unwrap()
+                .shuffled_channels(TrafficType::Generic)
+                .into_iter()
+                .find(|c| c.channel_id() == channel_id);
+            if let Some(channel) = channel {
+                self.header_range_fallback
+                    .lock()
+                    .unwrap()
+                    .insert(channel.peer_addr(), now + HEADER_RANGE_FALLBACK);
+                // Retry using the established locator protocol for older peers.
+                self.request_headers_from_peer(&channel);
+            }
         }
         let expired = {
             let mut pages = self.bitcoin_evidence_pages.lock().unwrap();
@@ -4274,6 +4612,17 @@ impl NetworkMessageProcessor {
                     return true;
                 }
                 self.wake_peer_evidence_dependencies();
+                if !batch_persistence_failed
+                    && accepted_tip
+                    && payload.tip_height > verifier.tip_height()
+                    && self.start_header_ranges(channel, payload.tip_height, payload.tip_hash)
+                {
+                    self.finish_bitcoin_peer_request(response.id);
+                    if let Some(id) = prefetched.take() {
+                        self.finish_bitcoin_peer_request(id);
+                    }
+                    return true;
+                }
                 if batch_persistence_failed {
                     self.defer_bitcoin_peer_request(response.id);
                 } else if payload.headers.len() == BitcoinHeadersAckPayload::MAX_HEADERS {
@@ -4705,6 +5054,7 @@ impl NetworkMessageProcessor {
             AscPullAckType::AccountInfo(_)
             | AscPullAckType::Frontiers(_)
             | AscPullAckType::BitcoinHeaders(_)
+            | AscPullAckType::BitcoinHeaderRange(_)
             | AscPullAckType::BitcoinGossip(_)
             | AscPullAckType::BitcoinEvidencePage(_) => {}
         }
@@ -4750,6 +5100,8 @@ impl NetworkMessageProcessor {
             message_sender,
             outstanding_bitcoin_requests: Mutex::new(HashMap::new()),
             bitcoin_evidence_pages: Mutex::new(HashMap::new()),
+            header_range_session: Mutex::new(None),
+            header_range_fallback: Mutex::new(HashMap::new()),
             served_evidence_pages: Mutex::new(HashMap::new()),
             automatic_evidence_retries: Mutex::new(AutomaticEvidenceRetryCooldown::default()),
             pending_peer_evidence_dependencies: Mutex::new(HashMap::new()),
@@ -4914,6 +5266,9 @@ impl NetworkMessageProcessor {
             }
             Message::TelemetryAck(ack) => self.telemetry.process(&ack, channel),
             Message::AscPullReq(req) => match req.req_type.clone() {
+                AscPullReqType::BitcoinHeaderRange(request) => {
+                    self.serve_bitcoin_header_range(req.id, request, channel);
+                }
                 AscPullReqType::BitcoinEvidencePage(request) => {
                     self.serve_bitcoin_evidence_page(req.id, request, channel);
                 }
@@ -4928,6 +5283,10 @@ impl NetworkMessageProcessor {
                 }
             },
             Message::AscPullAck(ack) => {
+                if let AscPullAckType::BitcoinHeaderRange(payload) = ack.pull_type {
+                    self.process_header_range(ack.id, payload, channel);
+                    return;
+                }
                 if matches!(ack.pull_type, AscPullAckType::BitcoinGossip(_)) {
                     self.process_bitcoin_gossip_ack(ack, channel);
                     return;
@@ -7572,6 +7931,17 @@ mod bitcoin_account_discovery_tests {
 #[cfg(test)]
 mod bitcoin_header_peer_tests {
     use super::*;
+
+    #[test]
+    fn range_window_shrinks_near_tip() {
+        assert_eq!(header_range_window(0), 1);
+        assert_eq!(header_range_window(700), 1);
+        assert_eq!(header_range_window(701), 4);
+        assert_eq!(header_range_window(2800), 4);
+        assert_eq!(header_range_window(2801), 8);
+        assert_eq!(header_range_window(11200), 16);
+        assert_eq!(header_range_window(1_000_000), 16);
+    }
     use bitcoin::{
         Network as BitcoinNetworkType, TxMerkleNode,
         block::{Header, Version},
@@ -7652,6 +8022,11 @@ mod bitcoin_header_peer_tests {
 
         let channel = Arc::new(Channel::new_test_instance());
         channel.set_remote_capabilities(CAPABILITY_BITCOIN_HEADERS);
+        // Exercise the legacy locator path independently of range negotiation.
+        processor.header_range_fallback.lock().unwrap().insert(
+            channel.peer_addr(),
+            Instant::now() + Duration::from_secs(300),
+        );
         const REQUEST_ID: u64 = 42;
         processor
             .outstanding_bitcoin_requests

@@ -19,6 +19,7 @@ pub enum AscPullAckType {
     BlocksRandom(BlocksAckPayload),
     BlocksRandomEvidence(BlocksRandomEvidencePayload),
     BitcoinHeaders(BitcoinHeadersAckPayload),
+    BitcoinHeaderRange(BitcoinHeadersAckPayload),
     BitcoinGossip(BlocksRandomEvidencePayload),
     BitcoinEvidencePage(BlocksRandomEvidencePayload),
     AccountInfo(AccountInfoAckPayload),
@@ -56,6 +57,7 @@ impl AscPullAck {
             AscPullAckType::BlocksRandom(_) => AscPullPayloadId::BlocksRandom,
             AscPullAckType::BlocksRandomEvidence(_) => AscPullPayloadId::BlocksRandomEvidence,
             AscPullAckType::BitcoinHeaders(_) => AscPullPayloadId::BitcoinHeaders,
+            AscPullAckType::BitcoinHeaderRange(_) => AscPullPayloadId::BitcoinHeaderRangeAck,
             AscPullAckType::BitcoinGossip(_) => AscPullPayloadId::BitcoinGossip,
             AscPullAckType::BitcoinEvidencePage(_) => AscPullPayloadId::BitcoinEvidencePageAck,
             AscPullAckType::AccountInfo(_) => AscPullPayloadId::AccountInfo,
@@ -88,7 +90,8 @@ impl AscPullAck {
             AscPullAckType::Blocks(blocks) => blocks.serialize(writer),
             AscPullAckType::BlocksRandom(blocks) => blocks.serialize(writer),
             AscPullAckType::BlocksRandomEvidence(evidence) => evidence.serialize(writer),
-            AscPullAckType::BitcoinHeaders(headers) => headers.serialize(writer),
+            AscPullAckType::BitcoinHeaders(headers)
+            | AscPullAckType::BitcoinHeaderRange(headers) => headers.serialize(writer),
             AscPullAckType::BitcoinGossip(gossip) => gossip.serialize(writer),
             AscPullAckType::BitcoinEvidencePage(page) => page.serialize(writer),
             AscPullAckType::AccountInfo(account_info) => account_info.serialize(writer),
@@ -127,6 +130,10 @@ impl AscPullAck {
                 let payload = BlocksRandomEvidencePayload::deserialize(&mut bytes)?;
                 AscPullAckType::BitcoinGossip(payload)
             }
+            AscPullPayloadId::BitcoinHeaderRangeAck => AscPullAckType::BitcoinHeaderRange(
+                BitcoinHeadersAckPayload::deserialize(&mut bytes)?,
+            ),
+            AscPullPayloadId::BitcoinHeaderRange => return Err(DeserializationError::InvalidData),
             AscPullPayloadId::BitcoinEvidencePageAck => AscPullAckType::BitcoinEvidencePage(
                 BlocksRandomEvidencePayload::deserialize(&mut bytes)?,
             ),
@@ -184,7 +191,8 @@ impl Display for AscPullAck {
                     evidence.evidence_records.len()
                 )?;
             }
-            AscPullAckType::BitcoinHeaders(headers) => {
+            AscPullAckType::BitcoinHeaders(headers)
+            | AscPullAckType::BitcoinHeaderRange(headers) => {
                 write!(f, "\nbitcoin_headers:{}", headers.headers.len())?;
             }
             AscPullAckType::BitcoinGossip(gossip) => {
@@ -526,7 +534,9 @@ impl From<&AscPullAckType> for DetailType {
             AscPullAckType::BlocksRandom(_) | AscPullAckType::BlocksRandomEvidence(_) => {
                 DetailType::Blocks
             }
-            AscPullAckType::BitcoinHeaders(_) => DetailType::BitcoinHeadersAck,
+            AscPullAckType::BitcoinHeaders(_) | AscPullAckType::BitcoinHeaderRange(_) => {
+                DetailType::BitcoinHeadersAck
+            }
             AscPullAckType::BitcoinGossip(_) => DetailType::BitcoinEvidenceAck,
             AscPullAckType::BitcoinEvidencePage(_) => DetailType::BitcoinEvidenceAck,
             AscPullAckType::AccountInfo(_) => DetailType::AccountInfo,

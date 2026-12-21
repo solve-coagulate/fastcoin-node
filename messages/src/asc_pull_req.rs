@@ -26,6 +26,8 @@ pub enum AscPullPayloadId {
     BitcoinGossip = 0x8,
     BitcoinEvidencePage = 0x9,
     BitcoinEvidencePageAck = 0xA,
+    BitcoinHeaderRange = 0xB,
+    BitcoinHeaderRangeAck = 0xC,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -37,6 +39,7 @@ pub enum AscPullReqType {
     BlocksRandom(BlocksRandomReqPayload),
     BitcoinHeaders(BitcoinHeadersReqPayload),
     BitcoinEvidencePage(BitcoinEvidencePageReq),
+    BitcoinHeaderRange(BitcoinHeaderRangeReq),
 }
 
 impl AscPullReqType {
@@ -58,6 +61,7 @@ impl AscPullReqType {
             AscPullReqType::Frontiers(i) => i.serialize(writer),
             AscPullReqType::BlocksRandom(i) => i.serialize(writer),
             AscPullReqType::BitcoinHeaders(i) => i.serialize(writer),
+            AscPullReqType::BitcoinHeaderRange(i) => i.serialize(writer),
             AscPullReqType::BitcoinEvidencePage(i) => {
                 writer.write_all(&i.genesis)?;
                 writer.write_all(&i.txid)?;
@@ -75,7 +79,64 @@ impl AscPullReqType {
             AscPullReqType::BlocksRandom(_) => AscPullPayloadId::BlocksRandom,
             AscPullReqType::BitcoinHeaders(_) => AscPullPayloadId::BitcoinHeaders,
             AscPullReqType::BitcoinEvidencePage(_) => AscPullPayloadId::BitcoinEvidencePage,
+            AscPullReqType::BitcoinHeaderRange(_) => AscPullPayloadId::BitcoinHeaderRange,
         }
+    }
+}
+
+/// An anchored range of candidate headers. The anchor must remain on the
+/// serving node's active chain throughout the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BitcoinHeaderRangeReq {
+    pub genesis: [u8; 32],
+    pub anchor_height: u32,
+    pub anchor_hash: [u8; 32],
+    pub start_height: u32,
+    pub count: u16,
+}
+
+impl BitcoinHeaderRangeReq {
+    pub fn valid(&self) -> bool {
+        self.genesis != [0; 32]
+            && self.anchor_hash != [0; 32]
+            && self.count > 0
+            && self.count <= BitcoinHeadersReqPayload::MAX_HEADERS
+            && self.start_height > 0
+            && u64::from(self.start_height) + u64::from(self.count)
+                <= u64::from(self.anchor_height) + 1
+    }
+
+    fn serialize(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        if !self.valid() {
+            return Err(std::io::Error::other("invalid Bitcoin header range"));
+        }
+        writer.write_all(&self.genesis)?;
+        writer.write_all(&self.anchor_height.to_be_bytes())?;
+        writer.write_all(&self.anchor_hash)?;
+        writer.write_all(&self.start_height.to_be_bytes())?;
+        writer.write_all(&self.count.to_be_bytes())
+    }
+
+    fn deserialize(reader: &mut impl Read) -> Result<Self, DeserializationError> {
+        let mut genesis = [0; 32];
+        let mut anchor_hash = [0; 32];
+        reader.read_exact(&mut genesis)?;
+        let anchor_height = rsnano_types::read_u32_be(reader)?;
+        reader.read_exact(&mut anchor_hash)?;
+        let start_height = rsnano_types::read_u32_be(reader)?;
+        let mut count = [0; 2];
+        reader.read_exact(&mut count)?;
+        let request = Self {
+            genesis,
+            anchor_height,
+            anchor_hash,
+            start_height,
+            count: u16::from_be_bytes(count),
+        };
+        if !request.valid() {
+            return Err(DeserializationError::InvalidData);
+        }
+        Ok(request)
     }
 }
 
@@ -120,6 +181,54 @@ impl BitcoinEvidencePageReq {
 #[cfg(test)]
 mod evidence_page_tests {
     use super::*;
+
+    #[test]
+    fn header_range_wire_format_and_bounds() {
+        let request = BitcoinHeaderRangeReq {
+            genesis: [1; 32],
+            anchor_height: 1400,
+            anchor_hash: [2; 32],
+            start_height: 701,
+            count: 700,
+        };
+        let mut bytes = Vec::new();
+        request.serialize(&mut bytes).unwrap();
+        assert_eq!(&bytes[32..36], &1400u32.to_be_bytes());
+        assert_eq!(&bytes[68..72], &701u32.to_be_bytes());
+        assert_eq!(&bytes[72..], &700u16.to_be_bytes());
+        assert_eq!(
+            BitcoinHeaderRangeReq::deserialize(&mut bytes.as_slice()).unwrap(),
+            request
+        );
+        assert!(
+            !BitcoinHeaderRangeReq {
+                count: 701,
+                ..request
+            }
+            .valid()
+        );
+        assert!(
+            !BitcoinHeaderRangeReq {
+                start_height: 702,
+                ..request
+            }
+            .valid()
+        );
+        assert!(
+            !BitcoinHeaderRangeReq {
+                anchor_hash: [0; 32],
+                ..request
+            }
+            .valid()
+        );
+        assert!(
+            !BitcoinHeaderRangeReq {
+                start_height: 0,
+                ..request
+            }
+            .valid()
+        );
+    }
 
     #[test]
     fn page_request_matches_cpp_wire_format() {
@@ -418,6 +527,11 @@ pub struct AscPullReq {
 impl Display for AscPullReq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.req_type {
+            AscPullReqType::BitcoinHeaderRange(range) => write!(
+                f,
+                "\nbitcoin_header_range:{}+{}",
+                range.start_height, range.count
+            )?,
             AscPullReqType::BitcoinEvidencePage(page) => {
                 write!(f, "\nbitcoin_evidence_offset:{}", page.offset)?;
             }
@@ -515,6 +629,12 @@ impl AscPullReq {
             AscPullPayloadId::BitcoinEvidencePage => AscPullReqType::BitcoinEvidencePage(
                 BitcoinEvidencePageReq::deserialize(&mut bytes)?,
             ),
+            AscPullPayloadId::BitcoinHeaderRange => {
+                AscPullReqType::BitcoinHeaderRange(BitcoinHeaderRangeReq::deserialize(&mut bytes)?)
+            }
+            AscPullPayloadId::BitcoinHeaderRangeAck => {
+                return Err(DeserializationError::InvalidData);
+            }
             AscPullPayloadId::BitcoinEvidencePageAck => {
                 return Err(DeserializationError::InvalidData);
             }
@@ -541,7 +661,9 @@ impl From<&AscPullReqType> for DetailType {
             AscPullReqType::Frontiers(_) => DetailType::Frontiers,
             AscPullReqType::BlocksRandom(_) => DetailType::Blocks,
             AscPullReqType::BitcoinHeaders(_) => DetailType::AscPullReq,
-            AscPullReqType::BitcoinEvidencePage(_) => DetailType::AscPullReq,
+            AscPullReqType::BitcoinEvidencePage(_) | AscPullReqType::BitcoinHeaderRange(_) => {
+                DetailType::AscPullReq
+            }
         }
     }
 }
