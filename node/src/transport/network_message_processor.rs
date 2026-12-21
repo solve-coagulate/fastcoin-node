@@ -214,6 +214,34 @@ const HEADER_RANGE_TIMEOUT: Duration = Duration::from_secs(5);
 // Avoid repeatedly disconnecting older peers while using locator synchronization.
 const HEADER_RANGE_FALLBACK: Duration = Duration::from_secs(3600);
 
+// Select only a contiguous prefix of complete ranges for one atomic write.
+fn ready_header_ranges(
+    completed: &BTreeMap<u32, BitcoinHeadersAckPayload>,
+    start: u32,
+    anchor: u32,
+) -> Vec<u32> {
+    const COMMIT_RANGES: usize = 4;
+    let mut next = u64::from(start);
+    let mut starts = Vec::new();
+    while let Ok(height) = u32::try_from(next) {
+        let Some(batch) = completed.get(&height) else {
+            break;
+        };
+        if batch.headers.is_empty() {
+            break;
+        }
+        starts.push(height);
+        next += batch.headers.len() as u64;
+        if starts.len() == COMMIT_RANGES || next > u64::from(anchor) {
+            break;
+        }
+    }
+    if starts.len() < COMMIT_RANGES && next <= u64::from(anchor) {
+        starts.clear();
+    }
+    starts
+}
+
 struct HeaderRangeSession {
     channel_id: ChannelId,
     peer_addr: SocketAddrV6,
@@ -685,21 +713,17 @@ impl NetworkMessageProcessor {
         }
         session.completed.insert(start, payload);
         let mut failed = false;
-        const COMMIT_RANGES: usize = 4;
         loop {
-            let mut next = session.next_apply;
-            let mut starts = Vec::new();
-            while let Some(batch) = session.completed.get(&next) {
-                starts.push(next);
-                next = next.saturating_add(batch.headers.len() as u32);
-                if starts.len() == COMMIT_RANGES || next > session.anchor_height {
-                    break;
-                }
-            }
-            if starts.is_empty() || (starts.len() < COMMIT_RANGES && next <= session.anchor_height)
-            {
+            let starts = ready_header_ranges(
+                &session.completed,
+                session.next_apply,
+                session.anchor_height,
+            );
+            if starts.is_empty() {
                 break;
             }
+            let next = u64::from(*starts.last().unwrap())
+                + session.completed[starts.last().unwrap()].headers.len() as u64;
             let _update = self.header_update_lock.lock().unwrap();
             let first = &session.completed[&starts[0]];
             if verifier.tip_height().checked_add(1) != Some(first.start_height)
@@ -727,7 +751,8 @@ impl NetworkMessageProcessor {
                 parent = hash;
                 headers.extend(batch.headers);
             }
-            if failed || (next > session.anchor_height && parent != session.anchor_hash) {
+            if failed || (next > u64::from(session.anchor_height) && parent != session.anchor_hash)
+            {
                 failed = true;
                 break;
             }
@@ -8011,6 +8036,134 @@ mod bitcoin_account_discovery_tests {
 #[cfg(test)]
 mod bitcoin_header_peer_tests {
     use super::*;
+
+    #[test]
+    fn range_groups_wait_for_gaps_and_flush_short_final_group() {
+        let mut completed = BTreeMap::new();
+        let batch = |start, count| BitcoinHeadersAckPayload {
+            bitcoin_genesis: [1; 32],
+            start_height: start,
+            base_hash: [2; 32],
+            tip_height: 3000,
+            tip_hash: [3; 32],
+            headers: vec![[0; 80]; count],
+        };
+        completed.insert(701, batch(701, 700));
+        completed.insert(1401, batch(1401, 700));
+        completed.insert(2101, batch(2101, 700));
+        assert!(ready_header_ranges(&completed, 1, 3000).is_empty());
+        completed.insert(1, batch(1, 700));
+        assert_eq!(
+            ready_header_ranges(&completed, 1, 3000),
+            vec![1, 701, 1401, 2101]
+        );
+        for start in [1, 701, 1401, 2101] {
+            completed.remove(&start);
+        }
+        completed.insert(2801, batch(2801, 200));
+        assert_eq!(ready_header_ranges(&completed, 2801, 3000), vec![2801]);
+        completed.insert(2801, batch(2801, 0));
+        assert!(ready_header_ranges(&completed, 2801, 3000).is_empty());
+    }
+
+    #[test]
+    fn range_response_rejects_wrong_peer_and_mismatched_anchor() {
+        let ledger = Arc::new(Ledger::new_null_for(
+            rsnano_types::NetworkType::FastcoinTestNetwork,
+        ));
+        let verifier = Arc::new(
+            BitcoinSpvVerifier::new(BitcoinSpvConfig {
+                network: BitcoinNetwork::Regtest,
+                minimum_confirmations: 1,
+                provider_endpoints: Vec::new(),
+                discover_providers: false,
+                use_discovered_providers_for_evidence: false,
+            })
+            .unwrap(),
+        );
+        let processor = NetworkMessageProcessor::new(
+            Stats::default().into(),
+            RwLock::new(Network::new_null()).into(),
+            NetworkFilter::default().into(),
+            Arc::new(BlockProcessorQueue::default()),
+            Mutex::new(WalletRepresentatives::new_null()).into(),
+            RequestAggregator::new_null().into(),
+            VoteProcessorQueue::new_null().into(),
+            Telemetry::new_null().into(),
+            BootstrapResponder::new_null().into(),
+            Bootstrapper::new_null().into(),
+            WorkThresholds::new_stub(),
+            ledger.clone(),
+            Some(verifier.clone()),
+            None,
+            UncheckedBlockReenqueuer::new_null(),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(MessageSender::new_null())),
+            #[cfg(feature = "ledger_snapshots")]
+            LedgerSnapshots::new_null().into(),
+        );
+        let peer = Arc::new(Channel::new_test_instance());
+        let other = Arc::new(Channel::new_test_instance_with_id(43));
+        let genesis =
+            bitcoin::blockdata::constants::genesis_block(BitcoinNetworkType::Regtest).header;
+        let mut candidate = Header {
+            version: Version::from_consensus(1),
+            prev_blockhash: genesis.block_hash(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: genesis.time + 600,
+            bits: genesis.bits,
+            nonce: 0,
+        };
+        while candidate.validate_pow(candidate.target()).is_err() {
+            candidate.nonce += 1;
+        }
+        let raw: [u8; 80] = serialize(&candidate).try_into().unwrap();
+        let mut pending = HashMap::new();
+        pending.insert(
+            1,
+            (1, 1, Instant::now(), peer.channel_id(), peer.peer_addr()),
+        );
+        *processor.header_range_session.lock().unwrap() = Some(HeaderRangeSession {
+            channel_id: peer.channel_id(),
+            peer_addr: peer.peer_addr(),
+            anchor_height: 1,
+            anchor_hash: [9; 32],
+            next_fetch: 2,
+            next_apply: 1,
+            pending,
+            completed: BTreeMap::new(),
+        });
+        let payload = BitcoinHeadersAckPayload {
+            bitcoin_genesis: verifier.genesis_hash_bytes(),
+            start_height: 1,
+            base_hash: verifier.tip_hash_bytes(),
+            tip_height: 1,
+            tip_hash: [9; 32],
+            headers: vec![raw],
+        };
+        processor.process_header_range(1, payload.clone(), &other);
+        assert!(
+            processor
+                .header_range_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pending
+                .contains_key(&1)
+        );
+        processor.process_header_range(1, payload, &peer);
+        assert_eq!(verifier.tip_height(), 0);
+        assert!(
+            ledger
+                .store
+                .bitcoin_spv
+                .get_active_tip(&ledger.store.begin_read())
+                .unwrap()
+                .is_none()
+        );
+        assert!(processor.header_range_session.lock().unwrap().is_none());
+    }
 
     #[test]
     fn range_window_shrinks_near_tip() {
