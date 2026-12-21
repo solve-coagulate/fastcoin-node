@@ -36,6 +36,7 @@ constexpr uint32_t default_header_batch{ 2000 };
 constexpr uint32_t max_header_batches_per_sync{ 100 };
 constexpr std::size_t max_header_fetches_per_peer{ 4 };
 constexpr std::size_t max_parallel_header_fetches{ 16 };
+constexpr std::size_t max_discovered_spv_attempts{ 12 };
 constexpr std::size_t max_parallel_claim_lookups{ 4 };
 constexpr std::size_t max_signed_accounts_per_sync{ 8 };
 constexpr std::size_t max_bitcoin_transactions_per_account_per_sync{ 16 };
@@ -1140,6 +1141,13 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		}
 	}
 
+	if (start_height > source_tip_height)
+	{
+		if (!previous_source_tip || previous_source_tip->hash != source_tip_hash)
+			throw std::runtime_error{ "Electrum tip did not match stored Bitcoin headers" };
+		return;
+	}
+
 	// Fetch independent ranges concurrently. Each worker owns its Electrum
 	// connection and the writer consumes results in height order.
 	struct header_source
@@ -1168,20 +1176,15 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	};
 	if (sources.empty ())
 		add_source (server);
-	for (auto const & endpoint : config.fastcoin_bitcoin_spv_servers)
-	{
-		if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
-			break;
-		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
-			break;
+	auto consider_source = [&] (std::string const & endpoint) {
 		if (endpoint == server || std::any_of (sources.begin (), sources.end (), [&] (auto const & source) { return source.server == endpoint; }))
-			continue;
+			return;
 		try
 		{
 			auto const tip = electrum_call (endpoint, "blockchain.headers.subscribe", "[]", config.fastcoin_bitcoin_spv_timeout_ms);
 			auto raw = decode_hex_bytes (electrum_string (tip.get_child ("hex")), 80);
 			if (electrum_uint (tip, "height") != source_tip_height || !raw || raw->size () != 80)
-				continue;
+				return;
 			nano::store::ledger::fastcoin_bitcoin_raw_header header{};
 			std::copy (raw->begin (), raw->end (), header.begin ());
 			if (nano::store::ledger::fastcoin_bitcoin_header_hash (header) == source_tip_hash)
@@ -1189,6 +1192,58 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		}
 		catch (std::exception const &)
 		{
+		}
+	};
+	for (auto const & endpoint : config.fastcoin_bitcoin_spv_servers)
+	{
+		if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
+			break;
+		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+			break;
+		consider_source (endpoint);
+	}
+	// Peer advertisements are untrusted hints. Limit connection attempts and
+	// accept only TCP endpoints on the same advertised tip.
+	if (uint64_t{ source_tip_height } + 1 > default_header_batch && sources.size () < max_parallel_header_fetches / max_header_fetches_per_peer)
+	{
+		try
+		{
+			auto const peers = electrum_call (server, "server.peers.subscribe", "[]", config.fastcoin_bitcoin_spv_timeout_ms);
+			std::size_t attempts{};
+			for (auto const & entry : peers)
+			{
+				if (attempts >= max_discovered_spv_attempts || sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+					break;
+				auto const & fields = entry.second;
+				if (fields.size () != 3)
+					continue;
+				auto const & ip = fields.begin ()->second.data ();
+				boost::system::error_code ec;
+				auto const address = asio::ip::make_address (ip, ec);
+				if (ec || !address.is_v4 () || address.is_loopback () || address.is_unspecified () || address.is_multicast ())
+					continue;
+				auto const bytes = address.to_v4 ().to_bytes ();
+				if (bytes[0] == 10 || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) || (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 169 && bytes[1] == 254) || bytes[0] == 0 || bytes[0] >= 224)
+					continue;
+				for (auto const & feature : std::next (fields.begin (), 2)->second)
+				{
+					auto const & value = feature.second.data ();
+					if (value.empty () || value[0] != 't')
+						continue;
+					auto const port = value.size () == 1 ? std::string{ "50001" } : value.substr (1);
+					unsigned port_number{};
+					auto const parsed = std::from_chars (port.data (), port.data () + port.size (), port_number);
+					if (parsed.ec != std::errc{} || parsed.ptr != port.data () + port.size () || port_number == 0 || port_number > 65535)
+						continue;
+					++attempts;
+					consider_source (ip + ":" + port);
+					break;
+				}
+			}
+		}
+		catch (std::exception const &)
+		{
+			// Discovery is optional; configured providers remain usable.
 		}
 	}
 	if (sources.empty ())
