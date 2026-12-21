@@ -21,6 +21,8 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <future>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -28,8 +30,10 @@
 
 namespace
 {
-constexpr uint32_t max_header_batch{ 700 };
+// Electrum permits up to 2,000 headers per blockchain.block.headers request.
+constexpr uint32_t max_header_batch{ 2000 };
 constexpr uint32_t max_header_batches_per_sync{ 100 };
+constexpr std::size_t max_parallel_header_fetches{ 4 };
 constexpr std::size_t max_parallel_claim_lookups{ 4 };
 constexpr std::size_t max_signed_accounts_per_sync{ 8 };
 constexpr std::size_t max_bitcoin_transactions_per_account_per_sync{ 16 };
@@ -460,6 +464,63 @@ std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt)
 		throw std::runtime_error{ "Fastcoin deposit SPV lookup deadline exceeded" };
 	return result;
 }
+
+// Keep a separate persistent Electrum connection on each fetch worker.
+class header_fetch_workers
+{
+public:
+	explicit header_fetch_workers (std::size_t count)
+	{
+		for (std::size_t i = 0; i < count; ++i)
+			workers.emplace_back ([this] {
+				scoped_electrum_cache clients;
+				while (true)
+				{
+					std::packaged_task<std::vector<uint8_t> ()> task;
+					{
+						std::unique_lock lock{ mutex };
+						condition.wait (lock, [this] { return stopping || !tasks.empty (); });
+						if (stopping && tasks.empty ())
+							return;
+						task = std::move (tasks.front ());
+						tasks.pop_front ();
+					}
+					task ();
+				}
+			});
+	}
+
+	~header_fetch_workers ()
+	{
+		{
+			std::lock_guard lock{ mutex };
+			stopping = true;
+		}
+		condition.notify_all ();
+		for (auto & worker : workers)
+			worker.join ();
+	}
+
+	template <typename F>
+	std::future<std::vector<uint8_t>> submit (F && function)
+	{
+		std::packaged_task<std::vector<uint8_t> ()> task{ std::forward<F> (function) };
+		auto result = task.get_future ();
+		{
+			std::lock_guard lock{ mutex };
+			tasks.push_back (std::move (task));
+		}
+		condition.notify_one ();
+		return result;
+	}
+
+private:
+	std::mutex mutex;
+	std::condition_variable condition;
+	bool stopping{};
+	std::deque<std::packaged_task<std::vector<uint8_t> ()>> tasks;
+	std::vector<std::thread> workers;
+};
 
 std::string electrum_string (json_tree const & result)
 {
@@ -1077,15 +1138,45 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		}
 	}
 
-	uint32_t batches{};
-	while (start_height <= source_tip_height && batches < max_header_batches_per_sync && !stop_requested.load ())
+	// Fetch independent ranges concurrently. Each worker owns its Electrum
+	// connection and the writer consumes results in height order.
+	struct header_fetch
 	{
-		auto const count = std::min<uint32_t> (max_header_batch, source_tip_height - start_height + 1);
-		auto const response = electrum_call (server, "blockchain.block.headers", "[" + std::to_string (start_height) + "," + std::to_string (count) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
-		auto const returned_count = electrum_uint (response, "count");
-		auto const raw_headers = decode_hex_bytes (electrum_string (response.get_child ("hex")), static_cast<size_t> (count) * 80);
-		if (returned_count != count || !raw_headers || raw_headers->size () != static_cast<size_t> (count) * 80)
-			throw std::runtime_error{ "Electrum returned an inconsistent Bitcoin header batch" };
+		uint32_t start;
+		uint32_t count;
+		std::future<std::vector<uint8_t>> result;
+	};
+	header_fetch_workers workers{ max_parallel_header_fetches };
+	std::deque<header_fetch> fetches;
+	uint64_t next_fetch = start_height;
+	uint32_t batches{};
+	while ((next_fetch <= source_tip_height || !fetches.empty ()) && !stop_requested.load ())
+	{
+		while (next_fetch <= source_tip_height && batches < max_header_batches_per_sync && fetches.size () < max_parallel_header_fetches)
+		{
+			auto const start = static_cast<uint32_t> (next_fetch);
+			auto const count = static_cast<uint32_t> (std::min<uint64_t> (max_header_batch, uint64_t{ source_tip_height } - start + 1));
+			auto fetch = [this, server, start, count] {
+				auto const response = electrum_call (server, "blockchain.block.headers", "[" + std::to_string (start) + "," + std::to_string (count) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+				auto const returned_count = electrum_uint (response, "count");
+				auto raw = decode_hex_bytes (electrum_string (response.get_child ("hex")), static_cast<size_t> (count) * 80);
+				if (returned_count != count || !raw || raw->size () != static_cast<size_t> (count) * 80)
+					throw std::runtime_error{ "Electrum returned an inconsistent Bitcoin header batch" };
+				return std::move (*raw);
+			};
+			// Single-range refreshes reuse the caller's existing connection.
+			if (start == start_height && uint64_t{ start } + count > source_tip_height && fetches.empty ())
+				fetches.push_back ({ start, count, std::async (std::launch::deferred, std::move (fetch)) });
+			else
+				fetches.push_back ({ start, count, workers.submit (std::move (fetch)) });
+			next_fetch += count;
+			++batches;
+		}
+		if (fetches.empty ())
+			break;
+		start_height = fetches.front ().start;
+		auto raw_headers = fetches.front ().result.get ();
+		fetches.pop_front ();
 
 		auto transaction = store.tx_begin_write ();
 		uint32_t height = start_height;
@@ -1098,10 +1189,11 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			store.fastcoin_bitcoin_header.set_active (transaction, genesis, start_height - 1, previous_hash);
 		}
 		auto last_hash = previous_hash;
-		for (size_t offset = 0; offset < raw_headers->size (); offset += 80)
+		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
+		for (size_t offset = 0; offset < raw_headers.size (); offset += 80)
 		{
 			nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
-			std::copy_n (raw_headers->begin () + offset, 80, raw.begin ());
+			std::copy_n (raw_headers.begin () + offset, 80, raw.begin ());
 			auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
 			if (height == 0)
 			{
@@ -1116,7 +1208,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			nano::store::ledger::fastcoin_bitcoin_header record{ genesis, hash, height, raw };
 			if (!store.fastcoin_bitcoin_header.put_if_capacity (transaction, record))
 				throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
-			if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record) != nano::fastcoin::bitcoin_header_result::valid)
+			if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
 				throw std::runtime_error{ "Electrum header failed independent Bitcoin consensus validation" };
 			store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
 			previous_hash = hash;
@@ -1129,7 +1221,6 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		store.fastcoin_bitcoin_header.set_source_tip (transaction, genesis, { last_hash, height - 1 });
 		previous_source_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ last_hash, height - 1 };
 		start_height = height;
-		++batches;
 	}
 	if (start_height > source_tip_height && previous_source_tip && previous_source_tip->hash != source_tip_hash)
 		throw std::runtime_error{ "Electrum tip did not match its downloaded Bitcoin headers" };
