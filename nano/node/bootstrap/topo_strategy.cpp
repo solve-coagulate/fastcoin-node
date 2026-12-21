@@ -40,8 +40,9 @@ using namespace std::chrono_literals;
 
 namespace
 {
-constexpr unsigned bitcoin_header_range_per_peer = 4;
-constexpr unsigned bitcoin_header_range_window = 16;
+constexpr unsigned bitcoin_header_range_per_peer = 8;
+constexpr unsigned bitcoin_header_range_window = 32;
+constexpr unsigned bitcoin_header_reorder_window = bitcoin_header_range_window * 8;
 // Per-pool cap on pre-check pages in flight; the scan loop back-pressures each head class on this so pages are never dropped
 constexpr std::size_t max_precheck_tasks = 64;
 // Maximum blocks released to the block processor per submit iteration
@@ -2179,7 +2180,8 @@ void topo_strategy::run_bitcoin_header_sync ()
 			if (ctx.stopped)
 				return true;
 			if (header_ranges)
-				return header_ranges->in_flight + header_ranges->completed.size () < bitcoin_header_range_window
+				return header_ranges->in_flight < bitcoin_header_range_window
+				&& header_ranges->in_flight + header_ranges->completed.size () < bitcoin_header_reorder_window
 				&& header_ranges->next_fetch <= header_ranges->anchor_height;
 			return bitcoin_header_sync_requested.exchange (false) || std::chrono::steady_clock::now () >= next_sync;
 		});
@@ -2200,7 +2202,8 @@ void topo_strategy::run_bitcoin_header_sync ()
 			{
 				range_session = true;
 				auto & session = *header_ranges;
-				while (session.in_flight + session.completed.size () < bitcoin_header_range_window && session.next_fetch <= session.anchor_height)
+				while (session.in_flight < bitcoin_header_range_window
+				&& session.in_flight + session.completed.size () < bitcoin_header_reorder_window && session.next_fetch <= session.anchor_height)
 				{
 					std::vector<nano::account> excluded;
 					for (auto const & [peer, count] : session.peer_load)
@@ -2875,12 +2878,17 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 		auto transaction = ctx.ledger.store.tx_begin_write ();
 		auto const source_tip = ctx.ledger.store.fastcoin_bitcoin_header.source_tip (transaction, ctx.bitcoin_genesis);
 		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
+		auto const stored_count = ctx.ledger.store.fastcoin_bitcoin_header.count (transaction);
+		std::size_t added{};
 		for (auto const & candidate : candidates)
 		{
-			if (!ctx.ledger.store.fastcoin_bitcoin_header.put_if_capacity (transaction, candidate))
+			// Validation writes the header with its cumulative work.
+			if (stored_count + added >= nano::store::ledger::fastcoin_bitcoin_header_view::max_records
+			&& !ctx.ledger.store.fastcoin_bitcoin_header.get (transaction, ctx.bitcoin_genesis, candidate.hash))
 				return false;
 			if (nano::fastcoin::validate_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
 				return false;
+			++added;
 			// Preserve the direct source's active chain while it exists. Peer branches
 			// are retained as candidates and can be selected after independent validation.
 			if (!source_tip || candidate.height > source_tip->height)
