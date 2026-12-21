@@ -221,7 +221,7 @@ struct HeaderRangeSession {
     anchor_hash: [u8; 32],
     next_fetch: u32,
     next_apply: u32,
-    pending: HashMap<u64, (u32, u16, Instant, ChannelId)>,
+    pending: HashMap<u64, (u32, u16, Instant, ChannelId, SocketAddrV6)>,
     completed: BTreeMap<u32, BitcoinHeadersAckPayload>,
 }
 
@@ -520,14 +520,14 @@ impl NetworkMessageProcessor {
                     session
                         .pending
                         .values()
-                        .filter(|(_, _, _, id)| *id == peer.channel_id())
+                        .filter(|(_, _, _, id, _)| *id == peer.channel_id())
                         .count()
                 })
                 .filter(|peer| {
                     session
                         .pending
                         .values()
-                        .filter(|(_, _, _, id)| *id == peer.channel_id())
+                        .filter(|(_, _, _, id, _)| *id == peer.channel_id())
                         .count()
                         < HEADER_RANGE_WORKERS
                 })
@@ -559,9 +559,16 @@ impl NetworkMessageProcessor {
             ) {
                 return false;
             }
-            session
-                .pending
-                .insert(id, (start, count, Instant::now(), peer.channel_id()));
+            session.pending.insert(
+                id,
+                (
+                    start,
+                    count,
+                    Instant::now(),
+                    peer.channel_id(),
+                    peer.peer_addr(),
+                ),
+            );
             session.next_fetch = start.saturating_add(u32::from(count));
             if session.next_fetch == u32::MAX {
                 break;
@@ -609,6 +616,11 @@ impl NetworkMessageProcessor {
             return false;
         }
         *state = Some(session);
+        // Locator replies from other peers must not advance the tip during this session.
+        self.outstanding_bitcoin_requests
+            .lock()
+            .unwrap()
+            .retain(|_, request| !matches!(request.kind, BitcoinPeerRequestKind::Headers));
         true
     }
 
@@ -625,11 +637,11 @@ impl NetworkMessageProcessor {
         if !session
             .pending
             .get(&id)
-            .is_some_and(|(_, _, _, peer)| *peer == channel.channel_id())
+            .is_some_and(|(_, _, _, peer, _)| *peer == channel.channel_id())
         {
             return;
         }
-        let Some((start, count, _, _)) = session.pending.remove(&id) else {
+        let Some((start, count, _, _, _)) = session.pending.remove(&id) else {
             return;
         };
         let Some(verifier) = &self.bitcoin_spv else {
@@ -642,11 +654,31 @@ impl NetworkMessageProcessor {
             || payload.start_height != start
             || payload.headers.len() != usize::from(count)
         {
-            *state = None;
             self.header_range_fallback
                 .lock()
                 .unwrap()
                 .insert(channel.peer_addr(), Instant::now() + HEADER_RANGE_FALLBACK);
+            // Keep verified progress and buffered replies. Reassign the missing
+            // range to the anchor rather than abandoning the entire session.
+            session.next_fetch = session.next_fetch.min(start);
+            let anchor_id = session.channel_id;
+            let anchor_addr = session.peer_addr;
+            session.pending.clear();
+            session.completed.clear();
+            session.next_fetch = session.next_apply;
+            let anchor = self
+                .network
+                .read()
+                .unwrap()
+                .channels()
+                .find(|peer| peer.channel_id() == anchor_id && peer.peer_addr() == anchor_addr)
+                .cloned();
+            if let Some(anchor) = anchor.filter(|peer| peer.channel_id() != channel.channel_id()) {
+                if self.fill_header_range_window(session, &anchor) && !session.pending.is_empty() {
+                    return;
+                }
+            }
+            *state = None;
             drop(state);
             self.request_headers_from_peer(channel);
             return;
@@ -695,7 +727,8 @@ impl NetworkMessageProcessor {
                 parent = hash;
                 headers.extend(batch.headers);
             }
-            if failed {
+            if failed || (next > session.anchor_height && parent != session.anchor_hash) {
+                failed = true;
                 break;
             }
             let now = std::time::SystemTime::now()
@@ -1027,42 +1060,52 @@ impl NetworkMessageProcessor {
             .network
             .read()
             .unwrap()
-            .shuffled_channels(TrafficType::Generic)
-            .into_iter()
+            .channels()
             .map(|c| c.channel_id())
             .collect::<HashSet<_>>();
         let timed_out_range = {
             let mut state = self.header_range_session.lock().unwrap();
             if state.as_ref().is_some_and(|s| {
                 !live_channels.contains(&s.channel_id)
-                    || s.pending.values().any(|(_, _, sent, peer)| {
+                    || s.pending.values().any(|(_, _, sent, peer, _)| {
                         !live_channels.contains(peer)
                             || now.duration_since(*sent) >= HEADER_RANGE_TIMEOUT
                     })
             }) {
-                state.take().map(|s| (s.channel_id, s.peer_addr))
+                state.take()
             } else {
                 None
             }
         };
-        if let Some((channel_id, peer_addr)) = timed_out_range {
-            self.header_range_fallback
-                .lock()
-                .unwrap()
-                .insert(peer_addr, now + HEADER_RANGE_FALLBACK);
+        if let Some(session) = timed_out_range {
+            let mut fallback = self.header_range_fallback.lock().unwrap();
+            fallback.insert(session.peer_addr, now + HEADER_RANGE_FALLBACK);
+            for (_, _, _, peer, addr) in session.pending.values() {
+                if !live_channels.contains(peer)
+                    || session.pending.values().any(|(_, _, sent, id, _)| {
+                        id == peer && now.duration_since(*sent) >= HEADER_RANGE_TIMEOUT
+                    })
+                {
+                    fallback.insert(*addr, now + HEADER_RANGE_FALLBACK);
+                }
+            }
+            drop(fallback);
             let channel = self
                 .network
                 .read()
                 .unwrap()
                 .shuffled_channels(TrafficType::Generic)
                 .into_iter()
-                .find(|c| c.channel_id() == channel_id);
+                .find(|c| c.channel_id() == session.channel_id)
+                .or_else(|| {
+                    self.network
+                        .read()
+                        .unwrap()
+                        .shuffled_channels(TrafficType::Generic)
+                        .into_iter()
+                        .find(|c| c.remote_capabilities() & CAPABILITY_BITCOIN_HEADERS != 0)
+                });
             if let Some(channel) = channel {
-                self.header_range_fallback
-                    .lock()
-                    .unwrap()
-                    .insert(channel.peer_addr(), now + HEADER_RANGE_FALLBACK);
-                // Retry using the established locator protocol for older peers.
                 self.request_headers_from_peer(&channel);
             }
         }
