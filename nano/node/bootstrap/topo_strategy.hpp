@@ -164,6 +164,7 @@ private:
 		uint32_t next_apply{};
 		std::map<uint32_t, nano::messages::asc_pull_ack::bitcoin_headers_payload> completed;
 		unsigned in_flight{};
+		std::map<nano::account, unsigned> peer_load;
 	};
 	std::optional<header_range_session> header_ranges;
 	uint64_t next_header_range_session{};

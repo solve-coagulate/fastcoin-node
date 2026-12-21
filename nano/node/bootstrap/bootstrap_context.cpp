@@ -770,7 +770,7 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	{
 		bool const range = headers->range_start != 0;
 		if (range != (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
-		|| (range && it->channel != channel))
+		|| it->channel != channel)
 			return false;
 	}
 	else if (message.type == nano::messages::asc_pull_type::bitcoin_header_range_ack)
@@ -862,14 +862,13 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 
 	// Process the response payload while holding the lock to ensure atomic tag erasure + state updates
 	bool ok = std::visit ([this, &tag] (auto && request) { return process (request, tag); }, message.payload);
-	if (ok)
-	{
-		auto const * headers = std::get_if<bitcoin_headers_query> (&tag.query);
-		// The topology strategy retains the lease while a range session is active.
-		if (!headers || (headers->range_start == 0 && !topo_strat.holds_header_range_channel (tag.id)))
-			peers.release (channel);
-	}
-	else
+	auto const * headers = std::get_if<bitcoin_headers_query> (&tag.query);
+	// Only the locator reservation can be transferred to a range session.
+	if (headers && headers->range_start != 0)
+		peers.release (channel);
+	else if (ok && (!headers || !topo_strat.holds_header_range_channel (tag.id)))
+		peers.release (channel);
+	if (!ok)
 	{
 		stats.inc (nano::stat::type::bootstrap, nano::stat::detail::invalid_response);
 	}
