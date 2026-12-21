@@ -462,9 +462,13 @@ impl HeaderChain {
         &self,
         header: Header,
         now_seconds: u64,
-        prechecked_pow: Option<Result<(), HeaderChainError>>,
+        prechecked_pow: Option<Result<BlockHash, HeaderChainError>>,
     ) -> Result<HeaderCandidate, HeaderChainError> {
-        let hash = header.block_hash();
+        let (hash, pow_result) = match prechecked_pow {
+            Some(Ok(hash)) => (hash, Ok(())),
+            Some(Err(error)) => (header.block_hash(), Err(error)),
+            None => (header.block_hash(), Ok(())),
+        };
         if self.entries.contains_key(&hash) {
             return Ok(HeaderCandidate {
                 base_tip: self.tip_hash(),
@@ -495,12 +499,9 @@ impl HeaderChain {
         if target == Target::ZERO || target > self.params.max_attainable_target {
             return Err(HeaderChainError::InvalidTarget);
         }
-        if let Some(pow_result) = prechecked_pow {
-            pow_result?;
-        } else {
-            header
-                .validate_pow(target)
-                .map_err(|_| HeaderChainError::InvalidProofOfWork)?;
+        pow_result?;
+        if !target.is_met_by(hash) {
+            return Err(HeaderChainError::InvalidProofOfWork);
         }
 
         let chainwork = parent.chainwork + header.work();
@@ -557,7 +558,7 @@ impl HeaderChain {
     fn precheck_pow_batch(
         &self,
         parsed_headers: &[Result<Header, HeaderChainError>],
-    ) -> Vec<Option<Result<(), HeaderChainError>>> {
+    ) -> Vec<Option<Result<BlockHash, HeaderChainError>>> {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
@@ -573,10 +574,10 @@ impl HeaderChain {
         &self,
         parsed_headers: &[Result<Header, HeaderChainError>],
         requested_workers: usize,
-    ) -> Vec<Option<Result<(), HeaderChainError>>> {
+    ) -> Vec<Option<Result<BlockHash, HeaderChainError>>> {
         let mut results = (0..parsed_headers.len())
             .map(|_| None)
-            .collect::<Vec<Option<Result<(), HeaderChainError>>>>();
+            .collect::<Vec<Option<Result<BlockHash, HeaderChainError>>>>();
         let worker_count = requested_workers.max(1).min(parsed_headers.len().max(1));
         let max_target = &self.params.max_attainable_target;
 
@@ -622,17 +623,14 @@ impl HeaderChain {
         results
     }
 
-    fn precheck_pow(header: &Header, max_target: &Target) -> Result<(), HeaderChainError> {
+    fn precheck_pow(header: &Header, max_target: &Target) -> Result<BlockHash, HeaderChainError> {
         let target: Target = header.bits.into();
-        if target == Target::ZERO || target > *max_target {
-            // The ordered contextual pass reports invalid or unexpected
-            // targets in consensus order; this pass only checks independent PoW.
-            return Ok(());
+        let hash = header.block_hash();
+        // Contextual validation reports invalid targets in consensus order.
+        if target != Target::ZERO && target <= *max_target && !target.is_met_by(hash) {
+            return Err(HeaderChainError::InvalidProofOfWork);
         }
-        header
-            .validate_pow(target)
-            .map_err(|_| HeaderChainError::InvalidProofOfWork)
-            .map(|_| ())
+        Ok(hash)
     }
 
     pub fn commit_header(&mut self, candidate: HeaderCandidate) -> Result<(), HeaderChainError> {
@@ -924,7 +922,7 @@ mod tests {
             if index == 17 {
                 assert_eq!(result, Err(HeaderChainError::InvalidProofOfWork));
             } else {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, Ok(genesis.block_hash()));
             }
         }
     }
