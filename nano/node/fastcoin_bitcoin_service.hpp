@@ -123,6 +123,8 @@ namespace fastcoin
 		mutable std::mutex mutex;
 		mutable std::condition_variable condition;
 		std::mutex refresh_mutex;
+		// Header-sync candidates learned from Electrum peer lists, guarded by refresh_mutex.
+		std::vector<std::string> discovered_header_peers;
 		std::atomic_bool stop_requested{ false };
 		std::thread worker;
 		std::vector<std::thread> claim_workers;

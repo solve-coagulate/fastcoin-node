@@ -1157,6 +1157,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		std::size_t outstanding{};
 	};
 	std::vector<header_source> sources;
+	std::vector<std::string> healthy_discovered;
 	if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
 		sources.push_back ({ server, default_header_batch });
 	auto add_source = [&] (std::string const & endpoint) {
@@ -1176,7 +1177,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	};
 	if (sources.empty ())
 		add_source (server);
-	auto consider_source = [&] (std::string const & endpoint) {
+	auto consider_source = [&] (std::string const & endpoint, bool discovered = false) {
 		if (endpoint == server || std::any_of (sources.begin (), sources.end (), [&] (auto const & source) { return source.server == endpoint; }))
 			return;
 		try
@@ -1188,7 +1189,12 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			nano::store::ledger::fastcoin_bitcoin_raw_header header{};
 			std::copy (raw->begin (), raw->end (), header.begin ());
 			if (nano::store::ledger::fastcoin_bitcoin_header_hash (header) == source_tip_hash)
+			{
+				auto const before = sources.size ();
 				add_source (endpoint);
+				if (discovered && sources.size () > before)
+					healthy_discovered.push_back (endpoint);
+			}
 		}
 		catch (std::exception const &)
 		{
@@ -1201,6 +1207,12 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
 			break;
 		consider_source (endpoint);
+	}
+	for (auto const & endpoint : discovered_header_peers)
+	{
+		if (sources.size () >= max_parallel_header_fetches / max_header_fetches_per_peer)
+			break;
+		consider_source (endpoint, true);
 	}
 	// Peer advertisements are untrusted hints. Limit connection attempts and
 	// accept only TCP endpoints on the same advertised tip.
@@ -1236,7 +1248,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 					if (parsed.ec != std::errc{} || parsed.ptr != port.data () + port.size () || port_number == 0 || port_number > 65535)
 						continue;
 					++attempts;
-					consider_source (ip + ":" + port);
+					consider_source (ip + ":" + port, true);
 					break;
 				}
 			}
@@ -1248,6 +1260,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	}
 	if (sources.empty ())
 		throw std::runtime_error{ "No usable Electrum header source" };
+	discovered_header_peers = std::move (healthy_discovered);
 	struct header_fetch
 	{
 		uint32_t start;
