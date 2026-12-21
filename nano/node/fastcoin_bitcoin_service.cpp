@@ -1259,17 +1259,25 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	std::vector<std::unique_ptr<header_fetch_workers>> workers;
 	for (std::size_t i = 0; i < sources.size (); ++i)
 		workers.push_back (std::make_unique<header_fetch_workers> (max_header_fetches_per_peer));
-	std::deque<header_fetch> fetches;
+	std::vector<header_fetch> fetches;
+	std::map<uint32_t, std::vector<uint8_t>> completed;
 	uint64_t next_fetch = start_height;
 	uint32_t batches{};
 	std::size_t next_source{};
-	while ((next_fetch <= source_tip_height || !fetches.empty ()) && !stop_requested.load ())
+	while ((next_fetch <= source_tip_height || !fetches.empty () || !completed.empty ()) && !stop_requested.load ())
 	{
-		while (next_fetch <= source_tip_height && batches < max_header_batches_per_sync && fetches.size () < worker_count)
+		while (next_fetch <= source_tip_height && batches < max_header_batches_per_sync
+		&& fetches.size () < worker_count && fetches.size () + completed.size () < worker_count * 2)
 		{
 			auto index = next_source;
-			while (sources[index].outstanding >= max_header_fetches_per_peer)
+			std::size_t searched{};
+			while (sources[index].outstanding >= max_header_fetches_per_peer && searched < sources.size ())
+			{
 				index = (index + 1) % sources.size ();
+				++searched;
+			}
+			if (searched == sources.size ())
+				break;
 			next_source = (index + 1) % sources.size ();
 			auto & source = sources[index];
 			auto const start = static_cast<uint32_t> (next_fetch);
@@ -1282,7 +1290,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 					throw std::runtime_error{ "Electrum returned an inconsistent Bitcoin header batch" };
 				return std::move (*raw);
 			};
-			// Single-range refreshes reuse the caller's existing connection.
+			// A single small refresh can reuse the caller's connection.
 			if (start == start_height && uint64_t{ start } + count > source_tip_height && fetches.empty ())
 				fetches.push_back ({ start, count, index, std::async (std::launch::deferred, std::move (fetch)) });
 			else
@@ -1291,41 +1299,62 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			next_fetch += count;
 			++batches;
 		}
-		if (fetches.empty ())
-			break;
-		start_height = fetches.front ().start;
-		std::vector<uint8_t> raw_headers;
-		try
+		// Collect any finished request so its worker can immediately take
+		// another range. Validation and storage remain strictly height ordered.
+		bool collected{};
+		for (auto it = fetches.begin (); it != fetches.end ();)
 		{
-			raw_headers = fetches.front ().result.get ();
-		}
-		catch (std::exception const &)
-		{
-			// Retry the same range on another matching source when possible.
-			for (auto const & source : sources)
+			auto const status = it->result.wait_for (std::chrono::milliseconds{ 0 });
+			if (status == std::future_status::timeout)
 			{
-				if (source.server == sources[fetches.front ().source].server || source.batch < fetches.front ().count)
-					continue;
-				try
+				++it;
+				continue;
+			}
+			std::vector<uint8_t> raw;
+			try
+			{
+				raw = it->result.get ();
+			}
+			catch (std::exception const &)
+			{
+				for (auto const & source : sources)
 				{
-					auto const response = electrum_call (source.server, "blockchain.block.headers",
-					"[" + std::to_string (start_height) + "," + std::to_string (fetches.front ().count) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
-					auto raw = decode_hex_bytes (electrum_string (response.get_child ("hex")), static_cast<size_t> (fetches.front ().count) * 80);
-					if (electrum_uint (response, "count") == fetches.front ().count && raw && raw->size () == static_cast<size_t> (fetches.front ().count) * 80)
+					if (source.server == sources[it->source].server || source.batch < it->count)
+						continue;
+					try
 					{
-						raw_headers = std::move (*raw);
-						break;
+						auto const response = electrum_call (source.server, "blockchain.block.headers",
+						"[" + std::to_string (it->start) + "," + std::to_string (it->count) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+						auto decoded = decode_hex_bytes (electrum_string (response.get_child ("hex")), static_cast<size_t> (it->count) * 80);
+						if (electrum_uint (response, "count") == it->count && decoded && decoded->size () == static_cast<size_t> (it->count) * 80)
+						{
+							raw = std::move (*decoded);
+							break;
+						}
+					}
+					catch (std::exception const &)
+					{
 					}
 				}
-				catch (std::exception const &)
-				{
-				}
+				if (raw.empty ())
+					throw;
 			}
-			if (raw_headers.empty ())
-				throw;
+			completed.emplace (it->start, std::move (raw));
+			--sources[it->source].outstanding;
+			it = fetches.erase (it);
+			collected = true;
 		}
-		--sources[fetches.front ().source].outstanding;
-		fetches.pop_front ();
+		auto ready = completed.find (start_height);
+		if (ready == completed.end ())
+		{
+			if (!collected && !fetches.empty ())
+				fetches.front ().result.wait_for (std::chrono::milliseconds{ 10 });
+			if (fetches.empty () && completed.empty ())
+				break;
+			continue;
+		}
+		auto raw_headers = std::move (ready->second);
+		completed.erase (ready);
 
 		auto transaction = store.tx_begin_write ();
 		uint32_t height = start_height;
