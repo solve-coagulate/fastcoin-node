@@ -653,23 +653,60 @@ impl NetworkMessageProcessor {
         }
         session.completed.insert(start, payload);
         let mut failed = false;
-        while let Some(batch) = session.completed.remove(&session.next_apply) {
+        const COMMIT_RANGES: usize = 4;
+        loop {
+            let mut next = session.next_apply;
+            let mut starts = Vec::new();
+            while let Some(batch) = session.completed.get(&next) {
+                starts.push(next);
+                next = next.saturating_add(batch.headers.len() as u32);
+                if starts.len() == COMMIT_RANGES || next > session.anchor_height {
+                    break;
+                }
+            }
+            if starts.is_empty() || (starts.len() < COMMIT_RANGES && next <= session.anchor_height)
+            {
+                break;
+            }
             let _update = self.header_update_lock.lock().unwrap();
-            if verifier.tip_height().checked_add(1) != Some(batch.start_height)
-                || verifier.tip_hash_bytes() != batch.base_hash
+            let first = &session.completed[&starts[0]];
+            if verifier.tip_height().checked_add(1) != Some(first.start_height)
+                || verifier.tip_hash_bytes() != first.base_hash
             {
                 failed = true;
+                break;
+            }
+            let mut headers = Vec::new();
+            let mut parent = first.base_hash;
+            for start in starts {
+                let batch = session.completed.remove(&start).unwrap();
+                if batch.base_hash != parent {
+                    failed = true;
+                    break;
+                }
+                let Some(last) = batch.headers.last() else {
+                    failed = true;
+                    break;
+                };
+                let Ok(hash) = verifier.header_hash_bytes(last) else {
+                    failed = true;
+                    break;
+                };
+                parent = hash;
+                headers.extend(batch.headers);
+            }
+            if failed {
                 break;
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            match verifier.with_active_extension_batch(&batch.headers, now, |validated| {
+            match verifier.with_active_extension_batch(&headers, now, |validated| {
                 crate::bitcoin_provider_sync::persist_header_extension_batch(
                     &self.ledger,
                     validated,
-                    &batch.headers,
+                    &headers,
                 )
             }) {
                 Ok(Some(Ok(()))) => session.next_apply = verifier.tip_height().saturating_add(1),
