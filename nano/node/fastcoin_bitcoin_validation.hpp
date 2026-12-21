@@ -58,6 +58,7 @@ struct bitcoin_header_validation_cache
 {
 	nano::bitcoin::hash_bytes tip{};
 	std::deque<uint32_t> times;
+	std::optional<nano::store::ledger::fastcoin_bitcoin_header> parent;
 };
 
 /** Validate a candidate header, persist its cumulative work, and update the best-work chain. */

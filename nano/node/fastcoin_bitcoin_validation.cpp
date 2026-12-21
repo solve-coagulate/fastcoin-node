@@ -455,7 +455,12 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	}
 	else
 	{
-		auto parent = parent_of (store, txn, genesis, candidate);
+		auto parent = [&] () -> std::optional<header_record> {
+			if (cache && cache->parent && cache->parent->bitcoin_genesis == genesis
+			&& std::equal (cache->parent->hash.begin (), cache->parent->hash.end (), candidate.raw.begin () + 4))
+				return cache->parent;
+			return parent_of (store, txn, genesis, candidate);
+		} ();
 		if (!parent || parent->height + 1 != candidate.height || !parent->chain_work)
 			return bitcoin_header_result::missing_parent;
 		if (!std::equal (parent->hash.begin (), parent->hash.end (), candidate.raw.begin () + 4))
@@ -529,7 +534,18 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	auto stored = candidate;
 	stored.chain_work = to_big_endian (total_work);
 	store.fastcoin_bitcoin_header.put (txn, stored);
+	if (cache)
+		cache->parent = stored;
 	auto const best_tip = store.fastcoin_bitcoin_header.best_tip (txn, genesis);
+	// The overwhelmingly common case is a direct extension of the best chain.
+	// Its parent is already the best tip, so no ancestry walk is necessary.
+	if (best_tip && candidate.height == best_tip->height + 1
+	&& std::equal (best_tip->hash.begin (), best_tip->hash.end (), candidate.raw.begin () + 4))
+	{
+		store.fastcoin_bitcoin_header.set_best_active (txn, genesis, candidate.height, candidate.hash);
+		store.fastcoin_bitcoin_header.set_best_tip (txn, genesis, { candidate.hash, candidate.height });
+		return bitcoin_header_result::valid;
+	}
 	std::optional<bigint> best_work;
 	if (best_tip)
 	{
