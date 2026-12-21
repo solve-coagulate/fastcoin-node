@@ -2867,11 +2867,12 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 	{
 		auto transaction = ctx.ledger.store.tx_begin_write ();
 		auto const source_tip = ctx.ledger.store.fastcoin_bitcoin_header.source_tip (transaction, ctx.bitcoin_genesis);
+		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
 		for (auto const & candidate : candidates)
 		{
 			if (!ctx.ledger.store.fastcoin_bitcoin_header.put_if_capacity (transaction, candidate))
 				return false;
-			if (nano::fastcoin::validate_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate) != nano::fastcoin::bitcoin_header_result::valid)
+			if (nano::fastcoin::validate_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
 				return false;
 			// Preserve the direct source's active chain while it exists. Peer branches
 			// are retained as candidates and can be selected after independent validation.

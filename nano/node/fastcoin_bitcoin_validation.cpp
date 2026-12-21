@@ -431,7 +431,7 @@ hash_bytes electrum_script_hash (std::vector<uint8_t> const & script)
 }
 
 bitcoin_header_result validate_bitcoin_header (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
-std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const & candidate)
+std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const & candidate, bitcoin_header_validation_cache * cache)
 {
 	auto const rules = rules_for (network);
 	if (!rules || candidate.bitcoin_genesis != genesis || candidate.height > 10'000'000
@@ -486,20 +486,37 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 		if (bits != *expected)
 			return bitcoin_header_result::invalid;
 		std::vector<uint32_t> times;
-		auto cursor = *parent;
-		for (size_t i = 0; i < 11; ++i)
+		if (cache && cache->tip == parent->hash && !cache->times.empty ())
+			times.assign (cache->times.begin (), cache->times.end ());
+		else
 		{
-			times.push_back (read_le32 (cursor.raw.data () + 68));
-			if (cursor.height == 0)
-				break;
-			auto previous = parent_of (store, txn, genesis, cursor);
-			if (!previous)
-				return bitcoin_header_result::missing_parent;
-			cursor = std::move (*previous);
+			auto cursor = *parent;
+			for (size_t i = 0; i < 11; ++i)
+			{
+				times.push_back (read_le32 (cursor.raw.data () + 68));
+				if (cursor.height == 0 || i == 10)
+					break;
+				auto previous = parent_of (store, txn, genesis, cursor);
+				if (!previous)
+					return bitcoin_header_result::missing_parent;
+				cursor = std::move (*previous);
+			}
+		}
+		if (cache)
+		{
+			cache->times.assign (times.begin (), times.end ());
+			cache->times.push_front (time);
+			if (cache->times.size () > 11)
+				cache->times.pop_back ();
+			cache->tip = candidate.hash;
 		}
 		std::sort (times.begin (), times.end ());
 		if (time <= times[times.size () / 2])
+		{
+			if (cache)
+				cache->times.clear ();
 			return bitcoin_header_result::invalid;
+		}
 		auto parent_work = chain_work (*parent->chain_work);
 		if (!parent_work)
 			return bitcoin_header_result::invalid;

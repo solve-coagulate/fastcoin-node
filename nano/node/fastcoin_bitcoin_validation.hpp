@@ -8,6 +8,7 @@
 #include <nano/store/ledger_store.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -53,10 +54,16 @@ struct bitcoin_op0_spend_match
 	uint32_t previous_output_index{};
 };
 
+struct bitcoin_header_validation_cache
+{
+	nano::bitcoin::hash_bytes tip{};
+	std::deque<uint32_t> times;
+};
+
 /** Validate a candidate header, persist its cumulative work, and update the best-work chain. */
 bitcoin_header_result validate_bitcoin_header (
 nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
-nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const &);
+nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const &, bitcoin_header_validation_cache * = nullptr);
 
 /** Check raw transaction txid and its Merkle branch against the validated best chain and maturity. */
 bitcoin_evidence_result validate_bitcoin_evidence (

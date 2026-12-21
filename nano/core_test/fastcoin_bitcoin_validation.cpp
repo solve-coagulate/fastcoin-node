@@ -521,3 +521,24 @@ TEST (fastcoin_bitcoin_transaction, detects_known_op0_witness_script_preimages)
 		EXPECT_TRUE (nano::fastcoin::detect_op0_witness_preimages (*store, txn, genesis, { input }).empty ());
 	}
 }
+
+TEST (fastcoin_bitcoin_header_validation, cached_median_matches_uncached_and_handles_forks)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto genesis = regtest_genesis ();
+	auto txn = store->tx_begin_write ();
+	add_regtest_genesis (*store, txn, genesis);
+	nano::fastcoin::bitcoin_header_validation_cache cache;
+	auto parent = genesis.hash;
+	for (uint32_t height = 1; height <= 20; ++height)
+	{
+		auto child = mine_regtest_header (genesis.bitcoin_genesis, height, parent, {}, 1'296'688'602 + height * 600);
+		ASSERT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, child, &cache), nano::fastcoin::bitcoin_header_result::valid);
+		parent = child.hash;
+	}
+	auto fork = mine_regtest_header (genesis.bitcoin_genesis, 1, genesis.hash, {}, 1'296'689'203);
+	ASSERT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, fork, &cache), nano::fastcoin::bitcoin_header_result::valid);
+	auto invalid = mine_regtest_header (genesis.bitcoin_genesis, 2, fork.hash, {}, 1'296'688'602);
+	EXPECT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, invalid, &cache),
+	nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, invalid));
+}
