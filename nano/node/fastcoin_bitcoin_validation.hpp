@@ -81,6 +81,12 @@ bitcoin_header_result validate_raw_bitcoin_header (
 nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
 nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header &, bitcoin_header_validation_cache * = nullptr);
 
+/** Apply a peer batch, publishing the validated prefix even if a later header fails. */
+bool apply_peer_bitcoin_headers (nano::store::ledger_store &, nano::store::write_transaction const &,
+std::string_view network, nano::bitcoin::hash_bytes const & genesis,
+nano::bitcoin::hash_bytes const & base_hash, std::vector<nano::store::ledger::fastcoin_bitcoin_header> &,
+nano::bitcoin::hash_bytes * last_hash = nullptr);
+
 /** Check raw transaction txid and its Merkle branch against the validated best chain and maturity. */
 bitcoin_evidence_result validate_bitcoin_evidence (
 nano::store::ledger_store &, nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis,

@@ -2928,27 +2928,8 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 	if (ctx.ledger.store.get_mode () == nano::store::open_mode::read_write)
 	{
 		auto transaction = ctx.ledger.store.tx_begin_write ();
-		auto const source_tip = ctx.ledger.store.fastcoin_bitcoin_header.source_tip (transaction, ctx.bitcoin_genesis);
-		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
-		auto expected_parent = response.base_hash;
-		for (auto & candidate : candidates)
-		{
-			if (candidate.height > 0 && !std::equal (expected_parent.begin (), expected_parent.end (), candidate.raw.begin () + 4))
-				return false;
-			// The raw validator derives the hash before checking proof of work.
-			if (nano::fastcoin::validate_raw_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
-				return false;
-			expected_parent = candidate.hash;
-			// Preserve the direct source's active chain while it exists. Peer branches
-			// are retained as candidates and can be selected after independent validation.
-			if (!source_tip || candidate.height > source_tip->height)
-				ctx.ledger.store.fastcoin_bitcoin_header.set_active (transaction, ctx.bitcoin_genesis, candidate.height, candidate.hash);
-		}
-		auto const & last = candidates.back ();
-		if (last_hash)
-			*last_hash = last.hash;
-		if (!source_tip || last.height > source_tip->height)
-			ctx.ledger.store.fastcoin_bitcoin_header.set_tip (transaction, ctx.bitcoin_genesis, { last.hash, last.height });
+		if (!nano::fastcoin::apply_peer_bitcoin_headers (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, response.base_hash, candidates, last_hash))
+			return false;
 		ctx.stats.add (nano::stat::type::bootstrap, nano::stat::detail::bitcoin_headers, nano::stat::dir::in, candidates.size ());
 	}
 	ctx.node.retry_deferred_bitcoin_claims ();

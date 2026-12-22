@@ -613,6 +613,45 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	return validate_header_impl (store, txn, network, genesis, candidate, cache);
 }
 
+bool apply_peer_bitcoin_headers (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
+std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::bitcoin::hash_bytes const & base_hash,
+std::vector<nano::store::ledger::fastcoin_bitcoin_header> & candidates, nano::bitcoin::hash_bytes * last_hash)
+{
+	auto const source_tip = store.fastcoin_bitcoin_header.source_tip (txn, genesis);
+	nano::fastcoin::bitcoin_header_validation_cache cache;
+	auto parent = base_hash;
+	std::optional<nano::store::ledger::fastcoin_bitcoin_header_tip> prefix;
+	auto publish = [&] {
+		if (prefix && (!source_tip || prefix->height > source_tip->height))
+			store.fastcoin_bitcoin_header.set_tip (txn, genesis, *prefix);
+	};
+	try
+	{
+		for (auto & candidate : candidates)
+		{
+			if ((candidate.height > 0 && !std::equal (parent.begin (), parent.end (), candidate.raw.begin () + 4))
+			|| validate_raw_bitcoin_header (store, txn, network, genesis, candidate, &cache) != bitcoin_header_result::valid)
+			{
+				publish ();
+				return false;
+			}
+			parent = candidate.hash;
+			prefix = nano::store::ledger::fastcoin_bitcoin_header_tip{ candidate.hash, candidate.height };
+			if (!source_tip || candidate.height > source_tip->height)
+				store.fastcoin_bitcoin_header.set_active (txn, genesis, candidate.height, candidate.hash);
+		}
+	}
+	catch (...)
+	{
+		publish ();
+		throw;
+	}
+	publish ();
+	if (prefix && last_hash)
+		*last_hash = prefix->hash;
+	return true;
+}
+
 bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin::hash_bytes & txid,
 std::vector<bitcoin_transaction_output> & outputs, std::vector<bitcoin_transaction_input> * inputs)
 {

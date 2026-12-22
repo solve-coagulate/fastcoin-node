@@ -302,6 +302,34 @@ std::vector<uint8_t> add_witness (std::vector<uint8_t> const & legacy)
 
 }
 
+TEST (fastcoin_bitcoin_header_validation, peer_batch_publishes_only_valid_prefix)
+{
+	auto store = nano::test::make_store (test_store_path ());
+	auto const genesis = regtest_genesis ();
+	auto const child = mine_regtest_header (genesis.bitcoin_genesis, 1, genesis.hash, {}, 1'296'689'202);
+	auto invalid = mine_regtest_header (genesis.bitcoin_genesis, 2, child.hash, {}, 1'296'689'802, 3);
+	{
+		auto txn = store->tx_begin_write ();
+		add_regtest_genesis (*store, txn, genesis);
+		store->fastcoin_bitcoin_header.set_tip (txn, genesis.bitcoin_genesis, { genesis.hash, 0 });
+		store->fastcoin_bitcoin_header.set_active (txn, genesis.bitcoin_genesis, 0, genesis.hash);
+	}
+	{
+		auto txn = store->tx_begin_write ();
+		std::vector<header_record> batch{ child, invalid };
+		EXPECT_FALSE (nano::fastcoin::apply_peer_bitcoin_headers (*store, txn, "regtest", genesis.bitcoin_genesis, genesis.hash, batch));
+	}
+	{
+		auto txn = store->tx_begin_read ();
+		auto const tip = store->fastcoin_bitcoin_header.tip (txn, genesis.bitcoin_genesis);
+		ASSERT_TRUE (tip);
+		EXPECT_EQ (tip->height, 1);
+		EXPECT_EQ (tip->hash, child.hash);
+		EXPECT_EQ (store->fastcoin_bitcoin_header.active_hash (txn, genesis.bitcoin_genesis, 1), child.hash);
+		EXPECT_FALSE (store->fastcoin_bitcoin_header.get (txn, genesis.bitcoin_genesis, invalid.hash));
+	}
+}
+
 TEST (fastcoin_bitcoin_header_validation, validates_regtest_genesis_and_child_and_tracks_work)
 {
 	auto store = nano::test::make_store (test_store_path ());
