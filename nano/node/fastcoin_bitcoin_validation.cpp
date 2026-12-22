@@ -69,17 +69,6 @@ uint64_t read_le64 (uint8_t const * bytes)
 	return value;
 }
 
-bigint from_big_endian (std::array<uint8_t, 32> const & bytes)
-{
-	bigint result{};
-	for (auto byte : bytes)
-	{
-		result <<= 8;
-		result += byte;
-	}
-	return result;
-}
-
 std::array<uint8_t, 32> to_big_endian (bigint value)
 {
 	std::array<uint8_t, 32> result{};
@@ -188,14 +177,6 @@ std::optional<uint32_t> expected_bits (nano::store::ledger_store & store, nano::
 	if (*target > *limit)
 		*target = *limit;
 	return encode_compact_target (*target);
-}
-
-std::optional<bigint> chain_work (std::array<uint8_t, 32> const & bytes)
-{
-	auto work = from_big_endian (bytes);
-	if (work <= 0)
-		return std::nullopt;
-	return work;
 }
 
 bool read_compact_size (std::vector<uint8_t> const & raw, size_t & offset, uint64_t & value)
@@ -456,7 +437,7 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	|| static_cast<uint64_t> (time) > static_cast<uint64_t> (std::time (nullptr)) + max_future_seconds)
 		return bitcoin_header_result::invalid;
 
-	bigint total_work{};
+	std::array<uint8_t, 32> total_work{};
 	if (candidate.height == 0)
 	{
 		hash_bytes zero{};
@@ -532,33 +513,36 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 				cache->times.clear ();
 			return bitcoin_header_result::invalid;
 		}
-		auto parent_work = chain_work (*parent->chain_work);
-		if (!parent_work)
+		if (std::all_of (parent->chain_work->begin (), parent->chain_work->end (), [] (uint8_t b) { return b == 0; }))
 			return bitcoin_header_result::invalid;
-		total_work = *parent_work;
+		total_work = *parent->chain_work;
 	}
+	std::array<uint8_t, 32> work{};
 	if (cache && cache->work_bits == bits)
 	{
-		auto const work = chain_work (cache->work);
-		if (!work)
-			return bitcoin_header_result::invalid;
-		total_work += *work;
+		work = cache->work;
 	}
 	else
 	{
-		bigint const work = (bigint{ 1 } << 256) / (*decode_compact_target (bits) + 1);
-		total_work += work;
+		work = to_big_endian ((bigint{ 1 } << 256) / (*decode_compact_target (bits) + 1));
 		if (cache)
 		{
 			cache->work_bits = bits;
-			cache->work = to_big_endian (work);
+			cache->work = work;
 		}
 	}
-	if (total_work >= (bigint{ 1 } << 256))
+	unsigned carry = 0;
+	for (size_t i = total_work.size (); i-- > 0;)
+	{
+		auto const sum = unsigned{ total_work[i] } + work[i] + carry;
+		total_work[i] = static_cast<uint8_t> (sum);
+		carry = sum >> 8;
+	}
+	if (carry)
 		return bitcoin_header_result::invalid;
 
 	auto stored = candidate;
-	stored.chain_work = to_big_endian (total_work);
+	stored.chain_work = total_work;
 	store.fastcoin_bitcoin_header.put (txn, stored);
 	if (cache)
 		cache->parent = stored;
@@ -580,13 +564,13 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 			cache->best_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ candidate.hash, candidate.height };
 		return bitcoin_header_result::valid;
 	}
-	std::optional<bigint> best_work;
+	std::optional<std::array<uint8_t, 32>> best_work;
 	if (best_tip)
 	{
 		auto const best_header = store.fastcoin_bitcoin_header.get (txn, genesis, best_tip->hash);
 		if (!best_header || !best_header->chain_work)
 			return bitcoin_header_result::invalid;
-		best_work = chain_work (*best_header->chain_work);
+		best_work = best_header->chain_work;
 	}
 	if (!best_work || total_work > *best_work)
 	{
