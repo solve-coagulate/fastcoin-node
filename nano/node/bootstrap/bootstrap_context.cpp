@@ -861,7 +861,11 @@ bool bootstrap_context::process (nano::messages::asc_pull_ack const & message, s
 	stats.sample (nano::stat::sample::bootstrap_tag_duration, nano::log::milliseconds_delta (tag.timestamp), { 0, config.request_timeout.count () });
 
 	// Process the response payload while holding the lock to ensure atomic tag erasure + state updates
-	bool ok = std::visit ([this, &tag] (auto && request) { return process (request, tag); }, message.payload);
+	bool ok;
+	if (auto const * headers = std::get_if<nano::messages::asc_pull_ack::bitcoin_headers_payload> (&message.payload))
+		ok = topo_strat.process (*headers, tag, &lock);
+	else
+		ok = std::visit ([this, &tag] (auto && request) { return process (request, tag); }, message.payload);
 	auto const * headers = std::get_if<bitcoin_headers_query> (&tag.query);
 	// Only the locator reservation can be transferred to a range session.
 	if (headers && headers->range_start != 0)

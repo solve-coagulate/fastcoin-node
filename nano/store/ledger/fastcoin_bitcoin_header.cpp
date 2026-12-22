@@ -135,6 +135,8 @@ void fastcoin_bitcoin_header_view::put (nano::store::write_transaction const & t
 	}
 	// Initialize the counter once for databases created before it existed.
 	auto const previous_count = existing ? std::optional<size_t>{} : std::optional<size_t>{ count (txn) };
+	if (previous_count && *previous_count >= max_records)
+		throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
 	auto const key = header_key (header.bitcoin_genesis, header.hash);
 	auto const value = std::make_shared<std::vector<uint8_t>> (header_value (record));
 	auto const status = backend.put (txn, nano::store::table::fastcoin_bitcoin_headers,

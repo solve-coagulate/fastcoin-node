@@ -323,6 +323,12 @@ TEST (fastcoin_bitcoin_header_validation, validates_regtest_genesis_and_child_an
 		ASSERT_TRUE (stored_child && stored_child->chain_work);
 		EXPECT_GT (*stored_child->chain_work, *stored_genesis->chain_work);
 		EXPECT_EQ (store->fastcoin_bitcoin_header.count (txn), 2);
+		auto raw_child = child;
+		raw_child.hash = {};
+		EXPECT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, raw_child), nano::fastcoin::bitcoin_header_result::invalid);
+		EXPECT_EQ (nano::fastcoin::validate_raw_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, raw_child), nano::fastcoin::bitcoin_header_result::valid);
+		EXPECT_EQ (raw_child.hash, child.hash);
+		EXPECT_EQ (store->fastcoin_bitcoin_header.count (txn), 2);
 		// Revalidating a stored header must not consume another record.
 		EXPECT_EQ (nano::fastcoin::validate_bitcoin_header (*store, txn, "regtest", genesis.bitcoin_genesis, child), nano::fastcoin::bitcoin_header_result::valid);
 		EXPECT_EQ (store->fastcoin_bitcoin_header.count (txn), 2);

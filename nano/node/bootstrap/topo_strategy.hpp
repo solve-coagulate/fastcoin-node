@@ -55,7 +55,7 @@ public:
 	bool process (nano::messages::asc_pull_ack::topo_index_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::blocks_payload const & response, async_tag const & tag);
 	bool process (nano::messages::asc_pull_ack::blocks_random_evidence_payload const & response, async_tag const & tag);
-	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag);
+	bool process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag, nano::unique_lock<nano::mutex> * lock = nullptr);
 	void gossip_candidate (nano::store::ledger::fastcoin_bitcoin_candidate const &);
 	void gossip_evidence (nano::store::ledger::fastcoin_bitcoin_evidence const &);
 	void gossip_spend_alert (nano::bitcoin::hash_bytes const &, nano::bitcoin::hash_bytes const &, std::vector<uint8_t> const &);
@@ -163,6 +163,7 @@ private:
 		uint32_t next_fetch{};
 		uint32_t next_apply{};
 		nano::bitcoin::hash_bytes applied_hash{};
+		bool applying{};
 		std::map<uint32_t, nano::messages::asc_pull_ack::bitcoin_headers_payload> completed;
 		std::set<uint32_t> retry;
 		std::map<uint32_t, unsigned> retry_attempts;
@@ -173,7 +174,7 @@ private:
 	void retry_header_range (bitcoin_headers_query const &, nano::account const &);
 	uint64_t next_header_range_session{};
 	std::chrono::steady_clock::time_point header_range_retry{};
-	bool apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const &, bitcoin_headers_query const &);
+	bool apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const &, bitcoin_headers_query const &, nano::bitcoin::hash_bytes * last_hash = nullptr);
 	std::atomic<bool> bitcoin_header_sync_requested{ false };
 	std::atomic<bool> bitcoin_evidence_promotion_requested{ false };
 	struct gossip_transfer_key

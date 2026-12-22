@@ -68,6 +68,11 @@ bitcoin_header_result validate_bitcoin_header (
 nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
 nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const &, bitcoin_header_validation_cache * = nullptr);
 
+/** Derive the hash from raw bytes and validate before storing the header. */
+bitcoin_header_result validate_raw_bitcoin_header (
+nano::store::ledger_store &, nano::store::write_transaction const &, std::string_view network,
+nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header &, bitcoin_header_validation_cache * = nullptr);
+
 /** Check raw transaction txid and its Merkle branch against the validated best chain and maturity. */
 bitcoin_evidence_result validate_bitcoin_evidence (
 nano::store::ledger_store &, nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis,

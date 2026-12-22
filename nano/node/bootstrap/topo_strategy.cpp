@@ -2752,7 +2752,7 @@ bool topo_strategy::holds_header_range_channel (id_t id) const
 	return header_ranges && header_ranges->locator_id == id;
 }
 
-bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag)
+bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, async_tag const & tag, nano::unique_lock<nano::mutex> * lock)
 {
 	debug_assert (!ctx.mutex.try_lock ());
 	if (!ctx.fastcoin_bitcoin_headers_enabled)
@@ -2791,6 +2791,9 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		if (load != session.peer_load.end () && --load->second == 0)
 			session.peer_load.erase (load);
 		session.completed.emplace (query.range_start, response);
+		if (session.applying)
+			return true;
+		session.applying = true;
 		while (true)
 		{
 			auto it = session.completed.find (session.next_apply);
@@ -2809,11 +2812,34 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 			}
 			auto batch = std::move (it->second);
 			session.completed.erase (it);
-			if (!apply_bitcoin_headers (batch, ordered))
+			auto const session_id = session.id;
+			if (lock)
+				lock->unlock ();
+			nano::bitcoin::hash_bytes hash{};
+			bool applied;
+			try
+			{
+				applied = apply_bitcoin_headers (batch, ordered, &hash);
+			}
+			catch (...)
+			{
+				if (lock)
+					lock->lock ();
+				if (header_ranges && header_ranges->id == session_id)
+					return fail ();
+				return false;
+			}
+			if (lock)
+				lock->lock ();
+			// The session may have been retired while validation ran.
+			if (!header_ranges || header_ranges->id != session_id)
+				return false;
+			if (!applied)
 				return fail ();
-			session.applied_hash = nano::store::ledger::fastcoin_bitcoin_header_hash (batch.headers.back ());
+			session.applied_hash = hash;
 			session.next_apply += static_cast<uint32_t> (batch.headers.size ());
 		}
+		session.applying = false;
 		if (session.next_apply > session.anchor_height)
 		{
 			auto transaction = ctx.ledger.store.tx_begin_read ();
@@ -2825,7 +2851,25 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		ctx.condition.notify_all ();
 		return true;
 	}
-	if (!apply_bitcoin_headers (response, query))
+	// Locator batches can be validated and committed without blocking
+	// unrelated bootstrap responses. Session state is accessed after relocking.
+	if (lock)
+		lock->unlock ();
+	nano::bitcoin::hash_bytes last_hash{};
+	bool applied;
+	try
+	{
+		applied = apply_bitcoin_headers (response, query, &last_hash);
+	}
+	catch (...)
+	{
+		if (lock)
+			lock->lock ();
+		throw;
+	}
+	if (lock)
+		lock->lock ();
+	if (!applied)
 		return false;
 	if (response.headers.size () == nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers)
 	{
@@ -2834,9 +2878,8 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		if (!header_ranges && end_height <= response.tip_height && tag.channel->get_network_version () >= 0x17
 		&& std::chrono::steady_clock::now () >= header_range_retry)
 		{
-			auto const last_hash = nano::store::ledger::fastcoin_bitcoin_header_hash (response.headers.back ());
 			header_ranges = header_range_session{ tag.channel, response.tip_height, response.tip_hash,
-				++next_header_range_session, tag.id, static_cast<uint32_t> (end_height), static_cast<uint32_t> (end_height), last_hash, {}, {}, {}, 0, {} };
+				++next_header_range_session, tag.id, static_cast<uint32_t> (end_height), static_cast<uint32_t> (end_height), last_hash, false, {}, {}, {}, 0, {} };
 			// Transfer this request's peer reservation to the range session.
 			ctx.condition.notify_all ();
 			return true;
@@ -2847,7 +2890,7 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 	return true;
 }
 
-bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, bitcoin_headers_query const & query)
+bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const & response, bitcoin_headers_query const & query, nano::bitcoin::hash_bytes * last_hash)
 {
 	if (response.bitcoin_genesis != ctx.bitcoin_genesis || response.bitcoin_genesis != query.bitcoin_genesis
 	|| response.headers.size () > nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers
@@ -2869,7 +2912,6 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 	if (response.start_height + response.headers.size () - 1 > response.tip_height)
 		return false;
 
-	auto expected_parent = response.base_hash;
 	std::vector<nano::store::ledger::fastcoin_bitcoin_header> candidates;
 	candidates.reserve (response.headers.size ());
 	uint32_t height = response.start_height;
@@ -2880,13 +2922,7 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 			if (std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
 				return false;
 		}
-		else if (!std::equal (expected_parent.begin (), expected_parent.end (), raw.begin () + 4))
-			return false;
-		auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
-		if (height == 0 && hash != ctx.bitcoin_genesis)
-			return false;
-		candidates.push_back ({ ctx.bitcoin_genesis, hash, height, raw });
-		expected_parent = hash;
+		candidates.push_back ({ ctx.bitcoin_genesis, {}, height, raw });
 		++height;
 	}
 	if (ctx.ledger.store.get_mode () == nano::store::open_mode::read_write)
@@ -2894,23 +2930,23 @@ bool topo_strategy::apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin
 		auto transaction = ctx.ledger.store.tx_begin_write ();
 		auto const source_tip = ctx.ledger.store.fastcoin_bitcoin_header.source_tip (transaction, ctx.bitcoin_genesis);
 		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
-		auto const stored_count = ctx.ledger.store.fastcoin_bitcoin_header.count (transaction);
-		std::size_t added{};
-		for (auto const & candidate : candidates)
+		auto expected_parent = response.base_hash;
+		for (auto & candidate : candidates)
 		{
-			// Validation writes the header with its cumulative work.
-			if (stored_count + added >= nano::store::ledger::fastcoin_bitcoin_header_view::max_records
-			&& !ctx.ledger.store.fastcoin_bitcoin_header.get (transaction, ctx.bitcoin_genesis, candidate.hash))
+			if (candidate.height > 0 && !std::equal (expected_parent.begin (), expected_parent.end (), candidate.raw.begin () + 4))
 				return false;
-			if (nano::fastcoin::validate_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
+			// The raw validator derives the hash before checking proof of work.
+			if (nano::fastcoin::validate_raw_bitcoin_header (ctx.ledger.store, transaction, ctx.bitcoin_network, ctx.bitcoin_genesis, candidate, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
 				return false;
-			++added;
+			expected_parent = candidate.hash;
 			// Preserve the direct source's active chain while it exists. Peer branches
 			// are retained as candidates and can be selected after independent validation.
 			if (!source_tip || candidate.height > source_tip->height)
 				ctx.ledger.store.fastcoin_bitcoin_header.set_active (transaction, ctx.bitcoin_genesis, candidate.height, candidate.hash);
 		}
 		auto const & last = candidates.back ();
+		if (last_hash)
+			*last_hash = last.hash;
 		if (!source_tip || last.height > source_tip->height)
 			ctx.ledger.store.fastcoin_bitcoin_header.set_tip (transaction, ctx.bitcoin_genesis, { last.hash, last.height });
 		ctx.stats.add (nano::stat::type::bootstrap, nano::stat::detail::bitcoin_headers, nano::stat::dir::in, candidates.size ());

@@ -430,12 +430,11 @@ hash_bytes electrum_script_hash (std::vector<uint8_t> const & script)
 	return result;
 }
 
-bitcoin_header_result validate_bitcoin_header (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
+static bitcoin_header_result validate_header_impl (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
 std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const & candidate, bitcoin_header_validation_cache * cache)
 {
 	auto const rules = rules_for (network);
-	if (!rules || candidate.bitcoin_genesis != genesis || candidate.height > 10'000'000
-	|| nano::store::ledger::fastcoin_bitcoin_header_hash (candidate.raw) != candidate.hash)
+	if (!rules || candidate.bitcoin_genesis != genesis || candidate.height > 10'000'000)
 		return bitcoin_header_result::invalid;
 
 	auto const time = read_le32 (candidate.raw.data () + 68);
@@ -592,6 +591,21 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 		store.fastcoin_bitcoin_header.set_best_tip (txn, genesis, { stored.hash, stored.height });
 	}
 	return bitcoin_header_result::valid;
+}
+
+bitcoin_header_result validate_bitcoin_header (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
+std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header const & candidate, bitcoin_header_validation_cache * cache)
+{
+	if (nano::store::ledger::fastcoin_bitcoin_header_hash (candidate.raw) != candidate.hash)
+		return bitcoin_header_result::invalid;
+	return validate_header_impl (store, txn, network, genesis, candidate, cache);
+}
+
+bitcoin_header_result validate_raw_bitcoin_header (nano::store::ledger_store & store, nano::store::write_transaction const & txn,
+std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store::ledger::fastcoin_bitcoin_header & candidate, bitcoin_header_validation_cache * cache)
+{
+	candidate.hash = nano::store::ledger::fastcoin_bitcoin_header_hash (candidate.raw);
+	return validate_header_impl (store, txn, network, genesis, candidate, cache);
 }
 
 bool parse_bitcoin_transaction (std::vector<uint8_t> const & raw, nano::bitcoin::hash_bytes & txid,

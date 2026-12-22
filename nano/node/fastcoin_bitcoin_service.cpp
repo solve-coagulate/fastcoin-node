@@ -1482,18 +1482,15 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		}
 		auto last_hash = previous_hash;
 		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
-		auto const stored_header_count = store.fastcoin_bitcoin_header.count (transaction);
-		std::size_t new_headers{};
 		try
 		{
 			for (size_t offset = 0; offset < raw_headers.size (); offset += 80)
 			{
 				nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
 				std::copy_n (raw_headers.begin () + offset, 80, raw.begin ());
-				auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
 				if (height == 0)
 				{
-					if (hash != genesis || std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
+					if (std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
 						throw std::runtime_error{ "Electrum returned an invalid Bitcoin genesis header" };
 				}
 				else if (!std::equal (previous_hash.begin (), previous_hash.end (), raw.begin () + 4))
@@ -1501,15 +1498,12 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 					throw std::runtime_error{ "Electrum returned a discontinuous Bitcoin header range" };
 				}
 
-				nano::store::ledger::fastcoin_bitcoin_header record{ genesis, hash, height, raw };
+				nano::store::ledger::fastcoin_bitcoin_header record{ genesis, {}, height, raw };
 				// Validation persists the header with its chain work. Avoid writing
 				// an unvalidated copy first and then rewriting it.
-				if (stored_header_count + new_headers >= nano::store::ledger::fastcoin_bitcoin_header_view::max_records
-				&& !store.fastcoin_bitcoin_header.get (transaction, genesis, hash))
-					throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
-				if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
+				if (nano::fastcoin::validate_raw_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
 					throw std::runtime_error{ "Electrum header failed independent Bitcoin consensus validation" };
-				++new_headers;
+				auto const & hash = record.hash;
 				store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
 				previous_hash = hash;
 				last_hash = hash;
