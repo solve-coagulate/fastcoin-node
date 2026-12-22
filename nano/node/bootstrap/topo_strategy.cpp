@@ -40,9 +40,10 @@ using namespace std::chrono_literals;
 
 namespace
 {
-constexpr unsigned bitcoin_header_range_per_peer = 8;
-constexpr unsigned bitcoin_header_range_window = 32;
+constexpr unsigned bitcoin_header_range_per_peer = 4;
+constexpr unsigned bitcoin_header_range_window = 16;
 constexpr unsigned bitcoin_header_reorder_window = bitcoin_header_range_window * 8;
+constexpr unsigned bitcoin_header_range_retries = 3;
 // Per-pool cap on pre-check pages in flight; the scan loop back-pressures each head class on this so pages are never dropped
 constexpr std::size_t max_precheck_tasks = 64;
 // Maximum blocks released to the block processor per submit iteration
@@ -2181,8 +2182,8 @@ void topo_strategy::run_bitcoin_header_sync ()
 				return true;
 			if (header_ranges)
 				return header_ranges->in_flight < bitcoin_header_range_window
-				&& header_ranges->in_flight + header_ranges->completed.size () < bitcoin_header_reorder_window
-				&& header_ranges->next_fetch <= header_ranges->anchor_height;
+				&& (!header_ranges->retry.empty () || header_ranges->in_flight + header_ranges->completed.size () < bitcoin_header_reorder_window)
+				&& (!header_ranges->retry.empty () || header_ranges->next_fetch <= header_ranges->anchor_height);
 			return bitcoin_header_sync_requested.exchange (false) || std::chrono::steady_clock::now () >= next_sync;
 		});
 		{
@@ -2203,7 +2204,8 @@ void topo_strategy::run_bitcoin_header_sync ()
 				range_session = true;
 				auto & session = *header_ranges;
 				while (session.in_flight < bitcoin_header_range_window
-				&& session.in_flight + session.completed.size () < bitcoin_header_reorder_window && session.next_fetch <= session.anchor_height)
+				&& (!session.retry.empty () || session.in_flight + session.completed.size () < bitcoin_header_reorder_window)
+				&& (!session.retry.empty () || session.next_fetch <= session.anchor_height))
 				{
 					std::vector<nano::account> excluded;
 					for (auto const & [peer, count] : session.peer_load)
@@ -2212,17 +2214,21 @@ void topo_strategy::run_bitcoin_header_sync ()
 					auto acquired = ctx.peers.acquire ({ nano::node_capabilities::bitcoin_headers }, excluded);
 					if (!acquired.channel)
 						break;
-					auto const count = static_cast<uint16_t> (std::min<uint64_t> (700, uint64_t{ session.anchor_height } + 1 - session.next_fetch));
+					auto const start = session.retry.empty () ? session.next_fetch : *session.retry.begin ();
+					auto const count = static_cast<uint16_t> (std::min<uint64_t> (700, uint64_t{ session.anchor_height } + 1 - start));
 					bitcoin_headers_query range;
 					range.bitcoin_genesis = ctx.bitcoin_genesis;
-					range.range_start = session.next_fetch;
+					range.range_start = start;
 					range.anchor_height = session.anchor_height;
 					range.anchor_hash = session.anchor_hash;
 					range.range_session = session.id;
 					range.count = count;
 					ranges.emplace_back (acquired.channel, range);
 					++session.peer_load[acquired.node_id];
-					session.next_fetch += count;
+					if (session.retry.empty ())
+						session.next_fetch += count;
+					else
+						session.retry.erase (session.retry.begin ());
 					++session.in_flight;
 				}
 			}
@@ -2775,6 +2781,7 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		if (session.in_flight == 0)
 			return fail ();
 		--session.in_flight;
+		session.retry_attempts.erase (query.range_start);
 		auto load = session.peer_load.find (tag.node_id);
 		if (load != session.peer_load.end () && --load->second == 0)
 			session.peer_load.erase (load);
@@ -2820,7 +2827,7 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		&& std::chrono::steady_clock::now () >= header_range_retry)
 		{
 			header_ranges = header_range_session{ tag.channel, response.tip_height, response.tip_hash,
-				++next_header_range_session, tag.id, local_tip->height + 1, local_tip->height + 1, {}, 0, {} };
+				++next_header_range_session, tag.id, local_tip->height + 1, local_tip->height + 1, {}, {}, {}, 0, {} };
 			// Transfer this request's peer reservation to the range session.
 			ctx.condition.notify_all ();
 			return true;
@@ -3016,6 +3023,18 @@ void topo_strategy::timeout (async_tag const & tag)
 			if (query && query->range_start != 0 && header_ranges
 			&& header_ranges->id == query->range_session)
 			{
+				auto & session = *header_ranges;
+				if (++session.retry_attempts[query->range_start] <= bitcoin_header_range_retries)
+				{
+					if (session.in_flight > 0)
+						--session.in_flight;
+					auto load = session.peer_load.find (tag.node_id);
+					if (load != session.peer_load.end () && --load->second == 0)
+						session.peer_load.erase (load);
+					session.retry.insert (query->range_start);
+					ctx.condition.notify_all ();
+					break;
+				}
 				ctx.peers.release (header_ranges->channel);
 				header_ranges.reset ();
 				header_range_retry = std::chrono::steady_clock::now () + 5min;

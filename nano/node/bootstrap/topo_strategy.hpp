@@ -163,6 +163,8 @@ private:
 		uint32_t next_fetch{};
 		uint32_t next_apply{};
 		std::map<uint32_t, nano::messages::asc_pull_ack::bitcoin_headers_payload> completed;
+		std::set<uint32_t> retry;
+		std::map<uint32_t, unsigned> retry_attempts;
 		unsigned in_flight{};
 		std::map<nano::account, unsigned> peer_load;
 	};
