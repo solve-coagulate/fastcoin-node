@@ -451,7 +451,7 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 			&& std::equal (cache->parent->hash.begin (), cache->parent->hash.end (), candidate.raw.begin () + 4))
 				return cache->parent;
 			return parent_of (store, txn, genesis, candidate);
-		} ();
+		}();
 		if (!parent || parent->height + 1 != candidate.height || !parent->chain_work)
 			return bitcoin_header_result::missing_parent;
 		if (!std::equal (parent->hash.begin (), parent->hash.end (), candidate.raw.begin () + 4))

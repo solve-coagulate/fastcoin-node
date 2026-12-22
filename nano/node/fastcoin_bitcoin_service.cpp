@@ -21,8 +21,8 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
-#include <future>
 #include <deque>
+#include <future>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -503,22 +503,22 @@ public:
 		try
 		{
 			for (std::size_t i = 0; i < count; ++i)
-			workers.emplace_back ([this] {
-				scoped_electrum_cache clients;
-				while (true)
-				{
-					std::packaged_task<std::vector<uint8_t> ()> task;
+				workers.emplace_back ([this] {
+					scoped_electrum_cache clients;
+					while (true)
 					{
-						std::unique_lock lock{ mutex };
-						condition.wait (lock, [this] { return stopping || !tasks.empty (); });
-						if (stopping && tasks.empty ())
-							return;
-						task = std::move (tasks.front ());
-						tasks.pop_front ();
+						std::packaged_task<std::vector<uint8_t> ()> task;
+						{
+							std::unique_lock lock{ mutex };
+							condition.wait (lock, [this] { return stopping || !tasks.empty (); });
+							if (stopping && tasks.empty ())
+								return;
+							task = std::move (tasks.front ());
+							tasks.pop_front ();
+						}
+						task ();
 					}
-					task ();
-				}
-			});
+				});
 		}
 		catch (...)
 		{
@@ -604,7 +604,7 @@ std::optional<std::vector<uint8_t>> decode_hex_bytes (std::string const & hex, s
 			table['A' + i] = 10 + i;
 		}
 		return table;
-	} ();
+	}();
 	for (size_t i = 0; i < result.size (); ++i)
 	{
 		auto const high = digits[static_cast<unsigned char> (hex[i * 2])];

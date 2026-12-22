@@ -100,7 +100,8 @@ nano::messages::asc_pull_req build_message (query_descriptor const & query, nano
 				message.id = id;
 				message.type = nano::messages::asc_pull_type::bitcoin_header_range;
 				message.payload = nano::messages::asc_pull_req::bitcoin_header_range_payload{
-					query.bitcoin_genesis, query.anchor_height, query.anchor_hash, query.range_start, query.count };
+					query.bitcoin_genesis, query.anchor_height, query.anchor_hash, query.range_start, query.count
+				};
 				message.update_header ();
 				return message;
 			}
