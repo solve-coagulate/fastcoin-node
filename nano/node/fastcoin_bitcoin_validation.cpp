@@ -69,17 +69,6 @@ uint64_t read_le64 (uint8_t const * bytes)
 	return value;
 }
 
-bigint from_little_endian (uint8_t const * bytes, size_t size)
-{
-	bigint result{};
-	for (size_t i = size; i > 0; --i)
-	{
-		result <<= 8;
-		result += bytes[i - 1];
-	}
-	return result;
-}
-
 bigint from_big_endian (std::array<uint8_t, 32> const & bytes)
 {
 	bigint result{};
@@ -436,12 +425,34 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	auto const rules = rules_for (network);
 	if (!rules || candidate.bitcoin_genesis != genesis || candidate.height > 10'000'000)
 		return bitcoin_header_result::invalid;
+	if (cache && (cache->genesis != genesis || cache->network != network))
+	{
+		*cache = {};
+		cache->genesis = genesis;
+		cache->network = network;
+	}
 
 	auto const time = read_le32 (candidate.raw.data () + 68);
 	auto const bits = read_le32 (candidate.raw.data () + 72);
-	auto const target = decode_compact_target (bits);
-	auto const limit = decode_compact_target (rules->pow_limit_bits);
-	if (!target || !limit || *target > *limit || from_little_endian (candidate.hash.data (), candidate.hash.size ()) > *target
+	std::array<uint8_t, 32> target_bytes{};
+	if (cache && cache->target_bits == bits)
+		target_bytes = cache->target;
+	else
+	{
+		auto const target = decode_compact_target (bits);
+		auto const limit = decode_compact_target (rules->pow_limit_bits);
+		if (!target || !limit || *target > *limit)
+			return bitcoin_header_result::invalid;
+		target_bytes = to_big_endian (*target);
+		if (cache)
+		{
+			cache->target = target_bytes;
+			cache->target_bits = bits;
+		}
+	}
+	// Compare the little-endian hash to the target without allocating a
+	// multiprecision integer for every header.
+	if (std::lexicographical_compare (target_bytes.begin (), target_bytes.end (), candidate.hash.rbegin (), candidate.hash.rend ())
 	|| static_cast<uint64_t> (time) > static_cast<uint64_t> (std::time (nullptr)) + max_future_seconds)
 		return bitcoin_header_result::invalid;
 
@@ -535,7 +546,7 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	}
 	else
 	{
-		bigint const work = (bigint{ 1 } << 256) / (*target + 1);
+		bigint const work = (bigint{ 1 } << 256) / (*decode_compact_target (bits) + 1);
 		total_work += work;
 		if (cache)
 		{
@@ -551,7 +562,13 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	store.fastcoin_bitcoin_header.put (txn, stored);
 	if (cache)
 		cache->parent = stored;
-	auto const best_tip = store.fastcoin_bitcoin_header.best_tip (txn, genesis);
+	// The cache is scoped to the caller's write transaction.
+	if (cache && !cache->best_tip_loaded)
+	{
+		cache->best_tip = store.fastcoin_bitcoin_header.best_tip (txn, genesis);
+		cache->best_tip_loaded = true;
+	}
+	auto const best_tip = cache ? cache->best_tip : store.fastcoin_bitcoin_header.best_tip (txn, genesis);
 	// The overwhelmingly common case is a direct extension of the best chain.
 	// Its parent is already the best tip, so no ancestry walk is necessary.
 	if (best_tip && candidate.height == best_tip->height + 1
@@ -559,6 +576,8 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 	{
 		store.fastcoin_bitcoin_header.set_best_active (txn, genesis, candidate.height, candidate.hash);
 		store.fastcoin_bitcoin_header.set_best_tip (txn, genesis, { candidate.hash, candidate.height });
+		if (cache)
+			cache->best_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ candidate.hash, candidate.height };
 		return bitcoin_header_result::valid;
 	}
 	std::optional<bigint> best_work;
@@ -589,6 +608,8 @@ std::string_view network, nano::bitcoin::hash_bytes const & genesis, nano::store
 		for (auto it = path.rbegin (); it != path.rend (); ++it)
 			store.fastcoin_bitcoin_header.set_best_active (txn, genesis, it->height, it->hash);
 		store.fastcoin_bitcoin_header.set_best_tip (txn, genesis, { stored.hash, stored.height });
+		if (cache)
+			cache->best_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ stored.hash, stored.height };
 	}
 	return bitcoin_header_result::valid;
 }

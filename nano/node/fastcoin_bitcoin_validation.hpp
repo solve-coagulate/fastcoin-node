@@ -54,13 +54,21 @@ struct bitcoin_op0_spend_match
 	uint32_t previous_output_index{};
 };
 
+// Use within one write transaction for one chain. Discard after commit or
+// any external modification to the best-chain index.
 struct bitcoin_header_validation_cache
 {
+	std::optional<nano::bitcoin::hash_bytes> genesis;
+	std::string network;
 	nano::bitcoin::hash_bytes tip{};
 	std::deque<uint32_t> times;
 	std::optional<nano::store::ledger::fastcoin_bitcoin_header> parent;
 	std::optional<uint32_t> work_bits;
 	std::array<uint8_t, 32> work{};
+	std::optional<uint32_t> target_bits;
+	std::array<uint8_t, 32> target{};
+	bool best_tip_loaded{};
+	std::optional<nano::store::ledger::fastcoin_bitcoin_header_tip> best_tip;
 };
 
 /** Validate a candidate header, persist its cumulative work, and update the best-work chain. */
