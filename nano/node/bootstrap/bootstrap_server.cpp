@@ -698,7 +698,9 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 	payload.tip_hash = request.anchor_hash;
 	auto const & headers = store.fastcoin_bitcoin_header;
 	// All lookups share the same read transaction so a reorganization cannot change the anchor mid-response.
-	if (request.valid () && headers.best_active_hash (transaction, request.genesis, request.anchor_height) == request.anchor_hash)
+	auto const tip = headers.best_tip (transaction, request.genesis);
+	if (request.valid () && tip && request.anchor_height <= tip->height
+	&& headers.best_active_hash (transaction, request.genesis, request.anchor_height) == request.anchor_hash)
 	{
 		if (auto const base = headers.best_active_hash (transaction, request.genesis, request.start_height - 1))
 		{
@@ -739,6 +741,8 @@ nano::messages::asc_pull_ack nano::bootstrap_server::process (secure::transactio
 		payload.tip_hash = tip->hash;
 		for (auto const & point : request.locator)
 		{
+			if (point.height > tip->height)
+				continue;
 			if (auto const local_hash = store.fastcoin_bitcoin_header.best_active_hash (transaction, request.bitcoin_genesis, point.height);
 				local_hash && *local_hash == point.hash)
 			{

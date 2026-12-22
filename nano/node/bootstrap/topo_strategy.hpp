@@ -169,6 +169,7 @@ private:
 		std::map<nano::account, unsigned> peer_load;
 	};
 	std::optional<header_range_session> header_ranges;
+	void retry_header_range (bitcoin_headers_query const &, nano::account const &);
 	uint64_t next_header_range_session{};
 	std::chrono::steady_clock::time_point header_range_retry{};
 	bool apply_bitcoin_headers (nano::messages::asc_pull_ack::bitcoin_headers_payload const &, bitcoin_headers_query const &);

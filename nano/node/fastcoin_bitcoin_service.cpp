@@ -500,7 +500,9 @@ class header_fetch_workers
 public:
 	explicit header_fetch_workers (std::size_t count)
 	{
-		for (std::size_t i = 0; i < count; ++i)
+		try
+		{
+			for (std::size_t i = 0; i < count; ++i)
 			workers.emplace_back ([this] {
 				scoped_electrum_cache clients;
 				while (true)
@@ -517,6 +519,18 @@ public:
 					task ();
 				}
 			});
+		}
+		catch (...)
+		{
+			{
+				std::lock_guard lock{ mutex };
+				stopping = true;
+			}
+			condition.notify_all ();
+			for (auto & worker : workers)
+				worker.join ();
+			throw;
+		}
 	}
 
 	~header_fetch_workers ()
@@ -1185,6 +1199,9 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 			throw std::runtime_error{ "Electrum tip did not match stored Bitcoin headers" };
 		return;
 	}
+	// A short catch-up only needs the selected provider. Avoid probing other
+	// servers and starting a worker pool for routine tip updates.
+	auto const bulk_sync = uint64_t{ source_tip_height } - start_height + 1 > default_header_batch;
 
 	// Fetch independent ranges concurrently. Each worker owns its Electrum
 	// connection and the writer consumes results in height order.
@@ -1196,7 +1213,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	};
 	std::vector<header_source> sources;
 	std::vector<std::string> healthy_discovered;
-	if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
+	if (!bulk_sync)
 		sources.push_back ({ server, default_header_batch });
 	auto add_source = [&] (std::string const & endpoint) {
 		try
@@ -1240,7 +1257,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	};
 	for (auto const & endpoint : config.fastcoin_bitcoin_spv_servers)
 	{
-		if (uint64_t{ source_tip_height } + 1 <= default_header_batch)
+		if (!bulk_sync)
 			break;
 		if (sources.size () >= max_header_sources)
 			break;
@@ -1254,7 +1271,7 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	}
 	// Peer advertisements are untrusted hints. Limit connection attempts and
 	// accept only TCP endpoints on the same advertised tip.
-	if (uint64_t{ source_tip_height } + 1 > default_header_batch && sources.size () < max_header_sources)
+	if (bulk_sync && sources.size () < max_header_sources)
 	{
 		try
 		{
@@ -1308,8 +1325,9 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	};
 	auto const worker_count = std::min (max_parallel_header_fetches, sources.size () * max_header_fetches_per_peer);
 	std::vector<std::unique_ptr<header_fetch_workers>> workers;
-	for (std::size_t i = 0; i < sources.size (); ++i)
-		workers.push_back (std::make_unique<header_fetch_workers> (max_header_fetches_per_peer));
+	if (bulk_sync)
+		for (std::size_t i = 0; i < sources.size (); ++i)
+			workers.push_back (std::make_unique<header_fetch_workers> (max_header_fetches_per_peer));
 	std::vector<header_fetch> fetches;
 	std::map<uint32_t, std::vector<uint8_t>> completed;
 	uint64_t next_fetch = start_height;

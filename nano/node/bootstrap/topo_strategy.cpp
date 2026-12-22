@@ -2776,7 +2776,12 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 		};
 		if (response.bitcoin_genesis != query.bitcoin_genesis || response.start_height != query.range_start
 		|| response.tip_height != query.anchor_height || response.tip_hash != query.anchor_hash
-		|| response.headers.size () != query.count || session.completed.contains (query.range_start))
+		|| response.headers.size () != query.count)
+		{
+			retry_header_range (query, tag.node_id);
+			return false;
+		}
+		if (session.completed.contains (query.range_start))
 			return fail ();
 		if (session.in_flight == 0)
 			return fail ();
@@ -3000,6 +3005,28 @@ void topo_strategy::promote_pending_bitcoin_evidence ()
 		ctx.node.retry_deferred_bitcoin_claims ();
 }
 
+void topo_strategy::retry_header_range (bitcoin_headers_query const & query, nano::account const & node_id)
+{
+	if (!header_ranges || header_ranges->id != query.range_session)
+		return;
+	auto & session = *header_ranges;
+	if (session.in_flight > 0)
+		--session.in_flight;
+	auto load = session.peer_load.find (node_id);
+	if (load != session.peer_load.end () && --load->second == 0)
+		session.peer_load.erase (load);
+	if (++session.retry_attempts[query.range_start] <= bitcoin_header_range_retries)
+		session.retry.insert (query.range_start);
+	else
+	{
+		ctx.peers.release (session.channel);
+		header_ranges.reset ();
+		header_range_retry = std::chrono::steady_clock::now () + 5min;
+		bitcoin_header_sync_requested.store (true);
+	}
+	ctx.condition.notify_all ();
+}
+
 void topo_strategy::timeout (async_tag const & tag)
 {
 	debug_assert (!ctx.mutex.try_lock ());
@@ -3023,23 +3050,7 @@ void topo_strategy::timeout (async_tag const & tag)
 			if (query && query->range_start != 0 && header_ranges
 			&& header_ranges->id == query->range_session)
 			{
-				auto & session = *header_ranges;
-				if (++session.retry_attempts[query->range_start] <= bitcoin_header_range_retries)
-				{
-					if (session.in_flight > 0)
-						--session.in_flight;
-					auto load = session.peer_load.find (tag.node_id);
-					if (load != session.peer_load.end () && --load->second == 0)
-						session.peer_load.erase (load);
-					session.retry.insert (query->range_start);
-					ctx.condition.notify_all ();
-					break;
-				}
-				ctx.peers.release (header_ranges->channel);
-				header_ranges.reset ();
-				header_range_retry = std::chrono::steady_clock::now () + 5min;
-				bitcoin_header_sync_requested.store (true);
-				ctx.condition.notify_all ();
+				retry_header_range (*query, tag.node_id);
 			}
 		}
 		break;
