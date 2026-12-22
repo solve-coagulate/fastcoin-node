@@ -1178,19 +1178,58 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 	std::optional<nano::store::ledger::fastcoin_bitcoin_header_tip> previous_source_tip;
 	{
 		auto transaction = store.tx_begin_read ();
-		previous_source_tip = store.fastcoin_bitcoin_header.source_tip (transaction, genesis);
+		previous_source_tip = store.fastcoin_bitcoin_header.best_tip (transaction, genesis);
 	}
-	if (previous_source_tip && previous_source_tip->height <= source_tip_height)
+	// Find a common validated checkpoint even when switching from P2P or to
+	// a lagging provider. Back off exponentially before narrowing the fork.
+	if (previous_source_tip)
 	{
-		auto const checkpoint = electrum_call (server, "blockchain.block.header", "[" + std::to_string (previous_source_tip->height) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
-		auto const checkpoint_bytes = decode_hex_bytes (electrum_string (checkpoint), 80);
-		if (checkpoint_bytes && checkpoint_bytes->size () == 80)
-		{
+		auto const local_tip = *previous_source_tip;
+		auto matches = [&] (uint32_t height) -> std::optional<nano::bitcoin::hash_bytes> {
+			std::optional<nano::bitcoin::hash_bytes> local;
+			{
+				auto transaction = store.tx_begin_read ();
+				local = store.fastcoin_bitcoin_header.best_active_hash (transaction, genesis, height);
+			}
+			if (!local)
+				return std::nullopt;
+			auto const checkpoint = electrum_call (server, "blockchain.block.header", "[" + std::to_string (height) + "]", config.fastcoin_bitcoin_spv_timeout_ms);
+			auto const bytes = decode_hex_bytes (electrum_string (checkpoint), 80);
+			if (!bytes || bytes->size () != 80)
+				throw std::runtime_error{ "Invalid Electrum checkpoint" };
 			nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
-			std::copy (checkpoint_bytes->begin (), checkpoint_bytes->end (), raw.begin ());
-			if (nano::store::ledger::fastcoin_bitcoin_header_hash (raw) == previous_source_tip->hash)
-				start_height = previous_source_tip->height + 1;
+			std::copy (bytes->begin (), bytes->end (), raw.begin ());
+			return nano::store::ledger::fastcoin_bitcoin_header_hash (raw) == *local ? local : std::nullopt;
+		};
+		uint32_t high = std::min (local_tip.height, source_tip_height);
+		uint32_t low = high;
+		uint64_t step = 1;
+		auto hash = matches (low);
+		while (!hash && low > 0)
+		{
+			high = low;
+			low = static_cast<uint32_t> (low > step ? low - step : 0);
+			step *= 2;
+			hash = matches (low);
 		}
+		if (hash)
+		{
+			while (high > low + 1)
+			{
+				auto const middle = low + (high - low) / 2;
+				if (auto match = matches (middle))
+				{
+					low = middle;
+					hash = match;
+				}
+				else
+					high = middle;
+			}
+			previous_source_tip = nano::store::ledger::fastcoin_bitcoin_header_tip{ *hash, low };
+			start_height = low + 1;
+		}
+		else
+			previous_source_tip.reset ();
 	}
 
 	if (start_height > source_tip_height)
@@ -1422,6 +1461,14 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		}
 		auto raw_headers = std::move (ready->second);
 		completed.erase (ready);
+		// Check the advertised final hash before publishing any part of this batch.
+		if (uint64_t{ start_height } + raw_headers.size () / 80 == uint64_t{ source_tip_height } + 1)
+		{
+			nano::store::ledger::fastcoin_bitcoin_raw_header final_raw{};
+			std::copy_n (raw_headers.end () - 80, 80, final_raw.begin ());
+			if (nano::store::ledger::fastcoin_bitcoin_header_hash (final_raw) != source_tip_hash)
+				throw std::runtime_error{ "Electrum tip did not match its downloaded Bitcoin headers" };
+		}
 
 		auto transaction = store.tx_begin_write ();
 		uint32_t height = start_height;
@@ -1437,34 +1484,48 @@ std::string const & server, uint32_t source_tip_height, nano::bitcoin::hash_byte
 		nano::fastcoin::bitcoin_header_validation_cache validation_cache;
 		auto const stored_header_count = store.fastcoin_bitcoin_header.count (transaction);
 		std::size_t new_headers{};
-		for (size_t offset = 0; offset < raw_headers.size (); offset += 80)
+		try
 		{
-			nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
-			std::copy_n (raw_headers.begin () + offset, 80, raw.begin ());
-			auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
-			if (height == 0)
+			for (size_t offset = 0; offset < raw_headers.size (); offset += 80)
 			{
-				if (hash != genesis || std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
-					throw std::runtime_error{ "Electrum returned an invalid Bitcoin genesis header" };
-			}
-			else if (!std::equal (previous_hash.begin (), previous_hash.end (), raw.begin () + 4))
-			{
-				throw std::runtime_error{ "Electrum returned a discontinuous Bitcoin header range" };
-			}
+				nano::store::ledger::fastcoin_bitcoin_raw_header raw{};
+				std::copy_n (raw_headers.begin () + offset, 80, raw.begin ());
+				auto const hash = nano::store::ledger::fastcoin_bitcoin_header_hash (raw);
+				if (height == 0)
+				{
+					if (hash != genesis || std::any_of (raw.begin () + 4, raw.begin () + 36, [] (uint8_t byte) { return byte != 0; }))
+						throw std::runtime_error{ "Electrum returned an invalid Bitcoin genesis header" };
+				}
+				else if (!std::equal (previous_hash.begin (), previous_hash.end (), raw.begin () + 4))
+				{
+					throw std::runtime_error{ "Electrum returned a discontinuous Bitcoin header range" };
+				}
 
-			nano::store::ledger::fastcoin_bitcoin_header record{ genesis, hash, height, raw };
-			// Validation persists the header with its chain work. Avoid writing
-			// an unvalidated copy first and then rewriting it.
-			if (stored_header_count + new_headers >= nano::store::ledger::fastcoin_bitcoin_header_view::max_records
-			&& !store.fastcoin_bitcoin_header.get (transaction, genesis, hash))
-				throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
-			if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
-				throw std::runtime_error{ "Electrum header failed independent Bitcoin consensus validation" };
-			++new_headers;
-			store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
-			previous_hash = hash;
-			last_hash = hash;
-			++height;
+				nano::store::ledger::fastcoin_bitcoin_header record{ genesis, hash, height, raw };
+				// Validation persists the header with its chain work. Avoid writing
+				// an unvalidated copy first and then rewriting it.
+				if (stored_header_count + new_headers >= nano::store::ledger::fastcoin_bitcoin_header_view::max_records
+				&& !store.fastcoin_bitcoin_header.get (transaction, genesis, hash))
+					throw std::runtime_error{ "Bitcoin header store capacity exceeded" };
+				if (nano::fastcoin::validate_bitcoin_header (store, transaction, config.fastcoin_bitcoin_network, genesis, record, &validation_cache) != nano::fastcoin::bitcoin_header_result::valid)
+					throw std::runtime_error{ "Electrum header failed independent Bitcoin consensus validation" };
+				++new_headers;
+				store.fastcoin_bitcoin_header.set_active (transaction, genesis, height, hash);
+				previous_hash = hash;
+				last_hash = hash;
+				++height;
+			}
+		}
+		catch (...)
+		{
+			// Write transactions commit on destruction. Publish the validated
+			// prefix so the source cursor agrees with the committed indexes.
+			if (height > start_height)
+			{
+				store.fastcoin_bitcoin_header.set_tip (transaction, genesis, { last_hash, height - 1 });
+				store.fastcoin_bitcoin_header.set_source_tip (transaction, genesis, { last_hash, height - 1 });
+			}
+			throw;
 		}
 		if (height == 0)
 			throw std::runtime_error{ "Electrum returned an empty Bitcoin header range" };

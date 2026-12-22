@@ -54,7 +54,8 @@ public:
 	std::optional<fastcoin_bitcoin_header_tip> best_tip (nano::store::transaction const &, nano::bitcoin::hash_bytes const & genesis) const;
 	size_t count (nano::store::transaction const &) const;
 
-	static constexpr size_t max_records = 1'000'000;
+	// Allow the full supported height range plus a bounded allowance for forks.
+	static constexpr size_t max_records = 10'000'001 + 1'000'000;
 
 private:
 	nano::store::backend & backend;

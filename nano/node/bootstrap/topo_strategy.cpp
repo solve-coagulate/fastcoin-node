@@ -2799,22 +2799,25 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 			bitcoin_headers_query ordered;
 			ordered.bitcoin_genesis = query.bitcoin_genesis;
 			ordered.locator.push_back ({ it->second.start_height - 1, it->second.base_hash });
-			// The base must be the locally validated active chain, even if responses arrived out of order.
+			// Follow the validated peer branch even before it has more work
+			// than the incumbent best chain.
 			{
 				auto transaction = ctx.ledger.store.tx_begin_read ();
-				if (ctx.ledger.store.fastcoin_bitcoin_header.best_active_hash (transaction, ctx.bitcoin_genesis, it->second.start_height - 1) != it->second.base_hash)
+				auto const parent = ctx.ledger.store.fastcoin_bitcoin_header.get (transaction, ctx.bitcoin_genesis, session.applied_hash);
+				if (!parent || !parent->chain_work || parent->height != it->second.start_height - 1 || session.applied_hash != it->second.base_hash)
 					return fail ();
 			}
 			auto batch = std::move (it->second);
 			session.completed.erase (it);
 			if (!apply_bitcoin_headers (batch, ordered))
 				return fail ();
+			session.applied_hash = nano::store::ledger::fastcoin_bitcoin_header_hash (batch.headers.back ());
 			session.next_apply += static_cast<uint32_t> (batch.headers.size ());
 		}
 		if (session.next_apply > session.anchor_height)
 		{
 			auto transaction = ctx.ledger.store.tx_begin_read ();
-			if (ctx.ledger.store.fastcoin_bitcoin_header.best_active_hash (transaction, ctx.bitcoin_genesis, session.anchor_height) != session.anchor_hash)
+			if (session.applied_hash != session.anchor_hash)
 				return fail ();
 			ctx.peers.release (session.channel);
 			header_ranges.reset ();
@@ -2827,12 +2830,13 @@ bool topo_strategy::process (nano::messages::asc_pull_ack::bitcoin_headers_paylo
 	if (response.headers.size () == nano::messages::asc_pull_ack::bitcoin_headers_payload::max_headers)
 	{
 		auto transaction = ctx.ledger.store.tx_begin_read ();
-		auto const local_tip = ctx.ledger.store.fastcoin_bitcoin_header.best_tip (transaction, ctx.bitcoin_genesis);
-		if (!header_ranges && local_tip && local_tip->height < response.tip_height && tag.channel->get_network_version () >= 0x17
+		auto const end_height = uint64_t{ response.start_height } + response.headers.size ();
+		if (!header_ranges && end_height <= response.tip_height && tag.channel->get_network_version () >= 0x17
 		&& std::chrono::steady_clock::now () >= header_range_retry)
 		{
+			auto const last_hash = nano::store::ledger::fastcoin_bitcoin_header_hash (response.headers.back ());
 			header_ranges = header_range_session{ tag.channel, response.tip_height, response.tip_hash,
-				++next_header_range_session, tag.id, local_tip->height + 1, local_tip->height + 1, {}, {}, {}, 0, {} };
+				++next_header_range_session, tag.id, static_cast<uint32_t> (end_height), static_cast<uint32_t> (end_height), last_hash, {}, {}, {}, 0, {} };
 			// Transfer this request's peer reservation to the range session.
 			ctx.condition.notify_all ();
 			return true;

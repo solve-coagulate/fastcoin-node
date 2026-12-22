@@ -125,25 +125,38 @@ void fastcoin_bitcoin_header_view::put (nano::store::write_transaction const & t
 	if (header.height > 10'000'000)
 		throw std::invalid_argument{ "invalid Bitcoin header height" };
 	auto record = header;
-	if (auto const existing = get (txn, header.bitcoin_genesis, header.hash))
+	auto const existing = get (txn, header.bitcoin_genesis, header.hash);
+	if (existing)
 	{
 		if (existing->raw != header.raw || existing->height != header.height)
 			throw std::runtime_error{ "Bitcoin header hash maps to conflicting header data" };
 		if (!record.chain_work)
 			record.chain_work = existing->chain_work;
 	}
+	// Initialize the counter once for databases created before it existed.
+	auto const previous_count = existing ? std::optional<size_t>{} : std::optional<size_t>{ count (txn) };
 	auto const key = header_key (header.bitcoin_genesis, header.hash);
 	auto const value = std::make_shared<std::vector<uint8_t>> (header_value (record));
 	auto const status = backend.put (txn, nano::store::table::fastcoin_bitcoin_headers,
 	nano::store::db_val{ key.size (), key.data () }, nano::store::db_val{ value });
 	backend.release_assert_success (status);
+	if (previous_count)
+	{
+		std::vector<uint8_t> value;
+		nano::vectorstream stream{ value };
+		nano::write_big_endian (stream, static_cast<uint64_t> (*previous_count + 1));
+		release_assert (stream.pubsync () == 0);
+		uint8_t const key{ 5 };
+		backend.release_assert_success (backend.put (txn, nano::store::table::fastcoin_bitcoin_header_chain,
+		nano::store::db_val{ 1, &key }, nano::store::db_val{ std::make_shared<std::vector<uint8_t>> (std::move (value)) }));
+	}
 }
 
 bool fastcoin_bitcoin_header_view::put_if_capacity (nano::store::write_transaction const & txn, fastcoin_bitcoin_header const & header, size_t max_records)
 {
 	auto const key = header_key (header.bitcoin_genesis, header.hash);
 	if (!backend.exists (txn, nano::store::table::fastcoin_bitcoin_headers, nano::store::db_val{ key.size (), key.data () })
-	&& backend.count (txn, nano::store::table::fastcoin_bitcoin_headers) >= max_records)
+	&& count (txn) >= max_records)
 		return false;
 	put (txn, header);
 	return true;
@@ -306,6 +319,17 @@ std::optional<fastcoin_bitcoin_header_tip> fastcoin_bitcoin_header_view::best_ti
 
 size_t fastcoin_bitcoin_header_view::count (nano::store::transaction const & txn) const
 {
+	uint8_t const key{ 5 };
+	nano::store::db_val value;
+	auto const status = backend.get (txn, nano::store::table::fastcoin_bitcoin_header_chain, nano::store::db_val{ 1, &key }, value);
+	if (!backend.not_found (status))
+	{
+		backend.release_assert_success (status);
+		nano::bufferstream stream{ reinterpret_cast<uint8_t const *> (value.data ()), value.size () };
+		uint64_t result{};
+		nano::read_big_endian (stream, result);
+		return static_cast<size_t> (result);
+	}
 	return static_cast<size_t> (backend.count (txn, nano::store::table::fastcoin_bitcoin_headers));
 }
 }

@@ -162,6 +162,7 @@ private:
 		id_t locator_id{};
 		uint32_t next_fetch{};
 		uint32_t next_apply{};
+		nano::bitcoin::hash_bytes applied_hash{};
 		std::map<uint32_t, nano::messages::asc_pull_ack::bitcoin_headers_payload> completed;
 		std::set<uint32_t> retry;
 		std::map<uint32_t, unsigned> retry_attempts;
