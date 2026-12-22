@@ -233,5 +233,5 @@ nano::database_backend nano::default_database_backend ()
 		}
 		return std::nullopt;
 	}();
-	return env_override.value_or (nano::database_backend::lmdb);
+	return env_override.value_or (nano::database_backend::rocksdb);
 }
