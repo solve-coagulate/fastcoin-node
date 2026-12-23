@@ -8040,7 +8040,14 @@ mod bitcoin_header_peer_tests {
             ready_header_ranges(&completed, 1, 2800),
             vec![1, 701, 1401, 2101]
         );
-        for start in [1, 701, 1401, 2101] {
+        for start in [2801, 3501, 4201, 4901] {
+            completed.insert(start, batch(start, 700));
+        }
+        assert_eq!(
+            ready_header_ranges(&completed, 1, 6000),
+            vec![1, 701, 1401, 2101, 2801, 3501, 4201, 4901]
+        );
+        for start in [1, 701, 1401, 2101, 2801, 3501, 4201, 4901] {
             completed.remove(&start);
         }
         completed.insert(2801, batch(2801, 200));
