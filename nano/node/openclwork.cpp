@@ -317,7 +317,7 @@ nano::opencl_work::opencl_work (bool & error_a, nano::opencl_config const & conf
 									error_a |= program_error != CL_SUCCESS;
 									if (!error_a)
 									{
-										auto clBuildProgramError (clBuildProgram (program, static_cast<cl_uint> (selected_devices.size ()), selected_devices.data (), "-D __APPLE__", nullptr, nullptr));
+										auto clBuildProgramError (clBuildProgram (program, static_cast<cl_uint> (selected_devices.size ()), selected_devices.data (), nullptr, nullptr, nullptr));
 										error_a |= clBuildProgramError != CL_SUCCESS;
 										if (!error_a)
 										{

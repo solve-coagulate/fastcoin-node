@@ -288,7 +288,8 @@ private:
 			auto const raw_hex = hex (raw);
 			boost::asio::ip::tcp::socket socket{ io };
 			boost::system::error_code accept_error;
-			auto const deadline = std::chrono::steady_clock::now () + 5s;
+			// Node construction can take several seconds with debug RocksDB builds.
+			auto const deadline = std::chrono::steady_clock::now () + 60s;
 			while (!stopping && std::chrono::steady_clock::now () < deadline)
 			{
 				acceptor.accept (socket, accept_error);
@@ -340,7 +341,7 @@ private:
 			{
 				boost::asio::ip::tcp::socket claim_socket{ io };
 				boost::system::error_code claim_accept_error;
-				auto const claim_deadline = std::chrono::steady_clock::now () + 5s;
+				auto const claim_deadline = std::chrono::steady_clock::now () + 60s;
 				while (!stopping && std::chrono::steady_clock::now () < claim_deadline)
 				{
 					acceptor.accept (claim_socket, claim_accept_error);
