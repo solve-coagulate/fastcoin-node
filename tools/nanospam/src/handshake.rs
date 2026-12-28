@@ -28,6 +28,7 @@ pub(crate) async fn perform_handshake(
     let mut handshake = HandshakeProcess::new(
         genesis_hash,
         node_id_key,
+        0,
         syn_cookies,
         Arc::new(HandshakeStats::default()),
     );
