@@ -96,7 +96,9 @@ fn dependent_election() {
 
     assert_timely2(|| node.aec.is_active_hash(&send1.hash()));
     node.aec.cancel(&send1.qualified_root());
-    assert_timely(Duration::from_secs(30), || !node.aec.is_active_hash(&send1.hash()));
+    assert_timely(Duration::from_secs(30), || {
+        !node.aec.is_active_hash(&send1.hash())
+    });
 
     // This election should be confirmed as active_conf_height
     start_election(&node, &send2.hash());
