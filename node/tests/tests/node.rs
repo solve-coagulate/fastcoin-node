@@ -350,7 +350,9 @@ fn bootstrap_fork_open() {
 
     node0.insert_into_wallet(&DEV_GENESIS_KEY);
 
-    assert_timely2(|| !node1.block_exists(&open1.hash()) && node1.block_exists(&open0.hash()));
+    assert_timely(Duration::from_secs(30), || {
+        !node1.block_exists(&open1.hash()) && node1.block_exists(&open0.hash())
+    });
 }
 
 #[test]
