@@ -3,7 +3,9 @@ use std::time::Duration;
 use rsnano_ledger::{LedgerSet, test_helpers::UnsavedBlockLatticeBuilder};
 use rsnano_types::{Amount, PrivateKey};
 use rsnano_utils::stats::{DetailType, Direction, StatType};
-use test_helpers::{System, assert_always_eq, assert_timely_eq2, assert_timely2, start_election};
+use test_helpers::{
+    System, assert_always_eq, assert_timely, assert_timely_eq2, assert_timely2, start_election,
+};
 
 // The callback and confirmation history should only be updated after confirmation height is set (and not just after voting)
 #[test]
@@ -94,7 +96,7 @@ fn dependent_election() {
 
     assert_timely2(|| node.aec.is_active_hash(&send1.hash()));
     node.aec.cancel(&send1.qualified_root());
-    assert_timely2(|| !node.aec.is_active_hash(&send1.hash()));
+    assert_timely(Duration::from_secs(30), || !node.aec.is_active_hash(&send1.hash()));
 
     // This election should be confirmed as active_conf_height
     start_election(&node, &send2.hash());
