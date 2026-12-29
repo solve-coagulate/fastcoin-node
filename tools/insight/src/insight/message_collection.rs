@@ -117,8 +117,7 @@ impl MessageFilter {
                 | AscPullAckType::BitcoinEvidencePage(i) => {
                     i.blocks.iter().any(|b| b.hash() == hash)
                 }
-                AscPullAckType::BitcoinHeaders(_)
-                | AscPullAckType::BitcoinHeaderRange(_) => false,
+                AscPullAckType::BitcoinHeaders(_) | AscPullAckType::BitcoinHeaderRange(_) => false,
                 AscPullAckType::AccountInfo(i) => {
                     i.account_open == hash
                         || i.account_head == hash
@@ -159,12 +158,10 @@ impl MessageFilter {
                     .any(|b| b.account_field() == Some(account)),
                 AscPullAckType::BlocksRandomEvidence(i)
                 | AscPullAckType::BitcoinGossip(i)
-                | AscPullAckType::BitcoinEvidencePage(i) => i
-                    .blocks
-                    .iter()
-                    .any(|b| b.account_field() == Some(account)),
-                AscPullAckType::BitcoinHeaders(_)
-                | AscPullAckType::BitcoinHeaderRange(_) => false,
+                | AscPullAckType::BitcoinEvidencePage(i) => {
+                    i.blocks.iter().any(|b| b.account_field() == Some(account))
+                }
+                AscPullAckType::BitcoinHeaders(_) | AscPullAckType::BitcoinHeaderRange(_) => false,
                 AscPullAckType::AccountInfo(i) => i.account == account,
                 AscPullAckType::Frontiers(i) => i.iter().any(|f| f.account == account),
             },
