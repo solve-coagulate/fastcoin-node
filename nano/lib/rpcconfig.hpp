@@ -47,6 +47,7 @@ public:
 	uint32_t requests_per_minute{ 120 };
 	uint32_t work_requests_per_minute{ 30 };
 	uint32_t max_concurrent_work{ 8 };
+	bool trust_forwarded_for{ false };
 };
 
 class rpc_config final

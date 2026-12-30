@@ -19,6 +19,7 @@ public:
 	std::string credentials;
 	std::string correlation_id;
 	std::string remote_address;
+	std::string forwarded_for;
 
 	/**
 	 * If the path is non-empty, this wraps the body inside an IPC API compliant envelope.

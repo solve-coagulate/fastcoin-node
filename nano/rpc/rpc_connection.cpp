@@ -105,12 +105,13 @@ void nano::rpc_connection::parse_request (STREAM_TYPE & stream, std::shared_ptr<
 	auto this_l (shared_from_this ());
 	auto header_field_credentials_l (header_parser->get ()["nano-api-key"]);
 	auto header_corr_id_l (header_parser->get ()["nano-correlation-id"]);
+	auto header_field_forwarded_for_l = std::string{ header_parser->get ()["x-forwarded-for"] };
 	auto body_parser (std::make_shared<boost::beast::http::request_parser<boost::beast::http::string_body>> (std::move (*header_parser)));
 	std::string path_l = body_parser->get ().target ();
-	boost::beast::http::async_read (stream, buffer, *body_parser, boost::asio::bind_executor (strand, [this_l, body_parser, header_field_credentials_l, header_corr_id_l, path_l, &stream] (boost::system::error_code const & ec, size_t bytes_transferred) {
+	boost::beast::http::async_read (stream, buffer, *body_parser, boost::asio::bind_executor (strand, [this_l, body_parser, header_field_credentials_l, header_corr_id_l, header_field_forwarded_for_l, path_l, &stream] (boost::system::error_code const & ec, size_t bytes_transferred) {
 		if (!ec)
 		{
-			boost::asio::post (this_l->io_ctx, [this_l, body_parser, header_field_credentials_l, header_corr_id_l, path_l, &stream] () {
+			boost::asio::post (this_l->io_ctx, [this_l, body_parser, header_field_credentials_l, header_corr_id_l, header_field_forwarded_for_l, path_l, &stream] () {
 				auto & req (body_parser->get ());
 				auto start (std::chrono::steady_clock::now ());
 				auto version (req.version ());
@@ -142,6 +143,7 @@ void nano::rpc_connection::parse_request (STREAM_TYPE & stream, std::shared_ptr<
 						request_params.rpc_version = rpc_version_l;
 						request_params.credentials = header_field_credentials_l;
 						request_params.correlation_id = header_corr_id_l;
+						request_params.forwarded_for = header_field_forwarded_for_l;
 						boost::system::error_code remote_endpoint_error;
 						auto remote_endpoint = this_l->socket.remote_endpoint (remote_endpoint_error);
 						if (!remote_endpoint_error)

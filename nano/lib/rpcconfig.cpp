@@ -100,6 +100,7 @@ nano::error nano::public_wallet_api_config::serialize_toml (nano::tomlconfig & t
 	toml.put ("requests_per_minute", requests_per_minute, "Maximum public wallet API requests per client address per minute.\ntype:uint32,[1..100000]");
 	toml.put ("work_requests_per_minute", work_requests_per_minute, "Maximum public work-generation requests per client address per minute.\ntype:uint32,[1..10000]");
 	toml.put ("max_concurrent_work", max_concurrent_work, "Maximum simultaneous public work-generation requests for all clients.\ntype:uint32,[1..1024]");
+	toml.put ("trust_forwarded_for", trust_forwarded_for, "Use the X-Forwarded-For address supplied by the loopback reverse proxy for per-client rate limits. The proxy must replace this header.\ntype:bool");
 	return toml.get_error ();
 }
 
@@ -115,6 +116,7 @@ nano::error nano::public_wallet_api_config::deserialize_toml (nano::tomlconfig &
 		toml.get_optional<uint32_t> ("requests_per_minute", requests_per_minute);
 		toml.get_optional<uint32_t> ("work_requests_per_minute", work_requests_per_minute);
 		toml.get_optional<uint32_t> ("max_concurrent_work", max_concurrent_work);
+		toml.get_optional<bool> ("trust_forwarded_for", trust_forwarded_for);
 
 		if (enable && !address_l.is_loopback ())
 		{

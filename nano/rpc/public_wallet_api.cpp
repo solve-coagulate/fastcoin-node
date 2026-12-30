@@ -5,6 +5,7 @@
 #include <nano/rpc/public_wallet_api.hpp>
 
 #include <boost/property_tree/json_parser.hpp>
+#include <boost/asio/ip/address.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -26,6 +27,7 @@ public:
 		requests_per_minute{ config.requests_per_minute },
 		work_requests_per_minute{ config.work_requests_per_minute },
 		max_concurrent_work{ config.max_concurrent_work },
+		trust_forwarded_for{ config.trust_forwarded_for },
 		active_work{ std::make_shared<std::atomic<uint32_t>> (0) }
 	{
 	}
@@ -56,7 +58,7 @@ public:
 		}
 
 		bool const is_work = action == "work_generate";
-		if (!allow_request (params.remote_address, is_work))
+		if (!allow_request (params.remote_address, params.forwarded_for, is_work))
 		{
 			nano::json_error_response (std::move (response), "Public wallet API request limit exceeded");
 			return;
@@ -184,11 +186,21 @@ private:
 		}
 	}
 
-	bool allow_request (std::string const & remote_address, bool is_work)
+	bool allow_request (std::string const & remote_address, std::string const & forwarded_for, bool is_work)
 	{
 		using namespace std::chrono_literals;
 		auto const now = std::chrono::steady_clock::now ();
-		auto const client = remote_address.empty () ? std::string{ "unknown" } : remote_address;
+		auto client = remote_address.empty () ? std::string{ "unknown" } : remote_address;
+		if (trust_forwarded_for && !forwarded_for.empty ())
+		{
+			auto forwarded_address = forwarded_for.substr (0, forwarded_for.find (','));
+			boost::system::error_code address_error;
+			auto address = boost::asio::ip::make_address (forwarded_address, address_error);
+			if (!address_error)
+			{
+				client = address.to_string ();
+			}
+		}
 		std::lock_guard guard{ rate_mutex };
 		auto it = rate_limits.find (client);
 		if (it == rate_limits.end ())
@@ -235,6 +247,7 @@ private:
 	uint32_t requests_per_minute;
 	uint32_t work_requests_per_minute;
 	uint32_t max_concurrent_work;
+	bool trust_forwarded_for;
 	std::shared_ptr<std::atomic<uint32_t>> active_work;
 	std::mutex rate_mutex;
 	std::unordered_map<std::string, request_window> rate_limits;
