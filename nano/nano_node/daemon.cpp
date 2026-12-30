@@ -20,7 +20,9 @@
 #include <nano/node/peer_blocklist.hpp>
 #include <nano/node/rpc_process.hpp>
 #include <nano/rpc/rpc_host.hpp>
+#include <nano/rpc/public_wallet_api.hpp>
 
+#include <algorithm>
 #include <csignal>
 #include <iostream>
 #include <latch>
@@ -137,8 +139,16 @@ void nano::daemon::run (std::filesystem::path const & data_path, nano::node_flag
 		std::unique_ptr<nano::ipc::ipc_server> ipc_server = std::make_unique<nano::ipc::ipc_server> (*node, config.rpc);
 		std::unique_ptr<nano::rpc_process> rpc_process;
 		std::unique_ptr<nano::rpc_host> rpc;
+		std::unique_ptr<nano::rpc_host> public_wallet_api;
 
 		bool const rpc_enabled = config.rpc_enable || flags.enable_rpc;
+		nano::rpc_config rpc_config{ config.node.network_params.network };
+		if (auto error = nano::read_rpc_config_toml (data_path, rpc_config, flags.rpc_config_overrides))
+		{
+			logger.critical (nano::log::type::daemon, "Error deserializing RPC config: {}", error.get_message ());
+			std::exit (1);
+		}
+
 		if (rpc_enabled)
 		{
 			// In process RPC
@@ -151,13 +161,6 @@ void nano::daemon::run (std::filesystem::path const & data_path, nano::node_flag
 				};
 
 				// Launch rpc in-process
-				nano::rpc_config rpc_config{ config.node.network_params.network };
-				if (auto error = nano::read_rpc_config_toml (data_path, rpc_config, flags.rpc_config_overrides))
-				{
-					logger.critical (nano::log::type::daemon, "Error deserializing RPC config: {}", error.get_message ());
-					std::exit (1);
-				}
-
 				logger.debug (nano::log::type::daemon, "Starting in-process RPC server on port {}", rpc_config.port);
 
 				rpc = std::make_unique<nano::rpc_host> (rpc_config);
@@ -172,6 +175,21 @@ void nano::daemon::run (std::filesystem::path const & data_path, nano::node_flag
 				rpc_process = std::make_unique<nano::rpc_process> (config.rpc, data_path, node->network_params.network.get_current_network_as_string (), logger);
 			}
 			debug_assert (rpc || rpc_process);
+		}
+
+		if (rpc_config.public_wallet_api.enable)
+		{
+			nano::rpc_config public_config{ config.node.network_params.network };
+			public_config.address = rpc_config.public_wallet_api.address;
+			public_config.port = rpc_config.public_wallet_api.port;
+			public_config.enable_control = false;
+			public_config.public_wallet_api_listener = true;
+			public_config.max_json_depth = rpc_config.max_json_depth;
+			public_config.max_request_size = std::min<uint64_t> (rpc_config.max_request_size, 1024 * 1024);
+			public_config.rpc_process.io_threads = rpc_config.rpc_process.io_threads;
+			public_wallet_api = std::make_unique<nano::rpc_host> (public_config);
+			public_wallet_api->start (nano::make_public_wallet_api_handler (*node, *ipc_server, config.rpc, rpc_config.public_wallet_api));
+			logger.info (nano::log::type::daemon, "Public wallet API listening on [{}]:{}", public_config.address, public_wallet_api->listening_port ());
 		}
 
 		// Write runtime info file with actual bound ports (if requested)
@@ -209,6 +227,10 @@ void nano::daemon::run (std::filesystem::path const & data_path, nano::node_flag
 		if (rpc)
 		{
 			rpc->stop ();
+		}
+		if (public_wallet_api)
+		{
+			public_wallet_api->stop ();
 		}
 		ipc_server->stop ();
 		node->stop ();

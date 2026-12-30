@@ -26,6 +26,7 @@
 #include <nano/node/wallet.hpp>
 #include <nano/qt/qt.hpp>
 #include <nano/rpc/rpc_host.hpp>
+#include <nano/rpc/public_wallet_api.hpp>
 
 #include <boost/format.hpp>
 #include <boost/program_options.hpp>
@@ -34,6 +35,7 @@
 
 #include <QIcon>
 #include <QPainter>
+#include <algorithm>
 #include <chrono>
 #include <future>
 
@@ -156,22 +158,22 @@ public:
 
 				std::unique_ptr<nano::rpc_process> rpc_process;
 				std::unique_ptr<nano::rpc_host> rpc;
+				std::unique_ptr<nano::rpc_host> public_wallet_api;
 				bool const rpc_enabled = config.rpc_enable || flags.enable_rpc;
+				nano::rpc_config rpc_config{ config.node.network_params.network };
+				error = nano::read_rpc_config_toml (data_path, rpc_config, flags.rpc_config_overrides);
+				if (error)
+				{
+					logger.critical (nano::log::type::daemon, "Error deserializing RPC config: {}", error.get_message ());
+					splash->hide ();
+					show_error (error.get_message ());
+					std::exit (1);
+				}
 				if (rpc_enabled)
 				{
 					if (!config.rpc.child_process.enable)
 					{
 						// Launch rpc in-process
-						nano::rpc_config rpc_config{ config.node.network_params.network };
-						error = nano::read_rpc_config_toml (data_path, rpc_config, flags.rpc_config_overrides);
-						if (error)
-						{
-							logger.critical (nano::log::type::daemon, "Error deserializing RPC config: {}", error.get_message ());
-							splash->hide ();
-							show_error (error.get_message ());
-							std::exit (1);
-						}
-
 						logger.debug (nano::log::type::daemon, "Starting in-process RPC server on port {}", rpc_config.port);
 
 						rpc = std::make_unique<nano::rpc_host> (rpc_config);
@@ -186,12 +188,30 @@ public:
 						rpc_process = std::make_unique<nano::rpc_process> (config.rpc, data_path, node->network_params.network.get_current_network_as_string (), logger);
 					}
 				}
+				if (rpc_config.public_wallet_api.enable)
+				{
+					nano::rpc_config public_config{ config.node.network_params.network };
+					public_config.address = rpc_config.public_wallet_api.address;
+					public_config.port = rpc_config.public_wallet_api.port;
+					public_config.enable_control = false;
+					public_config.public_wallet_api_listener = true;
+					public_config.max_json_depth = rpc_config.max_json_depth;
+					public_config.max_request_size = std::min<uint64_t> (rpc_config.max_request_size, 1024 * 1024);
+					public_config.rpc_process.io_threads = rpc_config.rpc_process.io_threads;
+					public_wallet_api = std::make_unique<nano::rpc_host> (public_config);
+					public_wallet_api->start (nano::make_public_wallet_api_handler (*node, ipc, config.rpc, rpc_config.public_wallet_api));
+					logger.info (nano::log::type::daemon, "Public wallet API listening on [{}]:{}", public_config.address, public_wallet_api->listening_port ());
+				}
 				QObject::connect (&application, &QApplication::aboutToQuit, [&] () {
 					ipc.stop ();
 					node->stop ();
 					if (rpc)
 					{
 						rpc->stop ();
+					}
+					if (public_wallet_api)
+					{
+						public_wallet_api->stop ();
 					}
 					if (rpc_process)
 					{

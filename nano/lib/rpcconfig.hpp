@@ -6,6 +6,7 @@
 #include <nano/lib/threading.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
@@ -33,6 +34,21 @@ public:
 	bool log_rpc{ false };
 };
 
+class public_wallet_api_config final
+{
+public:
+	explicit public_wallet_api_config (nano::network_constants & network_constants);
+	nano::error serialize_toml (nano::tomlconfig &) const;
+	nano::error deserialize_toml (nano::tomlconfig &);
+
+	bool enable{ false };
+	std::string address;
+	uint16_t port;
+	uint32_t requests_per_minute{ 120 };
+	uint32_t work_requests_per_minute{ 30 };
+	uint32_t max_concurrent_work{ 8 };
+};
+
 class rpc_config final
 {
 public:
@@ -48,6 +64,9 @@ public:
 	uint8_t max_json_depth{ 20 };
 	uint64_t max_request_size{ 32 * 1024 * 1024 };
 	nano::rpc_logging_config rpc_logging;
+	nano::public_wallet_api_config public_wallet_api;
+	// Runtime-only marker for the isolated listener whose handler allowlists public wallet actions.
+	bool public_wallet_api_listener{ false };
 };
 
 nano::error read_rpc_config_toml (std::filesystem::path const & data_path_a, nano::rpc_config & config_a, std::vector<std::string> const & config_overrides = std::vector<std::string> ());

@@ -8,7 +8,8 @@
 
 nano::rpc_config::rpc_config (nano::network_constants & network_constants) :
 	rpc_process{ network_constants },
-	address{ boost::asio::ip::address_v6::loopback ().to_string () }
+	address{ boost::asio::ip::address_v6::loopback ().to_string () },
+	public_wallet_api{ network_constants }
 {
 }
 
@@ -16,7 +17,8 @@ nano::rpc_config::rpc_config (nano::network_constants & network_constants, uint1
 	rpc_process{ network_constants },
 	address{ boost::asio::ip::address_v6::loopback ().to_string () },
 	port{ port_a },
-	enable_control{ enable_control_a }
+	enable_control{ enable_control_a },
+	public_wallet_api{ network_constants }
 {
 }
 
@@ -27,6 +29,10 @@ nano::error nano::rpc_config::serialize_toml (nano::tomlconfig & toml) const
 	toml.put ("enable_control", enable_control, "Enable or disable control-level requests.\nWARNING: Enabling this gives anyone with RPC access the ability to stop the node and access wallet funds.\ntype:bool");
 	toml.put ("max_json_depth", max_json_depth, "Maximum number of levels in JSON requests.\ntype:uint8");
 	toml.put ("max_request_size", max_request_size, "Maximum number of bytes allowed in request bodies.\ntype:uint64");
+
+	nano::tomlconfig public_wallet_api_l;
+	public_wallet_api.serialize_toml (public_wallet_api_l);
+	toml.put_child ("public_wallet_api", public_wallet_api_l);
 
 	nano::tomlconfig rpc_process_l;
 	rpc_process_l.put ("io_threads", rpc_process.io_threads, "Number of threads used to serve RPC IO, whether the RPC runs in-process or in a separate process.\ntype:uint32");
@@ -53,6 +59,12 @@ nano::error nano::rpc_config::deserialize_toml (nano::tomlconfig & toml)
 		toml.get_optional<uint8_t> ("max_json_depth", max_json_depth);
 		toml.get_optional<uint64_t> ("max_request_size", max_request_size);
 
+		auto public_wallet_api_l (toml.get_optional_child ("public_wallet_api"));
+		if (public_wallet_api_l)
+		{
+			public_wallet_api.deserialize_toml (*public_wallet_api_l);
+		}
+
 		auto rpc_logging_l (toml.get_optional_child ("logging"));
 		if (rpc_logging_l)
 		{
@@ -71,6 +83,60 @@ nano::error nano::rpc_config::deserialize_toml (nano::tomlconfig & toml)
 		}
 	}
 
+	return toml.get_error ();
+}
+
+nano::public_wallet_api_config::public_wallet_api_config (nano::network_constants & network_constants) :
+	address{ boost::asio::ip::address_v6::loopback ().to_string () },
+	port{ static_cast<uint16_t> (network_constants.default_rpc_port + 100) }
+{
+}
+
+nano::error nano::public_wallet_api_config::serialize_toml (nano::tomlconfig & toml) const
+{
+	toml.put ("enable", enable, "Enable the isolated public wallet API listener. It never exposes wallet administration RPCs.\ntype:bool");
+	toml.put ("address", address, "Bind address for the public wallet API. Keep it on loopback behind a TLS proxy.\ntype:string,ip");
+	toml.put ("port", port, "Listening port for the public wallet API.\ntype:uint16");
+	toml.put ("requests_per_minute", requests_per_minute, "Maximum public wallet API requests per client address per minute.\ntype:uint32,[1..100000]");
+	toml.put ("work_requests_per_minute", work_requests_per_minute, "Maximum public work-generation requests per client address per minute.\ntype:uint32,[1..10000]");
+	toml.put ("max_concurrent_work", max_concurrent_work, "Maximum simultaneous public work-generation requests for all clients.\ntype:uint32,[1..1024]");
+	return toml.get_error ();
+}
+
+nano::error nano::public_wallet_api_config::deserialize_toml (nano::tomlconfig & toml)
+{
+	if (!toml.empty ())
+	{
+		toml.get_optional<bool> ("enable", enable);
+		boost::asio::ip::address_v6 address_l;
+		toml.get_optional<boost::asio::ip::address_v6> ("address", address_l, boost::asio::ip::address_v6::loopback ());
+		address = address_l.to_string ();
+		toml.get_optional<uint16_t> ("port", port);
+		toml.get_optional<uint32_t> ("requests_per_minute", requests_per_minute);
+		toml.get_optional<uint32_t> ("work_requests_per_minute", work_requests_per_minute);
+		toml.get_optional<uint32_t> ("max_concurrent_work", max_concurrent_work);
+
+		if (enable && !address_l.is_loopback ())
+		{
+			toml.get_error ().set ("public_wallet_api.address must be a loopback address; expose it through a TLS reverse proxy");
+		}
+		if (enable && port == 0)
+		{
+			toml.get_error ().set ("public_wallet_api.port must be non-zero when the listener is enabled");
+		}
+		if (requests_per_minute == 0 || requests_per_minute > 100'000)
+		{
+			toml.get_error ().set ("public_wallet_api.requests_per_minute must be in [1..100000]");
+		}
+		if (work_requests_per_minute == 0 || work_requests_per_minute > 10'000)
+		{
+			toml.get_error ().set ("public_wallet_api.work_requests_per_minute must be in [1..10000]");
+		}
+		if (max_concurrent_work == 0 || max_concurrent_work > 1'024)
+		{
+			toml.get_error ().set ("public_wallet_api.max_concurrent_work must be in [1..1024]");
+		}
+	}
 	return toml.get_error ();
 }
 

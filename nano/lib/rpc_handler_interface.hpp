@@ -4,6 +4,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 namespace nano
 {
@@ -17,6 +18,7 @@ public:
 	std::string path;
 	std::string credentials;
 	std::string correlation_id;
+	std::string remote_address;
 
 	/**
 	 * If the path is non-empty, this wraps the body inside an IPC API compliant envelope.
@@ -58,6 +60,11 @@ public:
 	virtual ~rpc_handler_interface () = default;
 	/** Process RPC 1.0 request. */
 	virtual void process_request (std::string const & action, std::string const & body, std::function<void (std::string const &)> response) = 0;
+	/** Process RPC 1.0 request with transport metadata. */
+	virtual void process_request_with_params (rpc_handler_request_params const &, std::string const & action, std::string const & body, std::function<void (std::string const &)> response)
+	{
+		process_request (action, body, std::move (response));
+	}
 	/** Process RPC 2.0 request. This is called via the IPC API */
 	virtual void process_request_v2 (rpc_handler_request_params const & params_a, std::string const & body, std::function<void (std::shared_ptr<std::string> const &)> response) = 0;
 	virtual void stop () = 0;

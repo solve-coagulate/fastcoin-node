@@ -142,6 +142,12 @@ void nano::rpc_connection::parse_request (STREAM_TYPE & stream, std::shared_ptr<
 						request_params.rpc_version = rpc_version_l;
 						request_params.credentials = header_field_credentials_l;
 						request_params.correlation_id = header_corr_id_l;
+						boost::system::error_code remote_endpoint_error;
+						auto remote_endpoint = this_l->socket.remote_endpoint (remote_endpoint_error);
+						if (!remote_endpoint_error)
+						{
+							request_params.remote_address = remote_endpoint.address ().to_string ();
+						}
 						request_params.path = boost::algorithm::erase_first_copy (path_l, api_path_l);
 						request_params.path = boost::algorithm::erase_first_copy (request_params.path, "/");
 						dispatcher->process_request (request_params);

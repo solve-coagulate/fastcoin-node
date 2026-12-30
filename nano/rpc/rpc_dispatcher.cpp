@@ -72,7 +72,8 @@ void nano::rpc_dispatcher::process_request (nano::rpc_handler_request_params con
 
 				bool error = false;
 				auto found = rpc_control_impl_set.find (action);
-				if (found != rpc_control_impl_set.cend () && !rpc_config.enable_control)
+				bool const public_work_generation = action == "work_generate" && rpc_config.public_wallet_api_listener;
+				if (found != rpc_control_impl_set.cend () && !rpc_config.enable_control && !public_work_generation)
 				{
 					json_error_response (response, rpc_control_disabled_ec.message ());
 					error = true;
@@ -112,7 +113,7 @@ void nano::rpc_dispatcher::process_request (nano::rpc_handler_request_params con
 
 				if (!error)
 				{
-					rpc_handler_interface.process_request (action, body, this->response);
+					rpc_handler_interface.process_request_with_params (request_params, action, body, this->response);
 				}
 			}
 			else if (request_params.rpc_version == 2)

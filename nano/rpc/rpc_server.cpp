@@ -33,6 +33,10 @@ void nano::rpc_server::start ()
 	{
 		logger.warn (nano::log::type::rpc, "WARNING: Control-level RPCs are enabled on non-local address {}, potentially allowing wallet access outside local computer", endpoint.address ());
 	}
+	if (config.public_wallet_api_listener && !is_loopback)
+	{
+		logger.warn (nano::log::type::rpc, "Public wallet API is plaintext HTTP on non-local address {}; place it behind a TLS proxy and firewall", endpoint.address ());
+	}
 
 	acceptor.open (endpoint.protocol ());
 	acceptor.set_option (boost::asio::ip::tcp::acceptor::reuse_address (true));

@@ -8,6 +8,8 @@ add_library(
   rpc_dispatcher.cpp
   rpc_host.hpp
   rpc_host.cpp
+  public_wallet_api.hpp
+  public_wallet_api.cpp
   rpc_request_processor.hpp
   rpc_request_processor.cpp)
 
