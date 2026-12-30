@@ -1664,6 +1664,46 @@ TEST (rpc, process_block_async)
 	}
 }
 
+TEST (rpc, process_fastcoin_account_announcement_starts_discovery)
+{
+	nano::network_params params{ nano::network_type::fastcoin_dev_network };
+	nano::test::system system;
+	nano::node_config config{ params };
+	config.fastcoin_bitcoin_enabled = true;
+	config.fastcoin_bitcoin_p2p_enabled = true;
+	config.fastcoin_bitcoin_account_discovery_enabled = true;
+	config.fastcoin_bitcoin_network = "regtest";
+	auto node = add_ipc_enabled_node (system, config);
+	auto const rpc_ctx = add_rpc (system, node);
+	nano::keypair account;
+	auto announcement = std::make_shared<nano::state_block> (account.pub, nano::block_hash{}, nano::account{}, nano::amount{}, nano::link{}, account.prv, account.pub,
+	*node->work_generate_blocking (account.pub));
+	ASSERT_FALSE (params.work.validate_entry (*announcement));
+	boost::property_tree::ptree request;
+	request.put ("action", "process");
+	request.put ("json_block", true);
+	request.put ("async", true);
+	boost::property_tree::ptree block;
+	announcement->serialize_json (block);
+	request.add_child ("block", block);
+
+	ASSERT_FALSE (node->bootstrap.bitcoin_account_discovery_available ());
+	auto without_peers = wait_response (system, rpc_ctx, request);
+	EXPECT_EQ ("Bitcoin account discovery is disabled or no discovery peers are connected", without_peers.get<std::string> ("error"));
+	EXPECT_FALSE (node->bootstrap.has_bitcoin_account_discovery_route (account.pub));
+
+	auto peer_config = config;
+	peer_config.ipc_config->transport_tcp.enabled = false;
+	peer_config.peering_port = system.get_available_port ();
+	system.add_node (peer_config);
+	ASSERT_TIMELY (5s, node->bootstrap.bitcoin_account_discovery_available ());
+	auto response = wait_response (system, rpc_ctx, request);
+	EXPECT_EQ ("1", response.get<std::string> ("started"));
+	EXPECT_TRUE (node->bootstrap.has_bitcoin_account_discovery_route (account.pub));
+	auto transaction = node->ledger.tx_begin_read ();
+	EXPECT_FALSE (node->ledger.any.account_get (transaction, account.pub).has_value ());
+}
+
 TEST (rpc, process_block_no_work)
 {
 	nano::test::system system;

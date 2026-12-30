@@ -341,6 +341,21 @@ std::shared_ptr<nano::block> nano::json_handler::block_impl (bool signature_work
 				ec = nano::error_blocks::invalid_block;
 			}
 		}
+		// Fastcoin RPC uses fast_ addresses on the wire. Block JSON is decoded
+		// by the core account codec, which stores the prefix as nano_; normalize
+		// Fastcoin presentation addresses at this RPC boundary first.
+		if (!ec && node.network_params.network.is_fastcoin_network ())
+		{
+			for (auto const * field : { "account", "representative", "destination", "link" })
+			{
+				auto address = block_l.get_optional<std::string> (field);
+				if (address && address->starts_with ("fast_"))
+				{
+					address->replace (0, 5, "nano_");
+					block_l.put (field, address.value ());
+				}
+			}
+		}
 		if (!ec)
 		{
 			if (!signature_work_required)
@@ -3517,6 +3532,35 @@ void nano::json_handler::process ()
 	node.workers.post (create_worker_task ([] (std::shared_ptr<nano::json_handler> const & rpc_l) {
 		bool const is_async = rpc_l->request.get<bool> ("async", false);
 		auto block (rpc_l->block_impl (true));
+		bool bitcoin_account_announcement{};
+		if (!rpc_l->ec && is_async && rpc_l->node.network_params.network.is_fastcoin_network () && block->type () == nano::block_type::state)
+		{
+			auto const state = std::static_pointer_cast<nano::state_block> (block);
+			bitcoin_account_announcement = state->hashables.previous.is_zero ()
+			&& state->hashables.representative.is_zero () && state->hashables.balance.is_zero () && state->hashables.link.is_zero ()
+			&& !state->hashables.account.is_zero ()
+			&& !nano::validate_message (state->hashables.account, state->hash (), state->signature)
+			&& !rpc_l->node.network_params.work.validate_entry (*state);
+			if (bitcoin_account_announcement)
+			{
+				auto transaction = rpc_l->node.ledger.tx_begin_read ();
+				bitcoin_account_announcement = !rpc_l->node.ledger.store.account.get (transaction, state->hashables.account).has_value ();
+			}
+		}
+		if (bitcoin_account_announcement)
+		{
+			auto const state = std::static_pointer_cast<nano::state_block> (block);
+			if (rpc_l->node.bootstrap.announce_bitcoin_account (*state))
+			{
+				rpc_l->response_l.put ("started", "1");
+			}
+			else
+			{
+				rpc_l->response_l.put ("error", "Bitcoin account discovery is disabled or no discovery peers are connected");
+			}
+			rpc_l->response_errors ();
+			return;
+		}
 
 		// State blocks subtype check
 		if (!rpc_l->ec && block->type () == nano::block_type::state)
