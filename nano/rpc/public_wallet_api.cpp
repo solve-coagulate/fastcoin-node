@@ -210,6 +210,13 @@ private:
 		{
 			request.put ("public_wallet_api", true);
 		}
+		// blocks_info.receive_hash can walk an account's entire cemented chain
+		// when the receive index is unavailable. Public reads do not need this
+		// optional convenience field, so keep that traversal off the public API.
+		if (action == "blocks_info")
+		{
+			request.put ("receive_hash", false);
+		}
 		std::ostringstream output;
 		boost::property_tree::write_json (output, request, false);
 		return output.str ();

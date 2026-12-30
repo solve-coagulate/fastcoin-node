@@ -388,11 +388,10 @@ bool nano::ledger::block_uncemented (secure::transaction const & transaction, na
 nano::uint128_t nano::ledger::account_receivable (secure::transaction const & transaction_a, nano::account const & account_a, bool only_confirmed_a, uint64_t max_scan_a, bool * scan_complete_a) const
 {
 	nano::uint128_t result (0);
-	nano::account end (account_a.number () + 1);
 	auto i (store.pending.begin (transaction_a, nano::pending_key (account_a, 0)));
-	auto n (store.pending.begin (transaction_a, nano::pending_key (end, 0)));
+	auto n (store.pending.end (transaction_a));
 	uint64_t scanned{ 0 };
-	for (; i != n && scanned < max_scan_a; ++i, ++scanned)
+	for (; i != n && i->first.account == account_a && scanned < max_scan_a; ++i, ++scanned)
 	{
 		nano::pending_info const & info (i->second);
 		if (only_confirmed_a)
@@ -409,7 +408,7 @@ nano::uint128_t nano::ledger::account_receivable (secure::transaction const & tr
 	}
 	if (scan_complete_a != nullptr)
 	{
-		*scan_complete_a = i == n;
+		*scan_complete_a = i == n || i->first.account != account_a;
 	}
 	return result;
 }
