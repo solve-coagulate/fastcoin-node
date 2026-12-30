@@ -23,7 +23,9 @@ The public RPC action allowlist is `account_history`, `account_info`, `accounts_
 
 Requests are limited per peer address (or trusted forwarded client IP, when enabled) to 120 total and 30 work-generation requests per minute by default. Work generation is also limited to eight concurrent requests across all clients. Bodies are capped at 1 MiB. Operators can adjust the per-address limits in the config, but should keep a global concurrency limit and add stricter per-client limits at the reverse proxy.
 
-The public API does not access the node's local wallet. Wallet clients retain their signing keys and submit signed blocks through `process`; the node still verifies signatures and block validity. `fastcoin_deposits` can reveal which Bitcoin addresses are being checked to the node operator and configured SPV providers, so users should understand that their chosen backend sees those queries.
+The public API does not access the node's local wallet. Wallet clients retain their signing keys and submit signed blocks through `process`; the node still verifies signatures and block validity. Its `version` response removes `node_representative` because the regular node response derives that value from the local wallet. Website users should set a representative in wallet settings. `fastcoin_deposits` can reveal which Bitcoin addresses are being checked to the node operator and configured SPV providers, so users should understand that their chosen backend sees those queries.
+
+Public `account_history`, `receivable`, and `accounts_receivable` requests receive a default result limit of 1,000 records and a separate ledger traversal budget of 1,000 records per account. Explicit counts above 1,000 are rejected. These limits prevent filtered or sorted requests from scanning unbounded ledger history. Responses include `scan_complete`; a value of `0` means the safety budget stopped the scan before its requested result limit was reached. Clients should narrow the query and retry in that case.
 
 ## Reverse proxy example
 
@@ -48,6 +50,8 @@ location = /ws {
 ```
 
 If a separate HTTPS ingress sits in front of this Nginx instance, configure that ingress to discard any client-supplied `X-Forwarded-For` and set the header to the actual visitor IP. Since the wallet Nginx listener is loopback-only, configure its real-IP module to trust only the local ingress address and read the sanitized header. Then `$remote_addr` in the `/rpc` location is the visitor address sent to the node. Without that trusted real-IP setup, all visitors are rate-limited as the ingress host. Never trust forwarded headers from arbitrary Internet clients. Keep TLS at the public ingress and restrict access to the loopback Nginx listener.
+
+The website also needs the node's WebSocket listener. Bind it to loopback and set `allow_all_local_accounts = false` under `[node.websocket]` before proxying `/ws` publicly. This prevents subscribers from asking for additional confirmations involving the node's locally stored wallet accounts. Subscribers can still receive confirmations for accounts they explicitly request. The setting defaults to `false`; enable it only for a private listener whose clients need the local-wallet subscription shortcut.
 
 With `trust_forwarded_for = true`, the public listener uses the forwarded IP for its per-minute buckets. This does not change the direct-peer accounting for the regular RPC listener. The public listener is restricted to loopback, so a proxy in another container must share the node's network namespace to reach it. Do not publish the node's raw RPC ports.
 

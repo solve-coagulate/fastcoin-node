@@ -30,7 +30,7 @@ nano::websocket::confirmation_options::confirmation_options (nano::wallet::walle
 {
 }
 
-nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a) :
+nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a, bool allow_all_local_accounts_a) :
 	wallets (wallets_a),
 	logger (logger_a)
 {
@@ -69,7 +69,7 @@ nano::websocket::confirmation_options::confirmation_options (boost::property_tre
 	auto all_local_accounts_l (options_a.get_optional<bool> ("all_local_accounts"));
 	if (all_local_accounts_l.has_value ())
 	{
-		all_local_accounts = all_local_accounts_l.value ();
+		all_local_accounts = allow_all_local_accounts_a && all_local_accounts_l.value ();
 		has_account_filtering_options = true;
 
 		if (!include_block)
@@ -510,7 +510,7 @@ void nano::websocket::session::handle_message (boost::property_tree::ptree const
 		std::unique_ptr<nano::websocket::options> options_l{ nullptr };
 		if (options_text_l && topic_l == nano::websocket::topic::confirmation)
 		{
-			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l.value (), ws_listener.get_wallets (), logger);
+			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l.value (), ws_listener.get_wallets (), logger, ws_listener.get_allow_all_local_accounts ());
 		}
 		else if (options_text_l && topic_l == nano::websocket::topic::vote)
 		{
@@ -589,10 +589,11 @@ void nano::websocket::listener::stop ()
 	sessions.clear ();
 }
 
-nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a) :
+nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a) :
 	logger (logger_a),
 	node (node_a),
 	wallets (wallets_a),
+	allow_all_local_accounts (allow_all_local_accounts_a),
 	acceptor (io_ctx_a),
 	socket (io_ctx_a)
 {
@@ -1051,7 +1052,7 @@ nano::websocket_server::websocket_server (nano::websocket::config & config_a, na
 	}
 
 	auto endpoint = nano::tcp_endpoint{ boost::asio::ip::make_address_v6 (config.address), config.port };
-	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint);
+	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint, config.allow_all_local_accounts);
 
 	observers.block_confirmed.add ([this] (nano::block_confirmation_info const & confirmation) {
 		if (server->any_subscriber (nano::websocket::topic::confirmation))

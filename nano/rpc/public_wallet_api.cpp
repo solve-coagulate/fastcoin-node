@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,7 +52,12 @@ public:
 			nano::json_error_response (std::move (response), "Forced block processing is unavailable on the public wallet API");
 			return;
 		}
-		if (!request_is_bounded (action, body))
+		std::string public_body;
+		try
+		{
+			public_body = bounded_request_body (action, body);
+		}
+		catch (...)
 		{
 			nano::json_error_response (std::move (response), "Request exceeds public wallet API limits");
 			return;
@@ -77,9 +83,27 @@ public:
 			slot = std::make_shared<work_slot> (active_work);
 		}
 
-		backend->process_request (action, body, [response = std::move (response), slot = std::move (slot)] (std::string const & result) {
+		backend->process_request (action, public_body, [response = std::move (response), slot = std::move (slot), action] (std::string const & result) {
 			static_cast<void> (slot);
-			response (result);
+			if (action != "version")
+			{
+				response (result);
+				return;
+			}
+			try
+			{
+				boost::property_tree::ptree version;
+				std::istringstream input{ result };
+				boost::property_tree::read_json (input, version);
+				version.erase ("node_representative");
+				std::ostringstream output;
+				boost::property_tree::write_json (output, version, false);
+				response (output.str ());
+			}
+			catch (...)
+			{
+				nano::json_error_response (std::move (response), "Node returned an invalid version response");
+			}
 		});
 	}
 
@@ -157,34 +181,33 @@ private:
 		}
 	}
 
-	static bool request_is_bounded (std::string const & action, std::string const & body)
+	static std::string bounded_request_body (std::string const & action, std::string const & body)
 	{
-		try
+		boost::property_tree::ptree request;
+		std::istringstream input{ body };
+		boost::property_tree::read_json (input, request);
+		for (auto const * field : { "accounts", "hashes", "account_filter" })
 		{
-			boost::property_tree::ptree request;
-			std::istringstream input{ body };
-			boost::property_tree::read_json (input, request);
-			for (auto const * field : { "accounts", "hashes", "account_filter" })
+			if (auto values = request.get_child_optional (field); values && values->size () > max_items_per_request)
 			{
-				if (auto values = request.get_child_optional (field); values && values->size () > max_items_per_request)
-				{
-					return false;
-				}
+				throw std::invalid_argument ("too many request items");
 			}
-			if (action == "account_history" || action == "receivable" || action == "accounts_receivable")
-			{
-				if (auto count = request.get_optional<uint64_t> ("count"); count && (*count == 0 || *count > max_history_count))
-				{
-					return false;
-				}
-			}
-			return true;
 		}
-		catch (...)
+		if (action == "account_history" || action == "receivable" || action == "accounts_receivable")
 		{
-			return false;
+			if (auto count = request.get_optional<uint64_t> ("count"); count && (*count == 0 || *count > max_history_count))
+			{
+				throw std::invalid_argument ("invalid request count");
+			}
+			request.put ("count", request.get<uint64_t> ("count", max_history_count));
+			request.put ("scan_limit", max_ledger_scan_count);
 		}
+		std::ostringstream output;
+		boost::property_tree::write_json (output, request, false);
+		return output.str ();
 	}
+
+	static constexpr uint64_t max_ledger_scan_count{ 1'000 };
 
 	bool allow_request (std::string const & remote_address, std::string const & forwarded_for, bool is_work)
 	{

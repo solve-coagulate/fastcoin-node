@@ -1101,6 +1101,7 @@ namespace
 struct receivable_options
 {
 	uint64_t count;
+	uint64_t scan_limit{ std::numeric_limits<uint64_t>::max () };
 	uint64_t offset{ 0 };
 	nano::amount threshold{ 0 };
 	bool source{ false };
@@ -1116,7 +1117,7 @@ struct receivable_options
  * In both modes offset and count apply, in that order, to the entries passing the confirmation and threshold filters.
  * The extended receivable index accelerates sorted queries when enabled, the fallback sort produces identical responses.
  */
-boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure::transaction & transaction, nano::account const & account, receivable_options const & options)
+boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure::transaction & transaction, nano::account const & account, receivable_options const & options, bool * scan_complete = nullptr)
 {
 	boost::property_tree::ptree receivables;
 	bool const simple = options.threshold.is_zero () && !options.source && !options.min_version && !options.sorted;
@@ -1150,10 +1151,11 @@ boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure
 	};
 
 	auto offset_counter = options.offset;
+	auto remaining_scan = options.scan_limit;
 	if (options.sorted && node.ledger.flags.account_receivable_by_amount_index)
 	{
 		// Indexed path: walk this account's receivables in descending amount order, so threshold, offset and count apply during the walk
-		for (auto i = node.store.extended.account_receivable_by_amount.rupper_bound (transaction, account), n = node.store.extended.account_receivable_by_amount.rend (transaction); i != n && receivables.size () < options.count; ++i)
+		for (auto i = node.store.extended.account_receivable_by_amount.rupper_bound (transaction, account), n = node.store.extended.account_receivable_by_amount.rend (transaction); i != n && receivables.size () < options.count && remaining_scan > 0; ++i, --remaining_scan)
 		{
 			auto const & key = i->first;
 			// Stop at the end of this account's slice or once amounts drop below the threshold
@@ -1176,9 +1178,9 @@ boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure
 	}
 	else if (options.sorted)
 	{
-		// Fallback sorted path: unbounded scan with confirmation and threshold filters, then sort and cut
+		// Fallback sorted path: bounded scan with confirmation and threshold filters, then sort and cut
 		std::vector<std::pair<nano::block_hash, nano::pending_info>> matches;
-		for (auto i (node.store.pending.begin (transaction, nano::pending_key (account, 0))), n (node.store.pending.end (transaction)); i != n && i->first.account == account; ++i)
+		for (auto i (node.store.pending.begin (transaction, nano::pending_key (account, 0))), n (node.store.pending.end (transaction)); i != n && i->first.account == account && remaining_scan > 0; ++i, --remaining_scan)
 		{
 			if (block_confirmed (node, transaction, i->first.hash, options.include_active, options.include_only_confirmed) && i->second.amount.number () >= options.threshold.number ())
 			{
@@ -1196,8 +1198,8 @@ boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure
 	}
 	else
 	{
-		// Unsorted path: emit in send hash order while scanning, bounded by count
-		for (auto i (node.store.pending.begin (transaction, nano::pending_key (account, 0))), n (node.store.pending.end (transaction)); i != n && i->first.account == account && receivables.size () < options.count; ++i)
+		// Unsorted path: emit in send hash order while scanning, bounded by count and scan limit
+		for (auto i (node.store.pending.begin (transaction, nano::pending_key (account, 0))), n (node.store.pending.end (transaction)); i != n && i->first.account == account && receivables.size () < options.count && remaining_scan > 0; ++i, --remaining_scan)
 		{
 			// Confirmation requirements and threshold filter entries without consuming offset or count
 			if (!block_confirmed (node, transaction, i->first.hash, options.include_active, options.include_only_confirmed))
@@ -1216,6 +1218,10 @@ boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure
 			emit (i->first.hash, i->second);
 		}
 	}
+	if (scan_complete != nullptr)
+	{
+		*scan_complete = remaining_scan > 0 || receivables.size () >= options.count;
+	}
 	return receivables;
 }
 }
@@ -1229,6 +1235,7 @@ void nano::json_handler::accounts_pending ()
 void nano::json_handler::accounts_receivable ()
 {
 	auto count (count_optional_impl ());
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
 	auto threshold (threshold_optional_impl ());
 	bool const source = request.get<bool> ("source", false);
 	bool const include_only_confirmed = request.get<bool> ("include_only_confirmed", true);
@@ -1237,6 +1244,7 @@ void nano::json_handler::accounts_receivable ()
 	bool const sorting = request.get<bool> ("sorting", false);
 	receivable_options const options{
 		.count = count,
+		.scan_limit = scan_limit,
 		.threshold = threshold,
 		.source = source,
 		.include_active = include_active,
@@ -1245,12 +1253,15 @@ void nano::json_handler::accounts_receivable ()
 	};
 	boost::property_tree::ptree pending;
 	auto transaction = node.ledger.tx_begin_read ();
+	bool all_scans_complete = true;
 	for (auto & accounts : request.get_child ("accounts"))
 	{
 		auto account (account_impl (accounts.second.data ()));
 		if (!ec)
 		{
-			auto receivables = collect_receivables (node, transaction, account, options);
+			bool scan_complete = true;
+			auto receivables = collect_receivables (node, transaction, account, options, &scan_complete);
+			all_scans_complete = all_scans_complete && scan_complete;
 			if (!receivables.empty ())
 			{
 				pending.add_child (account.to_account (), receivables);
@@ -1258,6 +1269,10 @@ void nano::json_handler::accounts_receivable ()
 		}
 	}
 	response_l.add_child ("blocks", pending);
+	if (request.get_optional<uint64_t> ("scan_limit"))
+	{
+		response_l.put ("scan_complete", all_scans_complete ? "1" : "0");
+	}
 	response_errors ();
 }
 
@@ -3008,6 +3023,7 @@ void nano::json_handler::account_history ()
 	auto transaction = node.ledger.tx_begin_read ();
 	auto count (count_impl ());
 	auto offset (offset_optional_impl (0));
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
 	if (head_str)
 	{
 		if (!hash.decode_hex (*head_str))
@@ -3081,8 +3097,9 @@ void nano::json_handler::account_history ()
 		bool output_raw (request.get_optional<bool> ("raw") == true);
 		response_l.put ("account", account.to_account ());
 		auto block = node.ledger.any.block_get (transaction, hash);
-		while (block != nullptr && count > 0)
+		while (block != nullptr && count > 0 && scan_limit > 0)
 		{
+			--scan_limit;
 			{
 				boost::property_tree::ptree entry;
 				history_visitor visitor (*this, output_raw, transaction, entry, hash, accounts_to_filter);
@@ -3119,6 +3136,10 @@ void nano::json_handler::account_history ()
 			block = node.ledger.any.block_get (transaction, hash);
 		}
 		response_l.add_child ("history", history);
+		if (request.get_optional<uint64_t> ("scan_limit"))
+		{
+			response_l.put ("scan_complete", scan_limit > 0 || count == 0 ? "1" : "0");
+		}
 		if (!hash.is_zero ())
 		{
 			response_l.put (reverse ? "next" : "previous", hash.to_string ());
@@ -3467,6 +3488,7 @@ void nano::json_handler::receivable ()
 {
 	auto account (account_impl ());
 	auto count (count_optional_impl ());
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
 	auto offset (offset_optional_impl (0));
 	auto threshold (threshold_optional_impl ());
 	bool const source = request.get<bool> ("source", false);
@@ -3479,6 +3501,7 @@ void nano::json_handler::receivable ()
 	{
 		receivable_options const options{
 			.count = count,
+			.scan_limit = scan_limit,
 			.offset = offset,
 			.threshold = threshold,
 			.source = source,
@@ -3488,7 +3511,12 @@ void nano::json_handler::receivable ()
 			.sorted = sorting,
 		};
 		auto transaction = node.ledger.tx_begin_read ();
-		response_l.add_child ("blocks", collect_receivables (node, transaction, account, options));
+		bool scan_complete = true;
+		response_l.add_child ("blocks", collect_receivables (node, transaction, account, options, &scan_complete));
+		if (request.get_optional<uint64_t> ("scan_limit"))
+		{
+			response_l.put ("scan_complete", scan_complete ? "1" : "0");
+		}
 	}
 	response_errors ();
 }

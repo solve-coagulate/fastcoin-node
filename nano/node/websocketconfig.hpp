@@ -21,6 +21,7 @@ namespace websocket
 
 		nano::network_constants const & network_constants;
 		bool enabled{ false };
+		bool allow_all_local_accounts{ false };
 		uint16_t port;
 		std::string address;
 	};

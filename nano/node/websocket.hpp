@@ -161,7 +161,7 @@ namespace websocket
 	{
 	public:
 		confirmation_options (nano::wallet::wallets & wallets_a, nano::logger &);
-		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &);
+		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &, bool allow_all_local_accounts_a = true);
 
 		/**
 		 * Checks if a message should be filtered for given block confirmation options.
@@ -335,7 +335,7 @@ namespace websocket
 	class listener final : public std::enable_shared_from_this<listener>
 	{
 	public:
-		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a);
+		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a = true);
 
 		/** Start accepting connections */
 		void run ();
@@ -359,6 +359,11 @@ namespace websocket
 		nano::wallet::wallets & get_wallets () const
 		{
 			return wallets;
+		}
+
+		bool get_allow_all_local_accounts () const
+		{
+			return allow_all_local_accounts;
 		}
 
 		/**
@@ -389,6 +394,7 @@ namespace websocket
 		nano::logger & logger;
 		nano::node & node;
 		nano::wallet::wallets & wallets;
+		bool allow_all_local_accounts;
 		boost::asio::ip::tcp::acceptor acceptor;
 		socket_type socket;
 		mutable nano::mutex sessions_mutex;
