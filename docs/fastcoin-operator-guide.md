@@ -46,6 +46,8 @@ cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-t
 
 The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin providers empty. Configure the shared `fastcoin_bitcoin_spv_servers` list under `[node]` when direct Bitcoin data is wanted. Compatible Fastcoin peers can relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
 
+The Rust RPC listener does not add CORS headers. Browser wallets must reach it through a same-origin proxy; do not point a hosted wallet directly at a cross-origin Rust RPC endpoint. The public restricted wallet API documented for the website is currently provided by the C++ node.
+
 The `fastcoin-dev`, `fastcoin-test`, and `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile uses Bitcoin mainnet and the active network's zero-valued Fastcoin identity. The reference seed `198.44.11.15` is configured for all Fastcoin profiles. The ledger starts with no accounts and no premine.
 
 Print the Bitcoin burn address for a Fastcoin account (select the matching Bitcoin network explicitly):
@@ -70,7 +72,7 @@ discover_providers = true
 use_discovered_providers_for_evidence = false
 ```
 
-The shared endpoint format is `host:port` and uses plain Electrum TCP, matching the C++ node. Rust also accepts explicit `ssl://`, `tcp://`, and `socks5://` endpoints, but those transport schemes are Rust-specific.
+The shared endpoint format is `host:port` and uses plain Electrum TCP, matching the C++ node. Rust also accepts explicit `ssl://` and `tcp://` endpoints. The Rust node does not configure SOCKS5 proxies.
 
 Older RsFast configs placed this list at `[node.bitcoin_spv].provider_endpoints`. That key is no longer read or written. Move its values to `[node].fastcoin_bitcoin_spv_servers` as shown above; bare `host:port` values use Electrum TCP. Rust keeps `discover_providers` and `use_discovered_providers_for_evidence` under `[node.bitcoin_spv]`.
 

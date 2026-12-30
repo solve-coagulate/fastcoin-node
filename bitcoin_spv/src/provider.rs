@@ -291,13 +291,11 @@ impl std::fmt::Debug for ElectrumProvider {
 impl ElectrumProvider {
     pub fn new(endpoint: impl Into<String>) -> Result<Self, BitcoinProviderError> {
         let endpoint = endpoint.into();
-        if !(endpoint.starts_with("ssl://")
-            || endpoint.starts_with("tcp://")
-            || endpoint.starts_with("socks5://"))
+        if !(endpoint.starts_with("ssl://") || endpoint.starts_with("tcp://"))
             || endpoint.len() > 512
         {
             return Err(BitcoinProviderError::Malformed(
-                "Electrum endpoint must use ssl://, tcp://, or socks5:// and be at most 512 bytes"
+                "Electrum endpoint must use ssl:// or tcp:// and be at most 512 bytes"
                     .to_owned(),
             ));
         }

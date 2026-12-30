@@ -47,17 +47,66 @@ impl BitcoinSpvConfig {
         if self.provider_endpoints.len() > 16 {
             return Err(BitcoinSpvConfigError::TooManyProviders);
         }
-        for endpoint in &self.provider_endpoints {
+        for (index, endpoint) in self.provider_endpoints.iter().enumerate() {
             if endpoint.len() > 512
-                || !["ssl://", "tcp://", "socks5://"]
+                || !["ssl://", "tcp://"]
                     .iter()
                     .any(|scheme| endpoint.starts_with(scheme))
+                || !valid_provider_authority(endpoint)
             {
-                return Err(BitcoinSpvConfigError::InvalidProviderEndpoint);
+                return Err(BitcoinSpvConfigError::InvalidProviderEndpoint(index + 1));
             }
         }
         Ok(())
     }
+}
+
+fn valid_provider_authority(endpoint: &str) -> bool {
+    let Some((_, authority)) = endpoint.split_once("://") else {
+        return false;
+    };
+    if authority.is_empty() || authority.bytes().any(|byte| byte.is_ascii_whitespace())
+        || authority.bytes().any(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@'))
+    {
+        return false;
+    }
+
+    let (host, port_text) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        let Some(port) = suffix.strip_prefix(':') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        (host, port)
+    } else {
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        if host.is_empty() || host.contains(':') || !valid_provider_hostname(host) {
+            return false;
+        }
+        (host, port)
+    };
+
+    !host.is_empty() && matches!(port_text.parse::<u16>(), Ok(port) if port > 0)
+}
+
+fn valid_provider_hostname(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 impl Default for BitcoinSpvConfig {
@@ -86,6 +135,28 @@ mod tests {
         assert_eq!(config.network, BitcoinNetwork::Testnet4);
         assert_eq!(config.minimum_confirmations, 6);
     }
+
+    #[test]
+    fn validates_provider_host_and_port_at_startup() {
+        let mut config = BitcoinSpvConfig::default();
+        config.provider_endpoints = vec!["tcp://electrum.example:50001".to_owned()];
+        assert!(config.validate().is_ok());
+        config.provider_endpoints = vec!["ssl://[2001:db8::1]:50002".to_owned()];
+        assert!(config.validate().is_ok());
+
+        for invalid in [
+            "tcp://electrum.example",
+            "tcp://electrum.example:nope",
+            "tcp://electrum.example:0",
+            "tcp://bad_host:50001",
+            "tcp://electrum.example:50001/path",
+            "tcp://[not-ipv6]:50001",
+            "socks5://electrum.example:50001",
+        ] {
+            config.provider_endpoints = vec![invalid.to_owned()];
+            assert!(config.validate().is_err(), "accepted invalid endpoint {invalid}");
+        }
+    }
 }
 
 /// The Fastcoin network profile determines an initial local Bitcoin policy.
@@ -102,6 +173,6 @@ pub enum BitcoinSpvConfigError {
     InvalidConfirmationThreshold,
     #[error("at most 16 Bitcoin data providers may be configured")]
     TooManyProviders,
-    #[error("provider endpoints must be at most 512 bytes and use ssl://, tcp://, or socks5://")]
-    InvalidProviderEndpoint,
+    #[error("Bitcoin provider endpoint #{0} must use ssl:// or tcp:// and contain a valid host and nonzero port (maximum 512 bytes)")]
+    InvalidProviderEndpoint(usize),
 }
