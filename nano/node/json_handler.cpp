@@ -65,7 +65,6 @@ auto ipc_json_handler_no_arg_funcs = create_ipc_json_handler_no_arg_func_map ();
 bool block_confirmed (nano::node & node, nano::secure::transaction & transaction, nano::block_hash const & hash, bool include_active, bool include_only_confirmed);
 char const * epoch_as_string (nano::epoch);
 std::atomic_size_t active_fastcoin_deposit_requests{};
-constexpr std::size_t max_active_fastcoin_deposit_requests{ 4 };
 
 struct fastcoin_deposit_request_permit
 {
@@ -4745,10 +4744,10 @@ void nano::json_handler::fastcoin_deposits ()
 	if (!ec)
 	{
 		auto active = active_fastcoin_deposit_requests.load ();
-		while (active < max_active_fastcoin_deposit_requests && !active_fastcoin_deposit_requests.compare_exchange_weak (active, active + 1))
+		while (active < node.config.fastcoin_bitcoin_max_concurrent_deposit_lookups && !active_fastcoin_deposit_requests.compare_exchange_weak (active, active + 1))
 		{
 		}
-		if (active >= max_active_fastcoin_deposit_requests)
+		if (active >= node.config.fastcoin_bitcoin_max_concurrent_deposit_lookups)
 		{
 			response_l.put ("error", "Too many concurrent fastcoin_deposits lookups");
 			response_errors ();

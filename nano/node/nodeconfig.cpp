@@ -193,6 +193,7 @@ nano::error nano::node_config::serialize_toml (nano::tomlconfig & toml) const
 	for (auto const & server : fastcoin_bitcoin_spv_servers)
 		fastcoin_bitcoin_spv_servers_l->push_back (server);
 	toml.put ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms, "Per-request timeout for optional Electrum SPV providers.\ntype:uint32,[1..120000]");
+	toml.put ("fastcoin_bitcoin_max_concurrent_deposit_lookups", fastcoin_bitcoin_max_concurrent_deposit_lookups, "Maximum simultaneous fastcoin_deposits RPC/SPV lookups. This is a node-wide cap across clients.\ntype:uint32,[1..128]");
 	toml.put ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds, "Delay between optional Bitcoin SPV provider refreshes.\ntype:uint32,[1..3600]");
 	toml.put ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations, "Per-node Bitcoin confirmation threshold before a claim can be voted for. Operators coordinate the value used by their network; 1008 is the default.\ntype:uint32,[1..1000000]");
 	toml.put ("receive_minimum", receive_minimum.to_string_dec (), "Minimum receive amount. Only affects node wallets. A large amount is recommended to avoid automatic work generation for tiny transactions.\ntype:string,amount,raw");
@@ -417,6 +418,7 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 			});
 		}
 		toml.get ("fastcoin_bitcoin_spv_timeout_ms", fastcoin_bitcoin_spv_timeout_ms);
+		toml.get_optional<uint32_t> ("fastcoin_bitcoin_max_concurrent_deposit_lookups", fastcoin_bitcoin_max_concurrent_deposit_lookups);
 		toml.get ("fastcoin_bitcoin_sync_interval_seconds", fastcoin_bitcoin_sync_interval_seconds);
 		toml.get ("fastcoin_bitcoin_required_confirmations", fastcoin_bitcoin_required_confirmations);
 		if (auto const error = fastcoin_profile_error (); !error.empty ())
@@ -436,6 +438,10 @@ nano::error nano::node_config::deserialize_toml (nano::tomlconfig & toml)
 			if (fastcoin_bitcoin_spv_timeout_ms == 0 || fastcoin_bitcoin_spv_timeout_ms > 120'000)
 			{
 				toml.get_error ().set ("fastcoin_bitcoin_spv_timeout_ms must be in [1..120000]");
+			}
+			if (fastcoin_bitcoin_max_concurrent_deposit_lookups == 0 || fastcoin_bitcoin_max_concurrent_deposit_lookups > 128)
+			{
+				toml.get_error ().set ("fastcoin_bitcoin_max_concurrent_deposit_lookups must be in [1..128]");
 			}
 			for (auto const & server : fastcoin_bitcoin_spv_servers)
 			{

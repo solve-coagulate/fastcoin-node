@@ -62,6 +62,7 @@ public:
 	std::string fastcoin_bitcoin_network_id{ "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" };
 	std::vector<std::string> fastcoin_bitcoin_spv_servers;
 	uint32_t fastcoin_bitcoin_spv_timeout_ms{ 10'000 };
+	uint32_t fastcoin_bitcoin_max_concurrent_deposit_lookups{ 16 };
 	uint32_t fastcoin_bitcoin_sync_interval_seconds{ 30 };
 	uint32_t fastcoin_bitcoin_required_confirmations{ 1'008 };
 
