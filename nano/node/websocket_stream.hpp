@@ -6,6 +6,7 @@
 #include <nano/lib/asio.hpp>
 
 #include <memory>
+#include <cstdint>
 
 using socket_type = boost::asio::basic_stream_socket<boost::asio::ip::tcp, boost::asio::io_context::executor_type>;
 #define beast_buffers boost::beast::make_printable
@@ -20,6 +21,7 @@ public:
 	virtual ~websocket_stream_concept () = default;
 	virtual boost::asio::strand<boost::asio::io_context::executor_type> & get_strand () = 0;
 	virtual socket_type & get_socket () = 0;
+	virtual void read_message_max (std::uint64_t size_a) = 0;
 	virtual void handshake (std::function<void (boost::system::error_code const & ec)> callback_a) = 0;
 	virtual void close (boost::beast::websocket::close_reason const & reason_a, boost::system::error_code & ec_a) = 0;
 	virtual void async_write (nano::shared_const_buffer const & buffer_a, std::function<void (boost::system::error_code, std::size_t)> callback_a) = 0;
@@ -34,6 +36,7 @@ public:
 
 	[[nodiscard]] boost::asio::strand<boost::asio::io_context::executor_type> & get_strand () override;
 	[[nodiscard]] socket_type & get_socket () override;
+	void read_message_max (std::uint64_t size_a) override;
 	void handshake (std::function<void (boost::system::error_code const & ec)> callback_a) override;
 	void close (boost::beast::websocket::close_reason const & reason_a, boost::system::error_code & ec_a) override;
 	void async_write (nano::shared_const_buffer const & buffer_a, std::function<void (boost::system::error_code, std::size_t)> callback_a) override;

@@ -38,6 +38,11 @@ public:
 		ws.close (reason_a, ec_a);
 	}
 
+	void read_message_max (std::uint64_t size_a) override
+	{
+		ws.read_message_max (size_a);
+	}
+
 	void async_write (nano::shared_const_buffer const & buffer_a, std::function<void (boost::system::error_code, std::size_t)> callback_a) override
 	{
 		ws.async_write (buffer_a, boost::asio::bind_executor (strand, callback_a));
@@ -67,6 +72,11 @@ nano::websocket::stream::stream (socket_type socket_a)
 [[nodiscard]] socket_type & nano::websocket::stream::get_socket ()
 {
 	return impl->get_socket ();
+}
+
+void nano::websocket::stream::read_message_max (std::uint64_t size_a)
+{
+	impl->read_message_max (size_a);
 }
 
 void nano::websocket::stream::handshake (std::function<void (boost::system::error_code const & ec)> callback_a)

@@ -386,6 +386,33 @@ TEST (websocket, confirmation_options)
 	ASSERT_TIMELY_EQ (5s, future3.wait_for (0s), std::future_status::ready);
 }
 
+TEST (websocket, confirmation_options_fastcoin_address)
+{
+	nano::test::system system;
+	auto node (system.add_node ());
+	auto account_text = nano::dev::genesis_key.pub.to_account ();
+	account_text.replace (0, 5, "fast_");
+	boost::property_tree::ptree options;
+	boost::property_tree::ptree accounts;
+	boost::property_tree::ptree account;
+	account.put ("", account_text);
+	accounts.push_back ({ "", account });
+	options.add_child ("accounts", accounts);
+
+	nano::websocket::confirmation_options filter (options, node->wallets, system.logger, true, true);
+	EXPECT_EQ (filter.filter_size (), 1);
+
+	boost::property_tree::ptree update_accounts;
+	boost::property_tree::ptree update_account;
+	update_account.put ("", account_text);
+	update_accounts.push_back ({ "", update_account });
+	boost::property_tree::ptree update;
+	update.add_child ("accounts_add", update_accounts);
+	nano::websocket::confirmation_options updated ({}, node->wallets, system.logger, true, true);
+	updated.update (update);
+	EXPECT_EQ (updated.filter_size (), 1);
+}
+
 TEST (websocket, confirmation_options_votes)
 {
 	nano::test::system system;

@@ -161,7 +161,7 @@ namespace websocket
 	{
 	public:
 		confirmation_options (nano::wallet::wallets & wallets_a, nano::logger &);
-		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &, bool allow_all_local_accounts_a = true);
+		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &, bool allow_all_local_accounts_a = true, bool allow_fastcoin_addresses_a = false);
 
 		/**
 		 * Checks if a message should be filtered for given block confirmation options.
@@ -234,6 +234,7 @@ namespace websocket
 		bool include_block{ true };
 		bool has_account_filtering_options{ false };
 		bool all_local_accounts{ false };
+		bool allow_fastcoin_addresses{ false };
 		uint8_t confirmation_types{ type_all };
 		std::unordered_set<std::string> accounts;
 	};
@@ -300,9 +301,12 @@ namespace websocket
 		/** Buffer for received messages */
 		boost::beast::multi_buffer read_buffer;
 		/** Outgoing messages. The send queue is protected by accessing it only through the strand */
-		std::deque<message> send_queue;
-		/** Size of the send queue, readable outside the strand */
+		std::deque<std::string> send_queue;
+		/** Outstanding queued and posted writes, readable outside the strand */
 		std::atomic<std::size_t> send_queue_size{ 0 };
+		std::atomic<std::size_t> send_queue_bytes{ 0 };
+		/** Once closing starts, posted and future notifications are discarded. */
+		std::atomic<bool> closing{ false };
 
 		/** Cache remote & local endpoints to make them available after the socket is closed */
 		socket_type::endpoint_type remote;
@@ -370,6 +374,8 @@ namespace websocket
 		{
 			return allow_work_topic;
 		}
+
+		bool get_allow_fastcoin_addresses () const;
 
 		/**
 		 * Per-topic subscribers check. Relies on all sessions correctly increasing and

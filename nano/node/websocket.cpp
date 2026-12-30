@@ -24,15 +24,82 @@
 #include <algorithm>
 #include <chrono>
 
+namespace
+{
+constexpr std::size_t max_send_queue_messages{ 256 };
+constexpr std::size_t max_send_queue_bytes{ 2 * 1024 * 1024 };
+constexpr std::size_t max_send_message_bytes{ 512 * 1024 };
+constexpr std::size_t max_receive_message_bytes{ 64 * 1024 };
+constexpr std::size_t max_confirmation_filter_accounts{ 4096 };
+constexpr std::size_t max_receive_json_depth{ 20 };
+
+bool json_depth_exceeded (std::string const & json, std::size_t max_depth)
+{
+	std::size_t depth{ 0 };
+	bool in_string{ false };
+	bool escaped{ false };
+	for (char character : json)
+	{
+		if (in_string)
+		{
+			if (escaped)
+			{
+				escaped = false;
+			}
+			else if (character == '\\')
+			{
+				escaped = true;
+			}
+			else if (character == '"')
+			{
+				in_string = false;
+			}
+			continue;
+		}
+		if (character == '"')
+		{
+			in_string = true;
+		}
+		else if (character == '{' || character == '[')
+		{
+			if (++depth > max_depth)
+			{
+				return true;
+			}
+		}
+		else if ((character == '}' || character == ']') && depth > 0)
+		{
+			--depth;
+		}
+	}
+	return false;
+}
+
+std::string canonical_account_text (std::string text, bool allow_fastcoin_addresses)
+{
+	if (allow_fastcoin_addresses && text.starts_with ("fast_"))
+	{
+		text.replace (0, 5, "nano_");
+	}
+	return text;
+}
+
+bool decode_filter_account (nano::account & account, std::string const & text, bool allow_fastcoin_addresses)
+{
+	return account.decode_account (canonical_account_text (text, allow_fastcoin_addresses));
+}
+}
+
 nano::websocket::confirmation_options::confirmation_options (nano::wallet::wallets & wallets_a, nano::logger & logger_a) :
 	wallets (wallets_a),
 	logger (logger_a)
 {
 }
 
-nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a, bool allow_all_local_accounts_a) :
+nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a, bool allow_all_local_accounts_a, bool allow_fastcoin_addresses_a) :
 	wallets (wallets_a),
-	logger (logger_a)
+	logger (logger_a),
+	allow_fastcoin_addresses (allow_fastcoin_addresses_a)
 {
 	// Non-account filtering options
 	include_block = options_a.get<bool> ("include_block", true);
@@ -84,10 +151,18 @@ nano::websocket::confirmation_options::confirmation_options (boost::property_tre
 		for (auto account_l : *accounts_l)
 		{
 			nano::account result_l{};
-			if (!result_l.decode_account (account_l.second.data ()))
+			if (!decode_filter_account (result_l, account_l.second.data (), allow_fastcoin_addresses))
 			{
 				// Do not insert the given raw data to keep old prefix support
-				accounts.insert (result_l.to_account ());
+				auto encoded_l (result_l.to_account ());
+				if (accounts.contains (encoded_l) || accounts.size () < max_confirmation_filter_accounts)
+				{
+					accounts.insert (std::move (encoded_l));
+				}
+				else
+				{
+					logger.warn (nano::log::type::websocket, "Ignoring confirmation filter beyond the {} account limit", max_confirmation_filter_accounts);
+				}
 			}
 			else
 			{
@@ -138,8 +213,8 @@ bool nano::websocket::confirmation_options::should_filter (nano::websocket::mess
 		{
 			nano::account source_l{};
 			nano::account destination_l{};
-			auto decode_source_ok_l (!source_l.decode_account (source_text_l));
-			auto decode_destination_ok_l (!destination_l.decode_account (destination_opt_l.get ()));
+			auto decode_source_ok_l (!decode_filter_account (source_l, source_text_l, allow_fastcoin_addresses));
+			auto decode_destination_ok_l (!decode_filter_account (destination_l, destination_opt_l.get (), allow_fastcoin_addresses));
 			(void)decode_source_ok_l;
 			(void)decode_destination_ok_l;
 			debug_assert (decode_source_ok_l && decode_destination_ok_l);
@@ -148,7 +223,8 @@ bool nano::websocket::confirmation_options::should_filter (nano::websocket::mess
 				should_filter_account = false;
 			}
 		}
-		if (accounts.find (source_text_l) != accounts.end () || accounts.find (destination_opt_l.get ()) != accounts.end ())
+		if (accounts.find (canonical_account_text (source_text_l, allow_fastcoin_addresses)) != accounts.end ()
+			|| accounts.find (canonical_account_text (destination_opt_l.get (), allow_fastcoin_addresses)) != accounts.end ())
 		{
 			should_filter_account = false;
 		}
@@ -161,16 +237,23 @@ bool nano::websocket::confirmation_options::update (boost::property_tree::ptree 
 {
 	auto update_accounts = [this] (boost::property_tree::ptree const & accounts_text_a, bool insert_a) {
 		this->has_account_filtering_options = true;
+		bool limit_exceeded{ false };
 		for (auto const & account_l : accounts_text_a)
 		{
 			nano::account result_l{};
-			if (!result_l.decode_account (account_l.second.data ()))
+			if (!decode_filter_account (result_l, account_l.second.data (), allow_fastcoin_addresses))
 			{
 				// Re-encode to keep old prefix support
 				auto encoded_l (result_l.to_account ());
 				if (insert_a)
 				{
-					this->accounts.insert (encoded_l);
+					if (this->accounts.contains (encoded_l)) continue;
+					if (this->accounts.size () >= max_confirmation_filter_accounts)
+					{
+						limit_exceeded = true;
+						continue;
+					}
+					this->accounts.insert (std::move (encoded_l));
 				}
 				else
 				{
@@ -182,24 +265,30 @@ bool nano::websocket::confirmation_options::update (boost::property_tree::ptree 
 				logger.warn (nano::log::type::websocket, "Invalid account provided for filtering blocks: {}", account_l.second.data ());
 			}
 		}
+		return limit_exceeded;
 	};
+	bool limit_exceeded{ false };
 
 	// Adding accounts as filter exceptions
 	auto accounts_add_l (options_a.get_child_optional ("accounts_add"));
 	if (accounts_add_l)
 	{
-		update_accounts (*accounts_add_l, true);
+		limit_exceeded = update_accounts (*accounts_add_l, true);
 	}
 
 	// Removing accounts as filter exceptions
 	auto accounts_del_l (options_a.get_child_optional ("accounts_del"));
 	if (accounts_del_l)
 	{
-		update_accounts (*accounts_del_l, false);
+		limit_exceeded = update_accounts (*accounts_del_l, false) || limit_exceeded;
+	}
+	if (limit_exceeded)
+	{
+		logger.warn (nano::log::type::websocket, "Rejected confirmation filter update beyond the {} account limit", max_confirmation_filter_accounts);
 	}
 
 	check_filter_empty ();
-	return false;
+	return limit_exceeded;
 }
 
 void nano::websocket::confirmation_options::check_filter_empty () const
@@ -284,6 +373,7 @@ nano::websocket::session::~session ()
 
 void nano::websocket::session::handshake ()
 {
+	ws.read_message_max (max_receive_message_bytes);
 	auto this_l (shared_from_this ());
 	ws.handshake ([this_l] (boost::system::error_code const & ec) {
 		if (!ec)
@@ -300,16 +390,22 @@ void nano::websocket::session::handshake ()
 
 void nano::websocket::session::close ()
 {
+	if (closing.exchange (true))
+	{
+		return;
+	}
 	logger.info (nano::log::type::websocket, "Session closing ({})", nano::util::to_str (remote));
 
 	auto this_l (shared_from_this ());
 	boost::asio::dispatch (ws.get_strand (),
 	[this_l] () {
-		boost::beast::websocket::close_reason reason;
-		reason.code = boost::beast::websocket::close_code::normal;
-		reason.reason = "Shutting down";
+		// Closing the transport cancels any outstanding asynchronous read/write without
+		// blocking the strand on a WebSocket close handshake.
 		boost::system::error_code ec_ignore;
-		this_l->ws.close (reason, ec_ignore);
+		auto & socket = this_l->ws.get_socket ();
+		socket.cancel (ec_ignore);
+		socket.shutdown (boost::asio::ip::tcp::socket::shutdown_both, ec_ignore);
+		socket.close (ec_ignore);
 	});
 }
 
@@ -321,16 +417,37 @@ void nano::websocket::session::write (nano::websocket::message message_a)
 
 void nano::websocket::session::write_locked (nano::websocket::message const & message_a)
 {
+	if (closing.load ())
+	{
+		return;
+	}
 	auto subscription (subscriptions.find (message_a.topic));
 	if (message_a.topic == nano::websocket::topic::ack || (subscription != subscriptions.end () && !subscription->second->should_filter (message_a)))
 	{
+		auto serialized (message_a.to_string ());
+		auto const message_size = serialized.size ();
+		auto const queued_messages = send_queue_size.fetch_add (1) + 1;
+		auto const queued_bytes = send_queue_bytes.fetch_add (message_size) + message_size;
+		if (message_size > max_send_message_bytes || queued_messages > max_send_queue_messages || queued_bytes > max_send_queue_bytes)
+		{
+			send_queue_size.fetch_sub (1);
+			send_queue_bytes.fetch_sub (message_size);
+			logger.warn (nano::log::type::websocket, "Closing slow subscriber with outbound queue at {} messages and {} bytes", queued_messages, queued_bytes);
+			close ();
+			return;
+		}
 		// Posting under the lock keeps the message ahead of the ack of any later subscription change
 		auto this_l (shared_from_this ());
 		boost::asio::post (ws.get_strand (),
-		[message_a, this_l] () {
+		[serialized = std::move (serialized), this_l] () mutable {
+			if (this_l->closing.load ())
+			{
+				this_l->send_queue_size.fetch_sub (1);
+				this_l->send_queue_bytes.fetch_sub (serialized.size ());
+				return;
+			}
 			bool write_in_progress = !this_l->send_queue.empty ();
-			this_l->send_queue.emplace_back (message_a);
-			this_l->send_queue_size = this_l->send_queue.size ();
+			this_l->send_queue.emplace_back (std::move (serialized));
 			if (!write_in_progress)
 			{
 				this_l->write_queued_messages ();
@@ -341,19 +458,31 @@ void nano::websocket::session::write_locked (nano::websocket::message const & me
 
 void nano::websocket::session::write_queued_messages ()
 {
-	auto msg (send_queue.front ().to_string ());
+	auto msg (send_queue.front ());
 	auto this_l (shared_from_this ());
 
 	ws.async_write (nano::shared_const_buffer (msg),
 	[this_l] (boost::system::error_code ec, std::size_t bytes_transferred) {
+		auto const message_size = this_l->send_queue.front ().size ();
 		this_l->send_queue.pop_front ();
-		this_l->send_queue_size = this_l->send_queue.size ();
+		this_l->send_queue_size.fetch_sub (1);
+		this_l->send_queue_bytes.fetch_sub (message_size);
 		if (!ec)
 		{
 			if (!this_l->send_queue.empty ())
 			{
 				this_l->write_queued_messages ();
 			}
+		}
+		else
+		{
+			for (auto const & queued : this_l->send_queue)
+			{
+				this_l->send_queue_size.fetch_sub (1);
+				this_l->send_queue_bytes.fetch_sub (queued.size ());
+			}
+			this_l->send_queue.clear ();
+			this_l->close ();
 		}
 	});
 }
@@ -373,6 +502,12 @@ void nano::websocket::session::read ()
 
 				// Prepare next read by clearing the multibuffer
 				this_l->read_buffer.consume (this_l->read_buffer.size ());
+				if (json_depth_exceeded (incoming_message, max_receive_json_depth))
+				{
+					this_l->logger.error (nano::log::type::websocket, "JSON nesting limit exceeded ({})", nano::util::to_str (this_l->remote));
+					this_l->close ();
+					return;
+				}
 
 				boost::property_tree::ptree tree_msg;
 				try
@@ -384,11 +519,13 @@ void nano::websocket::session::read ()
 				catch (boost::property_tree::json_parser::json_parser_error const & ex)
 				{
 					this_l->logger.error (nano::log::type::websocket, "JSON parsing failed: {} ({})", ex.what (), nano::util::to_str (this_l->remote));
+					this_l->close ();
 				}
 			}
 			else if (ec != boost::asio::error::eof)
 			{
 				this_l->logger.error (nano::log::type::websocket, "Read failed: {} ({})", ec.message (), nano::util::to_str (this_l->remote));
+				this_l->close ();
 			}
 		});
 	});
@@ -515,7 +652,8 @@ void nano::websocket::session::handle_message (boost::property_tree::ptree const
 		std::unique_ptr<nano::websocket::options> options_l{ nullptr };
 		if (options_text_l && topic_l == nano::websocket::topic::confirmation)
 		{
-			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l.value (), ws_listener.get_wallets (), logger, ws_listener.get_allow_all_local_accounts ());
+			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l.value (), ws_listener.get_wallets (), logger,
+				ws_listener.get_allow_all_local_accounts (), ws_listener.get_allow_fastcoin_addresses ());
 		}
 		else if (options_text_l && topic_l == nano::websocket::topic::vote)
 		{
@@ -751,6 +889,11 @@ nano::container_info nano::websocket::listener::container_info () const
 nano::websocket::message_builder::message_builder (nano::ledger & ledger) :
 	ledger{ ledger }
 {
+}
+
+bool nano::websocket::listener::get_allow_fastcoin_addresses () const
+{
+	return node.network_params.network.is_fastcoin_network ();
 }
 
 nano::websocket::message nano::websocket::message_builder::started_election (nano::block_hash const & hash_a)
