@@ -17,6 +17,7 @@
 
 #include <array>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -120,7 +121,7 @@ public:
 	 */
 	nano::uint128_t weight_exact (secure::transaction const &, nano::account const &) const;
 
-	nano::uint128_t account_receivable (secure::transaction const &, nano::account const &, bool = false) const;
+	nano::uint128_t account_receivable (secure::transaction const &, nano::account const &, bool = false, uint64_t max_scan = std::numeric_limits<uint64_t>::max (), bool * scan_complete = nullptr) const;
 	std::shared_ptr<nano::block> forked_block (secure::transaction const &, nano::block const &);
 	nano::root latest_root (secure::transaction const &, nano::account const &);
 	nano::block_hash representative_block (secure::transaction const &, nano::block_hash const &);
@@ -139,7 +140,7 @@ public:
 	void del_pending (nano::store::write_transaction const &, nano::pending_key const &, nano::pending_info const &);
 	uint64_t pruning_action (secure::write_transaction &, nano::block_hash const &, uint64_t const);
 	bool is_epoch_link (nano::link const &) const;
-	std::optional<nano::block_hash> find_block_hash_by_height (secure::transaction const &, nano::account const &, uint64_t height) const;
+	std::optional<nano::block_hash> find_block_hash_by_height (secure::transaction const &, nano::account const &, uint64_t height, uint64_t max_scan = std::numeric_limits<uint64_t>::max (), bool * scan_complete = nullptr) const;
 	std::shared_ptr<nano::block> find_receive_block_by_send_hash (secure::transaction const &, nano::account const & destination, nano::block_hash const & send_block_hash);
 	std::optional<nano::account> linked_account (secure::transaction const &, nano::block const &);
 	std::optional<nano::account> block_signer (secure::transaction const &, nano::block const &) const;

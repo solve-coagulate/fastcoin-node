@@ -680,6 +680,8 @@ void nano::json_handler::account_get ()
 void nano::json_handler::account_info ()
 {
 	auto account (account_impl ());
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
+	bool receivable_scan_complete = true;
 	if (!ec)
 	{
 		bool const representative = request.get<bool> ("representative", false);
@@ -764,18 +766,26 @@ void nano::json_handler::account_info ()
 			}
 			if (receivable)
 			{
-				auto account_receivable = node.ledger.account_receivable (transaction, account);
+				bool scan_complete = true;
+				auto account_receivable = node.ledger.account_receivable (transaction, account, false, scan_limit, &scan_complete);
+				receivable_scan_complete = receivable_scan_complete && scan_complete;
 				response_l.put ("pending", account_receivable.convert_to<std::string> ());
 				response_l.put ("receivable", account_receivable.convert_to<std::string> ());
 
 				if (include_confirmed)
 				{
-					auto account_receivable = node.ledger.account_receivable (transaction, account, true);
+					bool confirmed_scan_complete = true;
+					auto account_receivable = node.ledger.account_receivable (transaction, account, true, scan_limit, &confirmed_scan_complete);
+					receivable_scan_complete = receivable_scan_complete && confirmed_scan_complete;
 					response_l.put ("confirmed_pending", account_receivable.convert_to<std::string> ());
 					response_l.put ("confirmed_receivable", account_receivable.convert_to<std::string> ());
 				}
 			}
 		}
+	}
+	if (request.get_optional<uint64_t> ("scan_limit"))
+	{
+		response_l.put ("scan_complete", receivable_scan_complete ? "1" : "0");
 	}
 	response_errors ();
 }
@@ -969,6 +979,8 @@ void nano::json_handler::accounts_balances ()
 {
 	boost::property_tree::ptree balances;
 	boost::property_tree::ptree errors;
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
+	bool all_scans_complete = true;
 	auto transaction = node.store.tx_begin_read ();
 	for (auto & account_from_request : request.get_child ("accounts"))
 	{
@@ -977,7 +989,9 @@ void nano::json_handler::accounts_balances ()
 		if (!ec)
 		{
 			bool const include_only_confirmed = request.get<bool> ("include_only_confirmed", true);
-			auto balance = node.balance_pending (account, include_only_confirmed);
+			bool scan_complete = true;
+			auto balance = node.balance_pending (account, include_only_confirmed, scan_limit, &scan_complete);
+			all_scans_complete = all_scans_complete && scan_complete;
 			entry.put ("balance", balance.first.convert_to<std::string> ());
 			entry.put ("pending", balance.second.convert_to<std::string> ());
 			entry.put ("receivable", balance.second.convert_to<std::string> ());
@@ -995,6 +1009,10 @@ void nano::json_handler::accounts_balances ()
 	if (!errors.empty ())
 	{
 		response_l.add_child ("errors", errors);
+	}
+	if (request.get_optional<uint64_t> ("scan_limit"))
+	{
+		response_l.put ("scan_complete", all_scans_complete ? "1" : "0");
 	}
 	response_errors ();
 }
@@ -1220,7 +1238,9 @@ boost::property_tree::ptree collect_receivables (nano::node & node, nano::secure
 	}
 	if (scan_complete != nullptr)
 	{
-		*scan_complete = remaining_scan > 0 || receivables.size () >= options.count;
+		bool const indexed_sort = options.sorted && node.ledger.flags.account_receivable_by_amount_index;
+		*scan_complete = remaining_scan > 0 || (indexed_sort && receivables.size () >= options.count)
+			|| (!options.sorted && receivables.size () >= options.count);
 	}
 	return receivables;
 }
@@ -2647,9 +2667,12 @@ void nano::json_handler::delegators ()
 void nano::json_handler::delegators_count ()
 {
 	auto account (account_impl ());
+	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
+	bool scan_complete = true;
 	if (!ec)
 	{
 		uint64_t count (0);
+		uint64_t scanned (0);
 		auto transaction (node.ledger.tx_begin_read ());
 		if (node.ledger.flags.account_delegator_by_weight_index)
 		{
@@ -2659,13 +2682,25 @@ void nano::json_handler::delegators_count ()
 				{
 					break;
 				}
+				if (scanned >= scan_limit)
+				{
+					scan_complete = false;
+					break;
+				}
 				++count;
+				++scanned;
 			}
 		}
 		else
 		{
 			for (auto i (node.store.account.begin (transaction)), n (node.store.account.end (transaction)); i != n; ++i)
 			{
+				if (scanned >= scan_limit)
+				{
+					scan_complete = false;
+					break;
+				}
+				++scanned;
 				nano::account_info const & info (i->second);
 				if (info.representative == account)
 				{
@@ -2674,6 +2709,10 @@ void nano::json_handler::delegators_count ()
 			}
 		}
 		response_l.put ("count", std::to_string (count));
+	}
+	if (request.get_optional<uint64_t> ("scan_limit"))
+	{
+		response_l.put ("scan_complete", scan_complete ? "1" : "0");
 	}
 	response_errors ();
 }
@@ -3024,6 +3063,7 @@ void nano::json_handler::account_history ()
 	auto count (count_impl ());
 	auto offset (offset_optional_impl (0));
 	auto scan_limit (request.get<uint64_t> ("scan_limit", std::numeric_limits<uint64_t>::max ()));
+	bool offset_scan_complete = true;
 	if (head_str)
 	{
 		if (!hash.decode_hex (*head_str))
@@ -3076,7 +3116,7 @@ void nano::json_handler::account_history ()
 			{
 				start_height = nano::sub_sat (block->sideband ().height, offset);
 			}
-			if (auto start_hash = node.ledger.find_block_hash_by_height (transaction, account, start_height))
+			if (auto start_hash = node.ledger.find_block_hash_by_height (transaction, account, start_height, scan_limit, &offset_scan_complete))
 			{
 				hash = start_hash.value ();
 			}
@@ -3138,7 +3178,7 @@ void nano::json_handler::account_history ()
 		response_l.add_child ("history", history);
 		if (request.get_optional<uint64_t> ("scan_limit"))
 		{
-			response_l.put ("scan_complete", scan_limit > 0 || count == 0 ? "1" : "0");
+			response_l.put ("scan_complete", offset_scan_complete && (scan_limit > 0 || count == 0) ? "1" : "0");
 		}
 		if (!hash.is_zero ())
 		{
@@ -4914,12 +4954,15 @@ void nano::json_handler::version ()
 		response_l.put ("bitcoin_spv_source_ready", node.fastcoin_bitcoin_service_impl && node.fastcoin_bitcoin_service_impl->is_synchronized () ? "1" : "0");
 		auto const bitcoin_header_height = node.fastcoin_bitcoin_service_impl ? node.fastcoin_bitcoin_service_impl->bitcoin_header_height () : std::nullopt;
 		response_l.put ("bitcoin_header_height", bitcoin_header_height ? std::to_string (*bitcoin_header_height) : "unknown");
-		auto const wallet_ids = node.wallets.wallet_ids ();
-		if (!wallet_ids.empty ())
+		if (!request.get<bool> ("public_wallet_api", false))
 		{
-			if (auto wallet = node.wallets.open (wallet_ids.front ()))
+			auto const wallet_ids = node.wallets.wallet_ids ();
+			if (!wallet_ids.empty ())
 			{
-				response_l.put ("node_representative", wallet->get_representative ().to_account ());
+				if (auto wallet = node.wallets.open (wallet_ids.front ()))
+				{
+					response_l.put ("node_representative", wallet->get_representative ().to_account ());
+				}
 			}
 		}
 	}

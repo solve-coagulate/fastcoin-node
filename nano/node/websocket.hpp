@@ -335,7 +335,7 @@ namespace websocket
 	class listener final : public std::enable_shared_from_this<listener>
 	{
 	public:
-		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a = true);
+		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a = true, bool allow_work_topic_a = true);
 
 		/** Start accepting connections */
 		void run ();
@@ -364,6 +364,11 @@ namespace websocket
 		bool get_allow_all_local_accounts () const
 		{
 			return allow_all_local_accounts;
+		}
+
+		bool get_allow_work_topic () const
+		{
+			return allow_work_topic;
 		}
 
 		/**
@@ -395,6 +400,7 @@ namespace websocket
 		nano::node & node;
 		nano::wallet::wallets & wallets;
 		bool allow_all_local_accounts;
+		bool allow_work_topic;
 		boost::asio::ip::tcp::acceptor acceptor;
 		socket_type socket;
 		mutable nano::mutex sessions_mutex;

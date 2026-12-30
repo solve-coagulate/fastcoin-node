@@ -889,12 +889,12 @@ bool nano::node::block_or_pruned_exists (nano::block_hash const & hash_a) const
 	return ledger.any.block_exists_or_pruned (ledger.tx_begin_read (), hash_a);
 }
 
-std::pair<nano::uint128_t, nano::uint128_t> nano::node::balance_pending (nano::account const & account_a, bool only_confirmed_a)
+std::pair<nano::uint128_t, nano::uint128_t> nano::node::balance_pending (nano::account const & account_a, bool only_confirmed_a, uint64_t max_pending_scan_a, bool * scan_complete_a)
 {
 	std::pair<nano::uint128_t, nano::uint128_t> result;
 	auto const transaction = ledger.tx_begin_read ();
 	result.first = only_confirmed_a ? ledger.cemented.account_balance (transaction, account_a).value_or (0).number () : ledger.any.account_balance (transaction, account_a).value_or (0).number ();
-	result.second = ledger.account_receivable (transaction, account_a, only_confirmed_a);
+	result.second = ledger.account_receivable (transaction, account_a, only_confirmed_a, max_pending_scan_a, scan_complete_a);
 	return result;
 }
 

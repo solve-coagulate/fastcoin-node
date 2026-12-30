@@ -505,6 +505,11 @@ void nano::websocket::session::handle_message (boost::property_tree::ptree const
 	auto action_succeeded (false);
 	if (action == "subscribe" && topic_l != nano::websocket::topic::invalid)
 	{
+		if (topic_l == nano::websocket::topic::work && !ws_listener.get_allow_work_topic ())
+		{
+			logger.warn (nano::log::type::websocket, "Rejected subscription to disabled work topic from {}", nano::util::to_str (remote));
+			return;
+		}
 		auto options_text_l (message_a.get_child_optional ("options"));
 		nano::lock_guard<nano::mutex> lk (subscriptions_mutex);
 		std::unique_ptr<nano::websocket::options> options_l{ nullptr };
@@ -589,11 +594,12 @@ void nano::websocket::listener::stop ()
 	sessions.clear ();
 }
 
-nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a) :
+nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a, bool allow_work_topic_a) :
 	logger (logger_a),
 	node (node_a),
 	wallets (wallets_a),
 	allow_all_local_accounts (allow_all_local_accounts_a),
+	allow_work_topic (allow_work_topic_a),
 	acceptor (io_ctx_a),
 	socket (io_ctx_a)
 {
@@ -1052,7 +1058,7 @@ nano::websocket_server::websocket_server (nano::websocket::config & config_a, na
 	}
 
 	auto endpoint = nano::tcp_endpoint{ boost::asio::ip::make_address_v6 (config.address), config.port };
-	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint, config.allow_all_local_accounts);
+	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint, config.allow_all_local_accounts, config.allow_work_topic);
 
 	observers.block_confirmed.add ([this] (nano::block_confirmation_info const & confirmation) {
 		if (server->any_subscriber (nano::websocket::topic::confirmation))

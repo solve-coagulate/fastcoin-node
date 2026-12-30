@@ -193,14 +193,22 @@ private:
 				throw std::invalid_argument ("too many request items");
 			}
 		}
-		if (action == "account_history" || action == "receivable" || action == "accounts_receivable")
+		if (action == "account_history" || action == "account_info" || action == "accounts_balances"
+			|| action == "receivable" || action == "accounts_receivable" || action == "delegators_count")
 		{
-			if (auto count = request.get_optional<uint64_t> ("count"); count && (*count == 0 || *count > max_history_count))
+			if (action == "account_history" || action == "receivable" || action == "accounts_receivable")
 			{
-				throw std::invalid_argument ("invalid request count");
+				if (auto count = request.get_optional<uint64_t> ("count"); count && (*count == 0 || *count > max_history_count))
+				{
+					throw std::invalid_argument ("invalid request count");
+				}
+				request.put ("count", request.get<uint64_t> ("count", max_history_count));
 			}
-			request.put ("count", request.get<uint64_t> ("count", max_history_count));
 			request.put ("scan_limit", max_ledger_scan_count);
+		}
+		if (action == "version")
+		{
+			request.put ("public_wallet_api", true);
 		}
 		std::ostringstream output;
 		boost::property_tree::write_json (output, request, false);

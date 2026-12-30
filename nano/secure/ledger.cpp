@@ -385,11 +385,14 @@ bool nano::ledger::block_uncemented (secure::transaction const & transaction, na
 	return false; // Block doesn't exist
 }
 
-nano::uint128_t nano::ledger::account_receivable (secure::transaction const & transaction_a, nano::account const & account_a, bool only_confirmed_a) const
+nano::uint128_t nano::ledger::account_receivable (secure::transaction const & transaction_a, nano::account const & account_a, bool only_confirmed_a, uint64_t max_scan_a, bool * scan_complete_a) const
 {
 	nano::uint128_t result (0);
 	nano::account end (account_a.number () + 1);
-	for (auto i (store.pending.begin (transaction_a, nano::pending_key (account_a, 0))), n (store.pending.begin (transaction_a, nano::pending_key (end, 0))); i != n; ++i)
+	auto i (store.pending.begin (transaction_a, nano::pending_key (account_a, 0)));
+	auto n (store.pending.begin (transaction_a, nano::pending_key (end, 0)));
+	uint64_t scanned{ 0 };
+	for (; i != n && scanned < max_scan_a; ++i, ++scanned)
 	{
 		nano::pending_info const & info (i->second);
 		if (only_confirmed_a)
@@ -403,6 +406,10 @@ nano::uint128_t nano::ledger::account_receivable (secure::transaction const & tr
 		{
 			result += info.amount.number ();
 		}
+	}
+	if (scan_complete_a != nullptr)
+	{
+		*scan_complete_a = i == n;
 	}
 	return result;
 }
@@ -778,8 +785,12 @@ bool nano::ledger::is_epoch_link (nano::link const & link_a) const
 	return constants.epochs.is_epoch_link (link_a);
 }
 
-std::optional<nano::block_hash> nano::ledger::find_block_hash_by_height (secure::transaction const & transaction, nano::account const & account, uint64_t height) const
+std::optional<nano::block_hash> nano::ledger::find_block_hash_by_height (secure::transaction const & transaction, nano::account const & account, uint64_t height, uint64_t max_scan, bool * scan_complete) const
 {
+	if (scan_complete != nullptr)
+	{
+		*scan_complete = true;
+	}
 	if (height == 0)
 	{
 		return std::nullopt;
@@ -806,13 +817,15 @@ std::optional<nano::block_hash> nano::ledger::find_block_hash_by_height (secure:
 	if (height - 1 <= info->block_count - height)
 	{
 		auto hash = info->open_block;
-		while (!hash.is_zero ())
+		uint64_t scanned{ 0 };
+		while (!hash.is_zero () && scanned < max_scan)
 		{
 			auto block = any.block_get (transaction, hash);
 			if (!block)
 			{
 				return std::nullopt;
 			}
+			++scanned;
 			auto const block_height = block->sideband ().height;
 			if (block_height == height)
 			{
@@ -824,17 +837,23 @@ std::optional<nano::block_hash> nano::ledger::find_block_hash_by_height (secure:
 			}
 			hash = any.block_successor (transaction, hash).value_or (0);
 		}
+		if (scan_complete != nullptr && !hash.is_zero () && scanned >= max_scan)
+		{
+			*scan_complete = false;
+		}
 	}
 	else
 	{
 		auto hash = info->head;
-		while (!hash.is_zero ())
+		uint64_t scanned{ 0 };
+		while (!hash.is_zero () && scanned < max_scan)
 		{
 			auto block = any.block_get (transaction, hash);
 			if (!block)
 			{
 				return std::nullopt;
 			}
+			++scanned;
 			auto const block_height = block->sideband ().height;
 			if (block_height == height)
 			{
@@ -845,6 +864,10 @@ std::optional<nano::block_hash> nano::ledger::find_block_hash_by_height (secure:
 				break;
 			}
 			hash = block->previous ();
+		}
+		if (scan_complete != nullptr && !hash.is_zero () && scanned >= max_scan)
+		{
+			*scan_complete = false;
 		}
 	}
 	return std::nullopt;
