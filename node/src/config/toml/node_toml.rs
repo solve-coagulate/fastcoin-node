@@ -8,6 +8,9 @@ use tcp_toml::TcpToml;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct NodeToml {
+    /// Shared with the C++ node's operator config. Bare host:port endpoints
+    /// use Electrum's plain TCP transport; Rust also accepts explicit schemes.
+    pub fastcoin_bitcoin_spv_servers: Option<Vec<String>>,
     pub bitcoin_spv: Option<BitcoinSpvToml>,
     pub allow_local_peers: Option<bool>,
     pub background_threads: Option<u32>,
@@ -493,6 +496,7 @@ impl NodeConfig {
 impl From<&NodeConfig> for NodeToml {
     fn from(config: &NodeConfig) -> Self {
         Self {
+            fastcoin_bitcoin_spv_servers: None,
             bitcoin_spv: None,
             allow_local_peers: Some(config.allow_local_peers),
             background_threads: Some(config.background_threads),

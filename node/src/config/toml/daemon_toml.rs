@@ -13,6 +13,13 @@ impl DaemonConfig {
     pub fn merge_toml(&mut self, toml: &DaemonToml) {
         if let Some(node_toml) = &toml.node {
             self.node.merge_toml(node_toml);
+            if let Some(servers) = &node_toml.fastcoin_bitcoin_spv_servers {
+                let config = self.bitcoin_spv.get_or_insert_with(Default::default);
+                config.provider_endpoints = servers
+                    .iter()
+                    .map(|endpoint| normalize_provider_endpoint(endpoint))
+                    .collect();
+            }
             if let Some(bitcoin_spv) = &node_toml.bitcoin_spv {
                 if let Some(config) = &mut self.bitcoin_spv {
                     bitcoin_spv.merge_into(config);
@@ -52,11 +59,33 @@ impl From<&DaemonConfig> for DaemonToml {
             .bitcoin_spv
             .as_ref()
             .map(crate::config::toml::BitcoinSpvToml::from);
+        node.fastcoin_bitcoin_spv_servers = config
+            .bitcoin_spv
+            .as_ref()
+            .map(|spv| {
+                spv.provider_endpoints
+                    .iter()
+                    .map(|endpoint| {
+                        endpoint
+                            .strip_prefix("tcp://")
+                            .unwrap_or(endpoint)
+                            .to_owned()
+                    })
+                    .collect()
+            });
         Self {
             node: Some(node),
             rpc: Some(config.into()),
             opencl: Some(config.into()),
         }
+    }
+}
+
+fn normalize_provider_endpoint(endpoint: &str) -> String {
+    if endpoint.contains("://") {
+        endpoint.to_owned()
+    } else {
+        format!("tcp://{endpoint}")
     }
 }
 

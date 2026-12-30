@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 pub struct BitcoinSpvToml {
     pub network: Option<BitcoinNetwork>,
     pub minimum_confirmations: Option<u32>,
-    pub provider_endpoints: Option<Vec<String>>,
     pub discover_providers: Option<bool>,
     pub use_discovered_providers_for_evidence: Option<bool>,
 }
@@ -18,9 +17,6 @@ impl BitcoinSpvToml {
         }
         if let Some(minimum_confirmations) = self.minimum_confirmations {
             config.minimum_confirmations = minimum_confirmations;
-        }
-        if let Some(provider_endpoints) = &self.provider_endpoints {
-            config.provider_endpoints = provider_endpoints.clone();
         }
         if let Some(discover_providers) = self.discover_providers {
             config.discover_providers = discover_providers;
@@ -38,7 +34,6 @@ impl From<&BitcoinSpvConfig> for BitcoinSpvToml {
         Self {
             network: Some(config.network),
             minimum_confirmations: Some(config.minimum_confirmations),
-            provider_endpoints: Some(config.provider_endpoints.clone()),
             discover_providers: Some(config.discover_providers),
             use_discovered_providers_for_evidence: Some(
                 config.use_discovered_providers_for_evidence,

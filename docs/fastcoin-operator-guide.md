@@ -44,7 +44,7 @@ cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-t
 cargo run -p rsnano_cli --features fastcoin --bin rsfast -- --network fastcoin-test --data-path ./fastcoin-test-data node run
 ```
 
-The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin `provider_endpoints` empty; configure one or more Rust Electrum-compatible endpoints under `[node.bitcoin_spv]` when direct Bitcoin data is wanted. Compatible Fastcoin peers can relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
+The Fastcoin test profile defaults to the reference seed at `198.44.11.15:28075`. The generated config leaves direct Bitcoin providers empty. Configure the shared `fastcoin_bitcoin_spv_servers` list under `[node]` when direct Bitcoin data is wanted. Compatible Fastcoin peers can relay Bitcoin data. Nodes can also exchange Bitcoin headers and claim evidence with Fastcoin peers, and every claim is verified locally. An explicit `preconfigured_peers` list in `config-node.toml` replaces the profile's default seed list.
 
 The `fastcoin-dev`, `fastcoin-test`, and `fastcoin` profiles have separate wire identities, data directories, and default ports. The dev profile is the default for the Fastcoin binary. The live profile uses Bitcoin mainnet and the active network's zero-valued Fastcoin identity. The reference seed `198.44.11.15` is configured for all Fastcoin profiles. The ledger starts with no accounts and no premine.
 
@@ -62,11 +62,19 @@ Every node verifies Bitcoin evidence against its own header chain and configured
 To configure a direct Electrum-compatible SPV provider, add its endpoint to the generated node config:
 
 ```toml
+[node]
+fastcoin_bitcoin_spv_servers = ["electrum.example:50001"]
+
 [node.bitcoin_spv]
-provider_endpoints = ["ssl://electrum.example:50002"]
 discover_providers = true
 use_discovered_providers_for_evidence = false
 ```
+
+The shared endpoint format is `host:port` and uses plain Electrum TCP, matching the C++ node. Rust also accepts explicit `ssl://`, `tcp://`, and `socks5://` endpoints, but those transport schemes are Rust-specific.
+
+Older RsFast configs placed this list at `[node.bitcoin_spv].provider_endpoints`. That key is no longer read or written. Move its values to `[node].fastcoin_bitcoin_spv_servers` as shown above; bare `host:port` values use Electrum TCP. Rust keeps `discover_providers` and `use_discovered_providers_for_evidence` under `[node.bitcoin_spv]`.
+
+The public website wallet deployment currently requires the C++ node's isolated `[public_wallet_api]` listener. RsFast has only its regular RPC listener and does not provide an equivalent restricted public wallet endpoint. Do not expose Rust RPC with `enable_control = true` to serve the public wallet; use the C++ public listener until Rust gains a separate allowlisted listener.
 
 Provider discovery asks configured Electrum servers for their peer lists and checks candidate TLS servers against the selected Bitcoin network. Discovered hostnames are resolved and pinned to public IP addresses for each connection, while TLS still verifies the hostname. Discovery runs in the background alongside header sync, so validated peers can join later batch fetches without delaying the first header request; it repeats every 15 minutes. Before admission, a candidate must return a full 2,000-header batch. Configured providers remain responsible for advertising the sync height and supplying fork-probe headers; discovered providers can help fetch bounded header batches after configured providers have supplied a batch sample or failed. The node tracks response time separately for height, header batches, and evidence requests; it prefers responsive servers and cools down providers that fail or return malformed data. It caps discovered providers at 16 and replaces stale or quarantined discoveries. Discovered providers are not used for claim transaction lookups by default because those requests reveal the transaction ID; set `use_discovered_providers_for_evidence = true` to opt in. Providers supply Bitcoin data but do not verify claims. A node with no direct providers still verifies Bitcoin data received from Fastcoin peers.
 
