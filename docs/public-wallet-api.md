@@ -15,7 +15,7 @@ max_concurrent_work = 8
 trust_forwarded_for = false
 ```
 
-The node binds this listener only to a loopback address. It speaks plain HTTP and has no client login, so put an HTTPS reverse proxy in front of it and expose only the proxy to the Internet. The normal RPC and WebSocket listener settings are independent and unchanged.
+The node binds this listener only to a loopback address. It speaks plain HTTP and has no client login, so put an HTTPS reverse proxy in front of it and expose only the proxy to the Internet. The normal RPC and WebSocket listener settings are independent and unchanged. On the `fastcoin-test` profile the usual ports are 28076 for regular RPC, 28078 for WebSocket, and 28176 for this public HTTP listener.
 
 By default, rate limits use the address of the direct TCP peer. Behind a reverse proxy, that means all website visitors share the proxy's limit. To apply the configured per-minute limits to each visitor, set `trust_forwarded_for = true` on this public listener and have the trusted loopback proxy overwrite `X-Forwarded-For` with the visitor's actual IP (for Nginx, use `proxy_set_header X-Forwarded-For $remote_addr;`). Do not append or pass through a client-supplied value. This setting only changes rate-limit identity on the public wallet listener; it does not affect normal RPC or WebSocket behavior. The proxy should also enforce its own per-client limits. If the wallet uses live updates, route WebSocket upgrades to the node's separate WebSocket listener and keep that listener private too.
 
@@ -24,3 +24,40 @@ The public RPC action allowlist is `account_history`, `account_info`, `accounts_
 Requests are limited per peer address (or trusted forwarded client IP, when enabled) to 120 total and 30 work-generation requests per minute by default. Work generation is also limited to eight concurrent requests across all clients. Bodies are capped at 1 MiB. Operators can adjust the per-address limits in the config, but should keep a global concurrency limit and add stricter per-client limits at the reverse proxy.
 
 The public API does not access the node's local wallet. Wallet clients retain their signing keys and submit signed blocks through `process`; the node still verifies signatures and block validity. `fastcoin_deposits` can reveal which Bitcoin addresses are being checked to the node operator and configured SPV providers, so users should understand that their chosen backend sees those queries.
+
+## Reverse proxy example
+
+The website wallet expects same-origin HTTP at `/rpc` and WebSocket upgrades at `/ws`. Keep the node's normal RPC and WebSocket ports private. For a host-networked Nginx instance, the relevant locations are:
+
+```nginx
+location = /rpc {
+  client_max_body_size 1m;
+  proxy_pass http://[::1]:28176/;
+  proxy_http_version 1.1;
+  proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-For $remote_addr;
+}
+
+location = /ws {
+  proxy_pass http://[::1]:28078/;
+  proxy_http_version 1.1;
+  proxy_set_header Upgrade $http_upgrade;
+  proxy_set_header Connection "upgrade";
+  proxy_read_timeout 1h;
+}
+```
+
+If a separate HTTPS ingress sits in front of this Nginx instance, configure that ingress to discard any client-supplied `X-Forwarded-For` and set the header to the actual visitor IP. Since the wallet Nginx listener is loopback-only, configure its real-IP module to trust only the local ingress address and read the sanitized header. Then `$remote_addr` in the `/rpc` location is the visitor address sent to the node. Without that trusted real-IP setup, all visitors are rate-limited as the ingress host. Never trust forwarded headers from arbitrary Internet clients. Keep TLS at the public ingress and restrict access to the loopback Nginx listener.
+
+With `trust_forwarded_for = true`, the public listener uses the forwarded IP for its per-minute buckets. This does not change the direct-peer accounting for the regular RPC listener. The public listener is restricted to loopback, so a proxy in another container must share the node's network namespace to reach it. Do not publish the node's raw RPC ports.
+
+## Bitcoin lookup capacity
+
+`fastcoin_deposits` requests share the node-wide lookup cap configured in `config-node.toml` under `[node]`:
+
+```toml
+[node]
+fastcoin_bitcoin_max_concurrent_deposit_lookups = 16
+```
+
+The value accepts 1 through 128 and defaults to 16. This cap is shared by public and regular RPC clients. Increasing the public API's HTTP request limits does not increase this cap; tune the two limits independently. See [Bitcoin SPV providers](bitcoin-spv-providers.md) for provider behavior and capacity guidance.
