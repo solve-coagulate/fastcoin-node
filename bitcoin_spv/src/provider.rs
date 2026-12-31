@@ -290,7 +290,7 @@ impl std::fmt::Debug for ElectrumProvider {
 
 impl ElectrumProvider {
     pub fn new(endpoint: impl Into<String>) -> Result<Self, BitcoinProviderError> {
-        let endpoint = endpoint.into();
+        let endpoint = normalize_configured_electrum_endpoint(endpoint.into());
         if !(endpoint.starts_with("ssl://") || endpoint.starts_with("tcp://"))
             || endpoint.len() > 512
         {
@@ -410,6 +410,22 @@ impl ElectrumProvider {
         })
         .await
         .map_err(|error| BitcoinProviderError::Unavailable(error.to_string()))?
+    }
+}
+
+fn normalize_configured_electrum_endpoint(endpoint: String) -> String {
+    let Some((scheme, address)) = endpoint.split_once("://") else {
+        return endpoint;
+    };
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return endpoint;
+    };
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{scheme}://[{host}]:{port}")
+    } else if let Some(host) = host.strip_suffix('.') {
+        format!("{scheme}://{host}:{port}")
+    } else {
+        endpoint
     }
 }
 
@@ -2201,6 +2217,14 @@ mod electrum_mock_tests {
         .unwrap();
 
         assert_eq!(result, ["ssl://good.example:51002"]);
+    }
+
+    #[test]
+    fn configured_unbracketed_ipv6_endpoint_is_normalized_for_electrum_client() {
+        let provider = ElectrumProvider::new("tcp://2001:db8::1:50001").unwrap();
+        assert_eq!(provider.endpoint(), "tcp://[2001:db8::1]:50001");
+        let provider = ElectrumProvider::new("ssl://electrum.example.:50002").unwrap();
+        assert_eq!(provider.endpoint(), "ssl://electrum.example:50002");
     }
 
     #[test]

@@ -86,7 +86,8 @@ fn valid_provider_authority(endpoint: &str) -> bool {
         let Some((host, port)) = authority.rsplit_once(':') else {
             return false;
         };
-        if host.is_empty() || host.contains(':') || !valid_provider_hostname(host) {
+        let valid_ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+        if !valid_ipv6 && !valid_provider_hostname(host) {
             return false;
         }
         (host, port)
@@ -96,6 +97,7 @@ fn valid_provider_authority(endpoint: &str) -> bool {
 }
 
 fn valid_provider_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.parse::<std::net::Ipv4Addr>().is_ok() {
         return true;
     }
@@ -143,12 +145,17 @@ mod tests {
         assert!(config.validate().is_ok());
         config.provider_endpoints = vec!["ssl://[2001:db8::1]:50002".to_owned()];
         assert!(config.validate().is_ok());
+        config.provider_endpoints = vec!["tcp://2001:db8::1:50001".to_owned()];
+        assert!(config.validate().is_ok());
+        config.provider_endpoints = vec!["ssl://electrum.example.:50002".to_owned()];
+        assert!(config.validate().is_ok());
 
         for invalid in [
             "tcp://electrum.example",
             "tcp://electrum.example:nope",
             "tcp://electrum.example:0",
             "tcp://bad_host:50001",
+            "tcp://electrum..example:50001",
             "tcp://electrum.example:50001/path",
             "tcp://[not-ipv6]:50001",
             "socks5://electrum.example:50001",
