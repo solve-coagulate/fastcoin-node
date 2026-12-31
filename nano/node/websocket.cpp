@@ -96,15 +96,16 @@ nano::websocket::confirmation_options::confirmation_options (nano::wallet::walle
 {
 }
 
-nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a, bool allow_all_local_accounts_a, bool allow_fastcoin_addresses_a) :
+nano::websocket::confirmation_options::confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger & logger_a, bool allow_all_local_accounts_a, bool allow_fastcoin_addresses_a, bool require_account_filter_a) :
 	wallets (wallets_a),
 	logger (logger_a),
 	allow_fastcoin_addresses (allow_fastcoin_addresses_a)
 {
+	has_account_filtering_options = require_account_filter_a;
 	// Non-account filtering options
 	include_block = options_a.get<bool> ("include_block", true);
 	include_election_info = options_a.get<bool> ("include_election_info", false);
-	include_election_info_with_votes = options_a.get<bool> ("include_election_info_with_votes", false);
+	include_election_info_with_votes = !require_account_filter_a && options_a.get<bool> ("include_election_info_with_votes", false);
 	include_linked_account = options_a.get<bool> ("include_linked_account", false);
 	include_sideband_info = options_a.get<bool> ("include_sideband_info", false);
 
@@ -136,7 +137,7 @@ nano::websocket::confirmation_options::confirmation_options (boost::property_tre
 	auto all_local_accounts_l (options_a.get_optional<bool> ("all_local_accounts"));
 	if (all_local_accounts_l.has_value ())
 	{
-		all_local_accounts = allow_all_local_accounts_a && all_local_accounts_l.value ();
+	all_local_accounts = !require_account_filter_a && allow_all_local_accounts_a && all_local_accounts_l.value ();
 		has_account_filtering_options = true;
 
 		if (!include_block)
@@ -205,28 +206,37 @@ bool nano::websocket::confirmation_options::should_filter (nano::websocket::mess
 	}
 
 	bool should_filter_account (has_account_filtering_options);
-	auto destination_opt_l (message_a.contents.get_optional<std::string> ("message.block.link_as_account"));
-	if (destination_opt_l)
+	auto source_opt_l (message_a.contents.get_optional<std::string> ("message.account"));
+	if (source_opt_l)
 	{
-		auto source_text_l (message_a.contents.get<std::string> ("message.account"));
+		auto const & source_text_l = source_opt_l.get ();
+		auto destination_opt_l = message_a.contents.get<std::string> ("message.subtype", "") == "send"
+		? message_a.contents.get_optional<std::string> ("message.destination_account") : boost::optional<std::string>{};
 		if (all_local_accounts)
 		{
 			nano::account source_l{};
-			nano::account destination_l{};
-			auto decode_source_ok_l (!decode_filter_account (source_l, source_text_l, allow_fastcoin_addresses));
-			auto decode_destination_ok_l (!decode_filter_account (destination_l, destination_opt_l.get (), allow_fastcoin_addresses));
+			auto const decode_source_ok_l = !decode_filter_account (source_l, source_text_l, allow_fastcoin_addresses);
 			(void)decode_source_ok_l;
-			(void)decode_destination_ok_l;
-			debug_assert (decode_source_ok_l && decode_destination_ok_l);
-			if (wallets.exists_any (source_l, destination_l))
+			debug_assert (decode_source_ok_l);
+			if (wallets.exists_any (source_l, nano::account{}))
 			{
 				should_filter_account = false;
 			}
 		}
-		if (accounts.find (canonical_account_text (source_text_l, allow_fastcoin_addresses)) != accounts.end ()
-			|| accounts.find (canonical_account_text (destination_opt_l.get (), allow_fastcoin_addresses)) != accounts.end ())
+		if (accounts.find (canonical_account_text (source_text_l, allow_fastcoin_addresses)) != accounts.end ())
 		{
 			should_filter_account = false;
+		}
+		if (destination_opt_l)
+		{
+			if (all_local_accounts)
+			{
+				nano::account destination_l{};
+				if (!decode_filter_account (destination_l, destination_opt_l.get (), allow_fastcoin_addresses) && wallets.exists_any (destination_l, nano::account{}))
+					should_filter_account = false;
+			}
+			if (accounts.find (canonical_account_text (destination_opt_l.get (), allow_fastcoin_addresses)) != accounts.end ())
+				should_filter_account = false;
 		}
 	}
 
@@ -642,6 +652,11 @@ void nano::websocket::session::handle_message (boost::property_tree::ptree const
 	auto action_succeeded (false);
 	if (action == "subscribe" && topic_l != nano::websocket::topic::invalid)
 	{
+		if (ws_listener.get_allow_confirmation_only () && topic_l != nano::websocket::topic::confirmation)
+		{
+			logger.warn (nano::log::type::websocket, "Rejected non-confirmation subscription from {}", nano::util::to_str (remote));
+			return;
+		}
 		if (topic_l == nano::websocket::topic::work && !ws_listener.get_allow_work_topic ())
 		{
 			logger.warn (nano::log::type::websocket, "Rejected subscription to disabled work topic from {}", nano::util::to_str (remote));
@@ -650,10 +665,11 @@ void nano::websocket::session::handle_message (boost::property_tree::ptree const
 		auto options_text_l (message_a.get_child_optional ("options"));
 		nano::lock_guard<nano::mutex> lk (subscriptions_mutex);
 		std::unique_ptr<nano::websocket::options> options_l{ nullptr };
-		if (options_text_l && topic_l == nano::websocket::topic::confirmation)
+		if (topic_l == nano::websocket::topic::confirmation && (options_text_l || ws_listener.get_allow_confirmation_only ()))
 		{
-			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l.value (), ws_listener.get_wallets (), logger,
-				ws_listener.get_allow_all_local_accounts (), ws_listener.get_allow_fastcoin_addresses ());
+			boost::property_tree::ptree empty_options;
+			options_l = std::make_unique<nano::websocket::confirmation_options> (options_text_l ? options_text_l.value () : empty_options, ws_listener.get_wallets (), logger,
+				ws_listener.get_allow_all_local_accounts (), ws_listener.get_allow_fastcoin_addresses (), ws_listener.get_allow_confirmation_only ());
 		}
 		else if (options_text_l && topic_l == nano::websocket::topic::vote)
 		{
@@ -732,12 +748,13 @@ void nano::websocket::listener::stop ()
 	sessions.clear ();
 }
 
-nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a, bool allow_work_topic_a) :
+nano::websocket::listener::listener (nano::logger & logger_a, nano::node & node_a, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a, bool allow_work_topic_a, bool allow_confirmation_only_a) :
 	logger (logger_a),
 	node (node_a),
 	wallets (wallets_a),
 	allow_all_local_accounts (allow_all_local_accounts_a),
 	allow_work_topic (allow_work_topic_a),
+	allow_confirmation_only (allow_confirmation_only_a),
 	acceptor (io_ctx_a),
 	socket (io_ctx_a)
 {
@@ -823,6 +840,27 @@ void nano::websocket::listener::broadcast_confirmation (nano::block_confirmation
 				{
 					conf_options = &default_options;
 				}
+				nano::websocket::message filter_message (nano::websocket::topic::confirmation);
+				filter_message.contents.put ("message.account", confirmation.account.to_account ());
+				filter_message.contents.put ("message.subtype", subtype);
+				if (subtype == "send")
+					filter_message.contents.put ("message.destination_account", confirmation.status.winner->destination ().to_account ());
+				std::string confirmation_type = "unknown";
+				switch (confirmation.type)
+				{
+					case nano::confirmation_type::active_confirmed_quorum:
+						confirmation_type = "active_quorum";
+						break;
+					case nano::confirmation_type::active_confirmation_height:
+						confirmation_type = "active_confirmation_height";
+						break;
+					case nano::confirmation_type::inactive_confirmation_height:
+						confirmation_type = "inactive";
+						break;
+				}
+				filter_message.contents.put ("message.confirmation_type", confirmation_type);
+				if (conf_options->should_filter (filter_message))
+					continue;
 
 				auto message = builder.block_confirmed (confirmation, subtype, *conf_options);
 				session_ptr->write_locked (message);
@@ -930,6 +968,9 @@ nano::websocket::message nano::websocket::message_builder::block_confirmed (nano
 	// Block confirmation properties
 	boost::property_tree::ptree message_node_l;
 	message_node_l.add ("account", confirmation.account.to_account ());
+	message_node_l.add ("subtype", subtype);
+	if (subtype == "send")
+		message_node_l.add ("destination_account", block->destination ().to_account ());
 	message_node_l.add ("amount", confirmation.amount.to_string_dec ());
 	message_node_l.add ("hash", block->hash ().to_string ());
 
@@ -1201,14 +1242,14 @@ nano::websocket_server::websocket_server (nano::websocket::config & config_a, na
 	}
 
 	auto endpoint = nano::tcp_endpoint{ boost::asio::ip::make_address_v6 (config.address), config.port };
-	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint, config.allow_all_local_accounts, config.allow_work_topic);
+	server = std::make_shared<nano::websocket::listener> (logger, node_a, wallets, io_ctx, endpoint, config.allow_all_local_accounts, config.allow_work_topic, config.allow_confirmation_only);
 
 	observers.block_confirmed.add ([this] (nano::block_confirmation_info const & confirmation) {
 		if (server->any_subscriber (nano::websocket::topic::confirmation))
 		{
 			auto const & block = confirmation.status.winner;
 			std::string subtype;
-			if (confirmation.is_state_send)
+			if (confirmation.is_state_send || block->type () == nano::block_type::send)
 			{
 				subtype = "send";
 			}

@@ -493,7 +493,9 @@ TEST (rpc, accounts_receivable_sorting)
 	peers_l.push_back (std::make_pair ("", entry));
 	request.add_child ("accounts", peers_l);
 	request.put ("sorting", "true"); // Sorting test
+	request.put ("scan_limit", 1);
 	auto response = wait_response (system, rpc_ctx, request);
+	ASSERT_EQ ("1", response.get<std::string> ("scan_complete"));
 	for (auto & blocks : response.get_child ("blocks"))
 	{
 		std::string account_text{ blocks.first };

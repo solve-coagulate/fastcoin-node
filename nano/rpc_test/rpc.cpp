@@ -1247,6 +1247,16 @@ TEST (rpc, account_history)
 		ASSERT_EQ ("1", std::get<4> (history_l[4])); // change block (height 2) is skipped
 		ASSERT_TRUE (std::get<5> (history_l[4]));
 	}
+	// The account chain ends exactly at the scan limit; filtered change blocks do not make it incomplete.
+	{
+		boost::property_tree::ptree request;
+		request.put ("action", "account_history");
+		request.put ("account", nano::dev::genesis_key.pub.to_account ());
+		request.put ("count", 100);
+		request.put ("scan_limit", 7);
+		auto response (wait_response (system, rpc_ctx, request, 10s));
+		ASSERT_EQ ("1", response.get<std::string> ("scan_complete"));
+	}
 	// Test count and reverse
 	{
 		boost::property_tree::ptree request;

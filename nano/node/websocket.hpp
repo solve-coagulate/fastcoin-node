@@ -161,7 +161,7 @@ namespace websocket
 	{
 	public:
 		confirmation_options (nano::wallet::wallets & wallets_a, nano::logger &);
-		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &, bool allow_all_local_accounts_a = true, bool allow_fastcoin_addresses_a = false);
+		confirmation_options (boost::property_tree::ptree const & options_a, nano::wallet::wallets & wallets_a, nano::logger &, bool allow_all_local_accounts_a = true, bool allow_fastcoin_addresses_a = false, bool require_account_filter_a = false);
 
 		/**
 		 * Checks if a message should be filtered for given block confirmation options.
@@ -339,7 +339,7 @@ namespace websocket
 	class listener final : public std::enable_shared_from_this<listener>
 	{
 	public:
-		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a = true, bool allow_work_topic_a = true);
+		listener (nano::logger &, nano::node &, nano::wallet::wallets & wallets_a, boost::asio::io_context & io_ctx_a, boost::asio::ip::tcp::endpoint endpoint_a, bool allow_all_local_accounts_a = true, bool allow_work_topic_a = true, bool allow_confirmation_only_a = false);
 
 		/** Start accepting connections */
 		void run ();
@@ -375,6 +375,11 @@ namespace websocket
 			return allow_work_topic;
 		}
 
+		bool get_allow_confirmation_only () const
+		{
+			return allow_confirmation_only;
+		}
+
 		bool get_allow_fastcoin_addresses () const;
 
 		/**
@@ -407,6 +412,7 @@ namespace websocket
 		nano::wallet::wallets & wallets;
 		bool allow_all_local_accounts;
 		bool allow_work_topic;
+		bool allow_confirmation_only;
 		boost::asio::ip::tcp::acceptor acceptor;
 		socket_type socket;
 		mutable nano::mutex sessions_mutex;

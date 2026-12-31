@@ -61,51 +61,84 @@ nano::store::ledger::fastcoin_bitcoin_candidate_id id_from_item (nano::store::it
 	nano::read (key_stream, result.bitcoin_genesis);
 	nano::read (key_stream, result.account.bytes);
 	nano::read (key_stream, result.txid);
-	nano::bufferstream value_stream{ reinterpret_cast<uint8_t const *> (item.second.data ()), item.second.size () };
-	auto skip_bytes = [&] (size_t size) {
-		std::array<uint8_t, 4096> scratch{};
-		while (size > 0)
-		{
-			auto const chunk = std::min (size, scratch.size ());
-			if (value_stream.sgetn (scratch.data (), chunk) != static_cast<std::streamsize> (chunk))
-				return false;
-			size -= chunk;
-		}
-		return true;
-	};
-	uint8_t version{};
-	uint32_t raw_size{};
-	nano::read (value_stream, version);
-	nano::read_big_endian (value_stream, raw_size);
-	if (version < 1 || version > 3 || raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size
-	|| !skip_bytes (raw_size))
+	auto const * value_data = reinterpret_cast<uint8_t const *> (item.second.data ());
+	if (item.second.size () < 5)
 		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate value" };
+	auto const version = value_data[0];
+	nano::bufferstream size_stream{ value_data + 1, 4 };
+	uint32_t raw_size{};
+	nano::read_big_endian (size_stream, raw_size);
+	auto offset = size_t{ 5 } + raw_size;
+	if (version < 1 || version > 3 || raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size
+	|| offset > item.second.size () || item.second.size () - offset < 20)
+		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate value" };
+	nano::bufferstream metadata_stream{ value_data + offset, 20 };
 	uint32_t provider_height{};
 	uint64_t first_seen{};
 	uint64_t last_seen{};
-	nano::read_big_endian (value_stream, provider_height);
-	nano::read_big_endian (value_stream, first_seen);
-	nano::read_big_endian (value_stream, last_seen);
+	nano::read_big_endian (metadata_stream, provider_height);
+	nano::read_big_endian (metadata_stream, first_seen);
+	nano::read_big_endian (metadata_stream, last_seen);
+	offset += 20;
 	(void)provider_height;
 	(void)first_seen;
 	(void)last_seen;
 	if (version >= 2)
 	{
+		if (offset >= item.second.size ())
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate source" };
+		nano::bufferstream peer_stream{ value_data + offset, 1 };
 		uint8_t peer_received{};
-		nano::read (value_stream, peer_received);
+		nano::read (peer_stream, peer_received);
 		if (peer_received > 1)
 			throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate source" };
+		++offset;
 	}
 	if (version >= 3)
 	{
+		if (item.second.size () - offset < 2)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin account announcement bounds" };
+		nano::bufferstream announcement_stream{ value_data + offset, 2 };
 		uint16_t announcement_size{};
-		nano::read_big_endian (value_stream, announcement_size);
-		if (announcement_size > 512 || !skip_bytes (announcement_size))
+		nano::read_big_endian (announcement_stream, announcement_size);
+		offset += 2;
+		if (announcement_size > 512 || item.second.size () - offset < announcement_size)
 			throw std::runtime_error{ "invalid Fastcoin Bitcoin account announcement bounds" };
 		result.has_account_announcement = announcement_size > 0;
+		offset += announcement_size;
 	}
-	if (!nano::at_end (value_stream))
+	if (offset != item.second.size ())
 		throw std::runtime_error{ "trailing bytes in Fastcoin Bitcoin candidate" };
+	return result;
+}
+
+struct storage_metadata
+{
+	size_t raw_size{};
+	uint64_t last_seen{};
+};
+
+storage_metadata metadata_from_item (nano::store::iterator::value_type const & item)
+{
+	auto const * data = reinterpret_cast<uint8_t const *> (item.second.data ());
+	if (item.second.size () < 5 || data[0] < 1 || data[0] > 3)
+		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate value" };
+	nano::bufferstream size_stream{ data + 1, 4 };
+	uint32_t raw_size{};
+	nano::read_big_endian (size_stream, raw_size);
+	auto const metadata_offset = size_t{ 5 } + raw_size;
+	if (raw_size == 0 || raw_size > nano::store::ledger::fastcoin_bitcoin_candidate_view::max_raw_transaction_size
+	|| metadata_offset > item.second.size () || item.second.size () - metadata_offset < 20)
+		throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate value" };
+	nano::bufferstream metadata_stream{ data + metadata_offset, 20 };
+	uint32_t provider_height{};
+	uint64_t first_seen{};
+	storage_metadata result{ raw_size, 0 };
+	nano::read_big_endian (metadata_stream, provider_height);
+	nano::read_big_endian (metadata_stream, first_seen);
+	nano::read_big_endian (metadata_stream, result.last_seen);
+	(void)provider_height;
+	(void)first_seen;
 	return result;
 }
 
@@ -182,38 +215,39 @@ void fastcoin_bitcoin_candidate_view::put (nano::store::write_transaction const 
 		return;
 	auto const count_limit = std::min (max_records, max_candidates);
 	auto count = static_cast<size_t> (backend.count (txn, nano::store::table::fastcoin_bitcoin_candidates));
-	size_t total_bytes{};
-	for (auto const & item : all (txn))
+	struct candidate_metadata
 	{
-		if (::key (item.bitcoin_genesis, item.account, item.txid) != key_bytes)
-			total_bytes += item.raw_transaction.size ();
+		std::vector<uint8_t> key;
+		storage_metadata value;
+		bool is_current{};
+	};
+	std::vector<candidate_metadata> metadata_items;
+	metadata_items.reserve (count);
+	size_t total_bytes{};
+	for (auto iterator = backend.begin (txn, nano::store::table::fastcoin_bitcoin_candidates), end = backend.end (txn, nano::store::table::fastcoin_bitcoin_candidates); iterator != end; ++iterator)
+	{
+		auto const item = *iterator;
+		if (item.first.size () != key_size)
+			throw std::runtime_error{ "invalid Fastcoin Bitcoin candidate key size" };
+		candidate_metadata entry;
+		entry.key.assign (static_cast<uint8_t const *> (item.first.data ()), static_cast<uint8_t const *> (item.first.data ()) + item.first.size ());
+		entry.value = metadata_from_item (item);
+		entry.is_current = std::equal (key_bytes.begin (), key_bytes.end (), entry.key.begin ());
+		if (!entry.is_current)
+			total_bytes += entry.value.raw_size;
+		metadata_items.emplace_back (std::move (entry));
 	}
 	while ((!existing && count >= count_limit) || total_bytes + record.raw_transaction.size () > max_total_raw_transaction_bytes)
 	{
-		std::vector<uint8_t> oldest_key;
-		uint64_t oldest_seen = std::numeric_limits<uint64_t>::max ();
-		for (auto const & item : all (txn))
-		{
-			auto const candidate_key = ::key (item.bitcoin_genesis, item.account, item.txid);
-			if (candidate_key == key_bytes)
-				continue;
-			if (item.last_seen < oldest_seen)
-			{
-				oldest_seen = item.last_seen;
-				oldest_key = std::move (candidate_key);
-			}
-		}
-		if (oldest_key.empty ())
+		auto oldest = metadata_items.end ();
+		for (auto item = metadata_items.begin (); item != metadata_items.end (); ++item)
+			if (!item->is_current && (oldest == metadata_items.end () || item->value.last_seen < oldest->value.last_seen))
+				oldest = item;
+		if (oldest == metadata_items.end ())
 			return;
-		for (auto const & item : all (txn))
-		{
-			if (::key (item.bitcoin_genesis, item.account, item.txid) == oldest_key)
-			{
-				total_bytes -= item.raw_transaction.size ();
-				break;
-			}
-		}
-		backend.release_assert_success (backend.del (txn, nano::store::table::fastcoin_bitcoin_candidates, nano::store::db_val{ oldest_key.size (), oldest_key.data () }));
+		total_bytes -= oldest->value.raw_size;
+		backend.release_assert_success (backend.del (txn, nano::store::table::fastcoin_bitcoin_candidates, nano::store::db_val{ oldest->key.size (), oldest->key.data () }));
+		metadata_items.erase (oldest);
 		--count;
 	}
 	auto const bytes = std::make_shared<std::vector<uint8_t>> (value (record));
@@ -244,13 +278,15 @@ bool fastcoin_bitcoin_candidate_view::del (nano::store::write_transaction const 
 
 void fastcoin_bitcoin_candidate_view::clear_account_announcement (nano::store::write_transaction const & txn, nano::bitcoin::hash_bytes const & genesis, nano::account const & account)
 {
-	for (auto record : all (txn))
+	for (auto const & id : for_account_ids (txn, genesis, account))
 	{
-		if (record.bitcoin_genesis != genesis || record.account != account || record.account_announcement.empty ())
+		if (!id.has_account_announcement)
 			continue;
-		record.account_announcement.clear ();
-		auto const key_bytes = ::key (record.bitcoin_genesis, record.account, record.txid);
-		auto const bytes = std::make_shared<std::vector<uint8_t>> (value (record));
+		auto record = get (txn, genesis, account, id.txid);
+		if (!record) continue;
+		record->account_announcement.clear ();
+		auto const key_bytes = ::key (record->bitcoin_genesis, record->account, record->txid);
+		auto const bytes = std::make_shared<std::vector<uint8_t>> (value (*record));
 		backend.release_assert_success (backend.put (txn, nano::store::table::fastcoin_bitcoin_candidates,
 		nano::store::db_val{ key_bytes.size (), key_bytes.data () }, nano::store::db_val{ bytes }));
 	}

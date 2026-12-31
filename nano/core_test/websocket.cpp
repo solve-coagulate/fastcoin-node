@@ -1143,6 +1143,44 @@ TEST (websocket, telemetry)
 	EXPECT_EQ (0, node2->websocket.server->subscriber_count (nano::websocket::topic::telemetry));
 }
 
+TEST (websocket, confirmation_only_mode)
+{
+	nano::test::system system;
+	auto config = system.default_config ();
+	config.websocket_config->enabled = true;
+	config.websocket_config->allow_confirmation_only = true;
+	config.websocket_config->port = system.get_available_port ();
+	auto node (system.add_node (config));
+	fake_websocket_client client (node->websocket.server->listening_port ());
+	client.send_message (R"json({"action": "subscribe", "topic": "telemetry", "ack": true})json");
+	std::this_thread::sleep_for (100ms);
+	ASSERT_EQ (0, node->websocket.server->subscriber_count (nano::websocket::topic::telemetry));
+	client.send_message (R"json({"action": "subscribe", "topic": "confirmation", "ack": true})json");
+	client.await_ack ();
+	ASSERT_EQ (1, node->websocket.server->subscriber_count (nano::websocket::topic::confirmation));
+	system.wallet (0)->insert_adhoc (nano::dev::genesis_key.prv);
+
+	boost::property_tree::ptree public_options;
+	public_options.put ("all_local_accounts", true);
+	public_options.put ("include_election_info_with_votes", true);
+	nano::websocket::confirmation_options unfiltered (public_options, node->wallets, system.logger, true, true, true);
+	nano::websocket::message confirmation (nano::websocket::topic::confirmation);
+	confirmation.contents.put ("message.account", nano::dev::genesis_key.pub.to_account ());
+	confirmation.contents.put ("message.subtype", "receive");
+	confirmation.contents.put ("message.confirmation_type", "active_quorum");
+	ASSERT_TRUE (unfiltered.should_filter (confirmation));
+	ASSERT_FALSE (unfiltered.get_include_election_info_with_votes ());
+
+	boost::property_tree::ptree accounts;
+	boost::property_tree::ptree account;
+	account.put ("", nano::dev::genesis_key.pub.to_account ());
+	accounts.push_back ({ "", account });
+	public_options.add_child ("accounts", accounts);
+	nano::websocket::confirmation_options filtered (public_options, node->wallets, system.logger, true, true, true);
+	ASSERT_FALSE (filtered.should_filter (confirmation));
+	ASSERT_FALSE (filtered.get_include_election_info_with_votes ());
+}
+
 TEST (websocket, new_unconfirmed_block)
 {
 	nano::test::system system;

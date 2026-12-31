@@ -210,6 +210,11 @@ private:
 		{
 			request.put ("public_wallet_api", true);
 		}
+		// Public clients need the quorum count, not representative-to-peer mappings.
+		if (action == "confirmation_quorum")
+		{
+			request.put ("peer_details", false);
+		}
 		// blocks_info.receive_hash can walk an account's entire cemented chain
 		// when the receive index is unavailable. Public reads do not need this
 		// optional convenience field, so keep that traversal off the public API.

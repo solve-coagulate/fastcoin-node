@@ -23,6 +23,7 @@ namespace websocket
 		bool enabled{ false };
 		bool allow_all_local_accounts{ true };
 		bool allow_work_topic{ true };
+		bool allow_confirmation_only{ false };
 		uint16_t port;
 		std::string address;
 	};
