@@ -2327,12 +2327,6 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 	{
 		if (stop_requested.load () || attempts >= max_results)
 			break;
-		if (deadline_expired ())
-		{
-			page.local_scan_complete = false;
-			page.provider_scan_complete = false;
-			break;
-		}
 		++attempts;
 		auto const hinted_height = ordering.height;
 		auto const hint = candidates.find (txid);
@@ -2346,6 +2340,17 @@ bool include_raw_transactions, std::optional<std::chrono::steady_clock::time_poi
 				raw = evidences.front ().raw_transaction;
 			else if (auto const candidate = store.fastcoin_bitcoin_candidate.get (transaction, genesis, account, expected_txid))
 				raw = candidate->raw_transaction;
+		}
+		// Provider history shares the request deadline, but cached transaction
+		// evidence is local data and remains useful after a provider times out.
+		// Continue materializing those deposits while reporting both scans as
+		// incomplete; only skip candidates that would need another remote fetch.
+		if (deadline_expired ())
+		{
+			page.local_scan_complete = false;
+			page.provider_scan_complete = false;
+			if (!raw)
+				continue;
 		}
 		if (query_spv && !deadline_expired ())
 			for (auto const & server : config.fastcoin_bitcoin_spv_servers)
